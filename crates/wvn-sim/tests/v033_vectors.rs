@@ -320,9 +320,10 @@ fn ps_wire_vec_01_clean_auto_restack_myers_and_patience_swap_vectors() {
 
 #[test]
 fn prose_guard_blocks_agent_instructions_and_extracts_fences() {
-    assert!(is_prose_guard_path("docs/guide.md", false));
-    assert!(is_prose_guard_path("README.md", false));
-    assert!(!is_prose_guard_path("README.md", true));
+    let no_drivers = BTreeSet::new();
+    assert!(is_prose_guard_path("docs/guide.md", false, &no_drivers));
+    assert!(is_prose_guard_path("README.md", false, &no_drivers));
+    assert!(!is_prose_guard_path("README.md", true, &no_drivers));
     for blocked in [
         "AGENTS.md",
         "AGENTSv2.md",
@@ -346,7 +347,7 @@ fn prose_guard_blocks_agent_instructions_and_extracts_fences() {
         "src/lib.rs",
     ] {
         assert!(
-            !is_prose_guard_path(blocked, false),
+            !is_prose_guard_path(blocked, false, &no_drivers),
             "{blocked} must NOT pass ProseGuard"
         );
     }
@@ -505,8 +506,8 @@ fn wvnpack1_build_parse_nibble_bijection_and_bundle_stream() {
     // Bijective LocalPackStore nibble encoding
     for seg_str in ["acme", "Repo.Name-01", "a", "Z_9"] {
         let seg = SegmentId::parse(seg_str).unwrap();
-        let encoded = encode_local_nibble_segment(&seg);
-        let decoded = decode_local_nibble_segment(&encoded).expect("decode nibble");
+        let (high, low) = encode_local_nibble_segment(&seg);
+        let decoded = decode_local_nibble_segment(&high, &low).expect("decode nibble");
         assert_eq!(decoded, seg);
     }
 
@@ -607,7 +608,19 @@ fn openssl_pqc_mldsa87_and_slhdsa256s_sign_verify_and_filtered_bundle_frame() {
     seeds.insert("acme".into(), [0x11; 32]);
     seeds.insert("payroll".into(), [0x22; 32]);
 
-    let e0 = CborValue::Array(vec![CborValue::Null, CborValue::Uint(9), CborValue::Array(vec![])]);
+    // PublishCheckpoint without advance_votes, so it may share a frame.
+    let e0 = CborValue::Array(vec![
+        CborValue::Null,
+        CborValue::Uint(9),
+        CborValue::Array(vec![
+            CborValue::Uint(1),
+            Digest::new(HashAlg::Blake3_256, vec![0xaa; 32]).unwrap().to_cbor(),
+            Digest::new(HashAlg::Blake3_256, vec![0xbb; 32]).unwrap().to_cbor(),
+            Digest::new(HashAlg::Blake3_256, vec![0xcc; 32]).unwrap().to_cbor(),
+            CborValue::Uint(2_000),
+            CborValue::Array(vec![]),
+        ]),
+    ]);
     let e1 = CborValue::Array(vec![
         CborValue::Text("payroll".into()),
         CborValue::Uint(11),

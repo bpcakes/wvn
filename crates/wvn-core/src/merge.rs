@@ -3,21 +3,20 @@
 //! Bit-for-bit aligned with `MyersBudget.lean`, `PatienceAlignment.lean`, `MarkdownGuard.lean`,
 //! and `docs/vectors/verify_ring0_vectors.py`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use crate::bounds::{MAX_MYERS_WORK_UNITS, WHOLE_BLOB_MAX_BYTES};
 use crate::unicode17::simple_casefold_u17;
 
-/// Split bytes on `\n`, keeping the trailing `\n` on every terminated line.
-fn split_lines_keep_nl(raw: &[u8]) -> Vec<&[u8]> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
+/// Split bytes into lines that keep their terminator (`TextLines.split`).
+///
+/// `ends(line, next)` decides whether `line`, up to and including its last byte, is terminated.
+fn split_lines(raw: &[u8], ends: impl Fn(&[u8], Option<u8>) -> bool) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut start = 0;
-    for (i, &b) in raw.iter().enumerate() {
-        if b == b'\n' {
+    for i in 0..raw.len() {
+        if ends(&raw[start..=i], raw.get(i + 1).copied()) {
             out.push(&raw[start..=i]);
             start = i + 1;
         }
@@ -28,12 +27,38 @@ fn split_lines_keep_nl(raw: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// Merge lines end only at `\n` (`TextLines.lf`).
+fn split_lines_keep_nl(raw: &[u8]) -> Vec<&[u8]> {
+    split_lines(raw, |line, _| line.ends_with(b"\n"))
+}
+
+/// Prose lines end at every Unicode line boundary, with CRLF as one terminator (`TextLines.unicode`).
+fn split_lines_unicode(raw: &[u8]) -> Vec<&[u8]> {
+    split_lines(raw, |line, next| match line {
+        [.., b'\n' | 0x0B | 0x0C | 0x1C..=0x1E] => true,
+        [.., b'\r'] => next != Some(b'\n'),
+        // U+0085 NEL, U+2028 LS, U+2029 PS
+        [.., 0xC2, 0x85] | [.., 0xE2, 0x80, 0xA8 | 0xA9] => true,
+        _ => false,
+    })
+}
+
 #[derive(Clone)]
 struct SnakeNode {
     bx: usize,
     by: usize,
     blen: usize,
     prev: Option<Rc<SnakeNode>>,
+}
+
+/// Unlink iteratively: the derived drop recurses once per node and can exhaust the thread stack.
+impl Drop for SnakeNode {
+    fn drop(&mut self) {
+        let mut cur = self.prev.take();
+        while let Some(mut node) = cur.and_then(Rc::into_inner) {
+            cur = node.prev.take();
+        }
+    }
 }
 
 type MatchPairsResult = Option<(Vec<(usize, usize)>, Option<usize>)>;
@@ -131,129 +156,139 @@ fn myers_matching_pairs_budgeted(
     None
 }
 
-#[derive(Clone)]
-struct LisNode {
-    ia: usize,
-    jb: usize,
-    prev: Option<Rc<LisNode>>,
-}
-
-/// Exact `PatienceAlignment.matching` / `MyersBudget.matching` (`> 128` unique-line LIS + metered Myers).
-fn patience_myers_matching_budgeted(
-    a: &[&[u8]],
-    b: &[&[u8]],
-    budget: Option<usize>,
-    a0: usize,
-    b0: usize,
-) -> MatchPairsResult {
-    let n = a.len();
-    let m = b.len();
-    if n == 0 || m == 0 {
-        return Some((Vec::new(), budget));
-    }
-    let mut p = 0;
-    while p < n && p < m && a[p] == b[p] {
-        p += 1;
-    }
-    let mut s = 0;
-    while s < (n - p) && s < (m - p) && a[n - 1 - s] == b[m - 1 - s] {
-        s += 1;
-    }
-    let mut pre: Vec<(usize, usize)> = (0..p).map(|i| (a0 + i, b0 + i)).collect();
-    let suf: Vec<(usize, usize)> = (0..s).map(|i| (a0 + n - s + i, b0 + m - s + i)).collect();
-
-    let ma = &a[p..n - s];
-    let mb = &b[p..m - s];
-    if ma.is_empty() || mb.is_empty() {
-        pre.extend(suf);
-        return Some((pre, budget));
-    }
-    if ma.len() + mb.len() <= 128 {
-        let (mp, fuel_out) = myers_matching_pairs_budgeted(ma, mb, budget)?;
-        pre.extend(mp.into_iter().map(|(x, y)| (a0 + p + x, b0 + p + y)));
-        pre.extend(suf);
-        return Some((pre, fuel_out));
-    }
-
-    let mut ca: HashMap<&[u8], usize> = HashMap::with_capacity(ma.len());
-    for &line in ma {
+/// Longest increasing run of lines that occur exactly once on each side, as `(index in a, index in b)`.
+///
+/// Exact Patience pile tie-break: `bisect_left(tails, jb)`, overwrite the pile top, unwind from the last pile.
+fn unique_line_anchors(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize)> {
+    let mut ca: HashMap<&[u8], usize> = HashMap::with_capacity(a.len());
+    for &line in a {
         *ca.entry(line).or_insert(0) += 1;
     }
-    let mut cb: HashMap<&[u8], usize> = HashMap::with_capacity(mb.len());
-    for &line in mb {
+    let mut cb: HashMap<&[u8], usize> = HashMap::with_capacity(b.len());
+    for &line in b {
         *cb.entry(line).or_insert(0) += 1;
     }
     let mut pos_b: HashMap<&[u8], usize> = HashMap::new();
-    for (j, &line) in mb.iter().enumerate() {
+    for (j, &line) in b.iter().enumerate() {
         if cb.get(line) == Some(&1) && ca.get(line) == Some(&1) {
             pos_b.insert(line, j);
         }
     }
-    let mut anchors_ab: Vec<(usize, usize)> = Vec::new();
-    for (i, &line) in ma.iter().enumerate() {
-        if let Some(&jb) = pos_b.get(line) {
-            anchors_ab.push((i, jb));
+
+    // Each node is `(index in a, index in b, previous node)`; `piles` holds the node on top of each pile.
+    let mut nodes: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(pos_b.len());
+    let mut piles: Vec<usize> = Vec::new();
+    for (ia, &line) in a.iter().enumerate() {
+        let Some(&jb) = pos_b.get(line) else {
+            continue;
+        };
+        let pos = piles.partition_point(|&top| nodes[top].1 < jb);
+        let prev = pos.checked_sub(1).map(|left| piles[left]);
+        if pos == piles.len() {
+            piles.push(nodes.len());
+        } else {
+            piles[pos] = nodes.len();
         }
-    }
-    if anchors_ab.is_empty() {
-        let (mp, fuel_out) = myers_matching_pairs_budgeted(ma, mb, budget)?;
-        pre.extend(mp.into_iter().map(|(x, y)| (a0 + p + x, b0 + p + y)));
-        pre.extend(suf);
-        return Some((pre, fuel_out));
+        nodes.push((ia, jb, prev));
     }
 
-    // Exact Patience pile tie-break: bisect_left(tails, jb), overwrite tails[pos] & tail_nodes[pos], unwind tail_nodes.last().
-    let mut tails: Vec<usize> = Vec::new();
-    let mut tail_nodes: Vec<Rc<LisNode>> = Vec::new();
-    for (ia_u, jb) in anchors_ab {
-        let pos = tails.partition_point(|&t| t < jb);
-        let prior = if pos == 0 {
-            None
-        } else {
-            Some(tail_nodes[pos - 1].clone())
-        };
-        let node = Rc::new(LisNode {
-            ia: ia_u,
-            jb,
-            prev: prior,
-        });
-        if pos == tails.len() {
-            tails.push(jb);
-            tail_nodes.push(node);
-        } else {
-            tails[pos] = jb;
-            tail_nodes[pos] = node;
-        }
-    }
-    let mut lcs: Vec<(usize, usize)> = Vec::new();
-    let mut cur_n = tail_nodes.last().cloned();
-    while let Some(node) = cur_n {
-        lcs.push((node.ia, node.jb));
-        cur_n = node.prev.clone();
+    let mut lcs = Vec::with_capacity(piles.len());
+    let mut cur = piles.last().copied();
+    while let Some(idx) = cur {
+        let (ia, jb, prev) = nodes[idx];
+        lcs.push((ia, jb));
+        cur = prev;
     }
     lcs.reverse();
+    lcs
+}
 
-    let mut mid_out: Vec<(usize, usize)> = Vec::new();
-    let mut la = 0usize;
-    let mut lb = 0usize;
-    let mut fuel_cur = budget;
-    for (ia, ib) in lcs {
-        let (sub_m, f_next) =
-            patience_myers_matching_budgeted(&ma[la..ia], &mb[lb..ib], fuel_cur, a0 + p + la, b0 + p + lb)?;
-        fuel_cur = f_next;
-        mid_out.extend(sub_m);
-        mid_out.push((a0 + p + ia, b0 + p + ib));
-        la = ia + 1;
-        lb = ib + 1;
+/// Pending work for [`patience_myers_matching_budgeted`], in left-to-right output order.
+enum AlignStep {
+    /// Align `a[a_lo..a_hi]` with `b[b_lo..b_hi]`.
+    Partition {
+        a_lo: usize,
+        a_hi: usize,
+        b_lo: usize,
+        b_hi: usize,
+    },
+    /// Emit `len` matched pairs starting at `(a, b)`.
+    Matched { a: usize, b: usize, len: usize },
+}
+
+/// Exact `PatienceAlignment.matching` / `MyersBudget.matching` (`> 128` unique-line LIS + metered Myers).
+///
+/// Partitions nest once per anchor in the worst case, so they are kept on a heap stack rather than
+/// recursed into. Partitions are aligned left to right, which fixes the order the shared budget is spent.
+fn patience_myers_matching_budgeted(
+    a: &[&[u8]],
+    b: &[&[u8]],
+    mut budget: Option<usize>,
+) -> MatchPairsResult {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut work = vec![AlignStep::Partition {
+        a_lo: 0,
+        a_hi: a.len(),
+        b_lo: 0,
+        b_hi: b.len(),
+    }];
+    while let Some(step) = work.pop() {
+        let (mut a_lo, mut a_hi, mut b_lo, mut b_hi) = match step {
+            AlignStep::Matched { a, b, len } => {
+                out.extend((0..len).map(|i| (a + i, b + i)));
+                continue;
+            }
+            AlignStep::Partition { a_lo, a_hi, b_lo, b_hi } => (a_lo, a_hi, b_lo, b_hi),
+        };
+        while a_lo < a_hi && b_lo < b_hi && a[a_lo] == b[b_lo] {
+            out.push((a_lo, b_lo));
+            a_lo += 1;
+            b_lo += 1;
+        }
+        let mut suffix = 0;
+        while a_lo < a_hi && b_lo < b_hi && a[a_hi - 1] == b[b_hi - 1] {
+            a_hi -= 1;
+            b_hi -= 1;
+            suffix += 1;
+        }
+        work.push(AlignStep::Matched {
+            a: a_hi,
+            b: b_hi,
+            len: suffix,
+        });
+
+        let ma = &a[a_lo..a_hi];
+        let mb = &b[b_lo..b_hi];
+        if ma.is_empty() || mb.is_empty() {
+            continue;
+        }
+        let anchors = if ma.len() + mb.len() > 128 {
+            unique_line_anchors(ma, mb)
+        } else {
+            Vec::new()
+        };
+        if anchors.is_empty() {
+            let (pairs, fuel_out) = myers_matching_pairs_budgeted(ma, mb, budget)?;
+            budget = fuel_out;
+            out.extend(pairs.into_iter().map(|(x, y)| (a_lo + x, b_lo + y)));
+            continue;
+        }
+        // Push right to left so the leftmost partition is popped, and charged, first.
+        for (ia, jb) in anchors.into_iter().rev() {
+            let (x, y) = (a_lo + ia, b_lo + jb);
+            work.push(AlignStep::Partition {
+                a_lo: x + 1,
+                a_hi,
+                b_lo: y + 1,
+                b_hi,
+            });
+            work.push(AlignStep::Matched { a: x, b: y, len: 1 });
+            a_hi = x;
+            b_hi = y;
+        }
+        work.push(AlignStep::Partition { a_lo, a_hi, b_lo, b_hi });
     }
-    let (sub_tm, f_end) =
-        patience_myers_matching_budgeted(&ma[la..], &mb[lb..], fuel_cur, a0 + p + la, b0 + p + lb)?;
-    fuel_cur = f_end;
-    mid_out.extend(sub_tm);
-
-    pre.extend(mid_out);
-    pre.extend(suf);
-    Some((pre, fuel_cur))
+    Some((out, budget))
 }
 
 fn canonical_edits_budgeted(
@@ -261,7 +296,7 @@ fn canonical_edits_budgeted(
     side: &[&[u8]],
     budget: Option<usize>,
 ) -> DiffHunksResult {
-    let (matches, fuel_left) = patience_myers_matching_budgeted(base, side, budget, 0, 0)?;
+    let (matches, fuel_left) = patience_myers_matching_budgeted(base, side, budget)?;
     let mut raw_hunks: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut pb = 0usize;
     let mut ps = 0usize;
@@ -462,33 +497,28 @@ const PROSE_EXCLUDED_PREFIXES: &[&str] = &[
     "cursor",
 ];
 
-/// Normative `ProseGuard` path eligibility check (`PS-MUT-LAND-01`, `MarkdownGuard.lean`).
+/// Normative `ProseGuard` path eligibility check (`PS-MUT-LAND-01`).
+///
+/// `driver_paths` are the `CheckSpec.driver_blobs` paths of the landing's evidence receipts: a Markdown
+/// file that drives a check is never prose. Segment exclusions apply at every depth, as the companion
+/// specification requires (`ProseGuard.lean` tests the `<stem>*.md` names on the last segment only).
 #[must_use]
-pub fn is_prose_guard_path(path: &str, executable: bool) -> bool {
-    if executable {
+pub fn is_prose_guard_path(path: &str, executable: bool, driver_paths: &BTreeSet<String>) -> bool {
+    if executable || driver_paths.contains(path) {
         return false;
     }
-    let segs: Vec<&str> = path.split('/').collect();
-    if segs.is_empty() {
+    let segs: Vec<String> = path.split('/').map(simple_casefold_u17).collect();
+    let base = segs[segs.len() - 1].as_str();
+    if !base.ends_with(".md") || base == ".md" || base.ends_with(".test.md") {
         return false;
     }
-    for &seg in &segs[..segs.len() - 1] {
-        let cf = simple_casefold_u17(seg);
-        if PROSE_EXCLUDED_SEGMENTS.contains(&cf.as_str()) {
-            return false;
-        }
-    }
-    let base_cf = simple_casefold_u17(segs[segs.len() - 1]);
-    if !base_cf.ends_with(".md") || base_cf == ".md" || base_cf.ends_with(".test.md") {
-        return false;
-    }
-    if PROSE_EXCLUDED_PREFIXES
-        .iter()
-        .any(|&pfx| base_cf.starts_with(pfx))
-    {
-        return false;
-    }
-    true
+    !segs.iter().any(|seg| {
+        PROSE_EXCLUDED_SEGMENTS.contains(&seg.as_str())
+            || (seg.ends_with(".md")
+                && PROSE_EXCLUDED_PREFIXES
+                    .iter()
+                    .any(|&pfx| seg.starts_with(pfx)))
+    })
 }
 
 /// Extract all fenced code blocks (matching exact opening `` ```... `` / `~~~...` length `>= 3`)
@@ -500,7 +530,7 @@ pub fn extract_markdown_code_fences(md_bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut fence_len = 0usize;
     let mut cur: Vec<u8> = Vec::new();
 
-    for line in split_lines_keep_nl(md_bytes) {
+    for line in split_lines_unicode(md_bytes) {
         let stripped = trim_leading_space_tab(line);
         if let Some(fch) = fence_ch {
             cur.extend_from_slice(line);

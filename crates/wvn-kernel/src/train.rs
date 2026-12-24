@@ -467,6 +467,21 @@ impl MergeTrainState {
                 "Enqueue requires sole head == expected_rev",
             ));
         }
+        // A live admission is never replaced (`QueueCut.fresh`): that would drop the credentials and
+        // constraints recorded for the caller who made it.
+        if self.is_queued_on_any_branch(&p.repo_id, &p.change_id) {
+            return Err(CoreError::protocol(
+                "ERR_CHANGE_ALREADY_QUEUED",
+                format!("Change {:?} already has an active QueueEntry", p.change_id),
+            ));
+        }
+        // `CommitLanding` reads a missing `enqueued_by` as "admitted by the writer itself".
+        if p.is_writer_autonomous == p.enqueued_by.is_some() {
+            return Err(CoreError::protocol(
+                "ERR_ENQUEUED_BY_MISMATCH",
+                "enqueued_by must be recorded on caller-authenticated Enqueue, and only there",
+            ));
+        }
 
         if p.is_writer_autonomous {
             if !p.auto_enqueue_enabled {
@@ -556,10 +571,9 @@ impl MergeTrainState {
                     format!("co-land group {} already landed", grp.group_id.as_str()),
                 ));
             }
-            // Reject duplicate active group_id in the same repo (except replacing the exact same (repo, branch, change_id)).
+            // Reject duplicate active group_id in the same repo.
             for (k, qe) in &self.queue_entries {
                 if k.0 == p.repo_id
-                    && k != &key
                     && qe
                         .co_land_group
                         .as_ref()
@@ -901,7 +915,33 @@ impl MergeTrainState {
                     }
                 }
 
-                newly_landed_changes_in_window.insert(item.change_id.as_str());
+                let ch = self
+                    .changes
+                    .get(&(w.repo_id.clone(), item.change_id.clone()))
+                    .ok_or_else(|| {
+                        CoreError::protocol(
+                            "ERR_CHANGE_NOT_FOUND",
+                            format!("missing change {}", item.change_id),
+                        )
+                    })?;
+                if ch.status == ChangeStatus::Abandoned {
+                    return Err(CoreError::protocol(
+                        "ERR_CHANGE_ABANDONED",
+                        "cannot land Abandoned Change",
+                    ));
+                }
+                if ch.heads.len() != 1 || ch.heads[0] != item.revision_id {
+                    return Err(CoreError::protocol(
+                        "ERR_EXPECTED_REV_MISMATCH",
+                        "CommitLanding requires sole head == revision_id",
+                    ));
+                }
+                if !newly_landed_changes_in_window.insert(item.change_id.as_str()) {
+                    return Err(CoreError::protocol(
+                        "ERR_DUPLICATE_CHANGE_IN_WINDOW",
+                        format!("Change {:?} appears twice in one landing window", item.change_id),
+                    ));
+                }
             }
         }
 
@@ -996,9 +1036,7 @@ impl MergeTrainState {
                     .insert(item.revision_id.clone());
 
                 let ch_key = (w.repo_id.clone(), item.change_id.clone());
-                let ch = self.changes.entry(ch_key).or_insert_with(|| {
-                    ChangeRecord::new_with_head(item.revision_id.clone(), ChangeStatus::Landed)
-                });
+                let ch = self.changes.get_mut(&ch_key).expect("validated in phase 1");
                 ch.landed_revs.insert(item.revision_id.clone());
                 ch.last_landed_ms = ch.last_landed_ms.max(item.landed_at_ms);
                 ch.status = ChangeStatus::Landed;

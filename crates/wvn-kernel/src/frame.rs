@@ -535,7 +535,11 @@ pub enum BundleSlot {
 }
 
 /// Verify a streamed `WVNBNDL1` projected frame (`Filter::Full` if `filter_repo == None`,
-/// else `Filter::Repo(r)`), enforcing `ScopeTag` non-omission and exact `entries_root`.
+/// else `Filter::Repo(r)`), enforcing singleton tags, `ScopeTag` non-omission and exact `entries_root`.
+///
+/// `repo_seeds` must already hold the seed of every disclosed repository. Collect them from the bundle's
+/// disclosed `CreateRepository` entries first: a slot withheld before `filter_repo` was created can only
+/// be shown to belong to another repository once `filter_repo`'s own seed is known.
 pub fn verify_projected_bundle_frame(
     raw: &[u8],
     filter_repo: Option<&str>,
@@ -578,7 +582,13 @@ pub fn verify_projected_bundle_frame(
         let slot_idx = i as u16;
         match sa[0].as_u64()? {
             0 => {
-                let (scope_repo, _tag, _body) = parse_log_entry_envelope(&sa[1])?;
+                let (scope_repo, tag, body) = parse_log_entry_envelope(&sa[1])?;
+                if is_singleton_entry(tag, body)? && raw_slots.len() != 1 {
+                    return Err(CoreError::InvalidFrame(format!(
+                        "singleton tag {tag} cannot share frame with {} entries",
+                        raw_slots.len()
+                    )));
+                }
                 if let (Some(target), Some(sr)) = (filter_repo, scope_repo)
                     && sr != target
                 {
@@ -592,17 +602,22 @@ pub fn verify_projected_bundle_frame(
                 slots.push(BundleSlot::Disclosed(sa[1].clone()));
             }
             1 => {
-                if filter_repo.is_none() {
+                let Some(target) = filter_repo else {
                     return Err(CoreError::InvalidBundle(
                         "full bundle cannot contain withheld slots".into(),
                     ));
-                }
+                };
                 let pair = sa[1].as_array()?;
                 if pair.len() != 2 {
                     return Err(CoreError::InvalidFrame("withheld stub expects [ScopeTag, BodyDigest]".into()));
                 }
                 let stag = Digest::from_cbor(&pair[0])?;
                 let bdig = Digest::from_cbor(&pair[1])?;
+                if stag.alg() != alg || bdig.alg() != alg {
+                    return Err(CoreError::InvalidBundle(
+                        "withheld stub HashAlg disagrees with frame entries_root".into(),
+                    ));
+                }
                 // Prove non-omission of global (`null`) entries.
                 let forbidden_global = scope_tag_global(alg, ord, slot_idx);
                 if stag == forbidden_global {
@@ -610,16 +625,16 @@ pub fn verify_projected_bundle_frame(
                         "withheld slot illegitimately hid a global (scope_repo=null) entry".into(),
                     ));
                 }
-                // Prove non-omission of `filter_repo` entries whenever its seed is known.
-                if let Some(target) = filter_repo
-                    && let Some(seed) = repo_seeds.get(target)
-                {
-                    let forbidden_repo = scope_tag_repo(alg, seed, ord, slot_idx, target)?;
-                    if stag == forbidden_repo {
-                        return Err(CoreError::InvalidBundle(format!(
-                            "withheld slot illegitimately hid an entry for filter_repo {target:?}"
-                        )));
-                    }
+                // Prove non-omission of `filter_repo` entries.
+                let seed = repo_seeds.get(target).ok_or_else(|| {
+                    CoreError::InvalidBundle(format!(
+                        "missing repo_scope_seed for filter_repo {target:?}: cannot prove non-omission"
+                    ))
+                })?;
+                if stag == scope_tag_repo(alg, seed, ord, slot_idx, target)? {
+                    return Err(CoreError::InvalidBundle(format!(
+                        "withheld slot illegitimately hid an entry for filter_repo {target:?}"
+                    )));
                 }
                 let leaf = entry_leaf(alg, slot_idx, &stag, &bdig)?;
                 leaves.push(leaf);

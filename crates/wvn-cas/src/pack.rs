@@ -4,7 +4,10 @@
 use std::collections::BTreeMap;
 
 use wvn_core::bounds::{MAX_PACK_ENTRIES, MAX_PACK_PAYLOAD_BYTES};
-use wvn_core::crypto::{Digest, HashAlg, blake3_hash, domain_digest, domains, hex_encode};
+use wvn_core::cbor::decode as cbor_decode;
+use wvn_core::crypto::{
+    Digest, HashAlg, blake3_hash, digest_bytes, domain_digest, domains, hex_encode,
+};
 use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{FixedUlid, SegmentId, decode_fixed_ulid};
 
@@ -481,8 +484,71 @@ pub type PackMemberMap = BTreeMap<(Vec<u8>, MemberKind), Vec<u8>>;
 /// Decoded `(PackFooter, widx_digest, PackMemberMap)` returned by [`parse_and_verify_pack`].
 pub type VerifiedPack = (PackFooter, Digest, PackMemberMap);
 
-/// Verify a `WVNPACK1` pack's footer checksum, `.widx` directory, and optionally decode raw (`0x00`)
-/// or zstd-compressed (`0x01`/`0x03`) members.
+/// Recompute a member's content ID from its uncompressed bytes (`PS-WIRE-PACK-01`).
+///
+/// `DataPack` members are addressed by the raw digest of their bytes, `TreePack` records by their
+/// domain-separated digest. Settlements and receipts are addressed by the signed inner payload.
+fn member_content_id(kind: MemberKind, hash_alg: HashAlg, body: &[u8]) -> Result<Digest> {
+    let domain = match kind {
+        MemberKind::WholeBlob | MemberKind::FastCdcChunk | MemberKind::RawDict0 => {
+            return Ok(digest_bytes(hash_alg, body));
+        }
+        MemberKind::SignedJobSettlement | MemberKind::SignedReceipt => {
+            let outer = cbor_decode(body)?;
+            let [payload, _sig] = outer.as_array()? else {
+                return Err(CoreError::InvalidPack(
+                    "signed settlement/receipt must be [payload, signature]".into(),
+                ));
+            };
+            let domain = if kind == MemberKind::SignedReceipt {
+                domains::RECEIPT
+            } else {
+                domains::SETTLEMENT
+            };
+            return Ok(domain_digest(hash_alg, domain, payload.as_bytes()?));
+        }
+        MemberKind::RetiredWidx => {
+            // The retired pack may have been of either kind.
+            parse_raw_widx_directory(body, PackKind::TreePack, hash_alg, None)
+                .or_else(|_| parse_raw_widx_directory(body, PackKind::DataPack, hash_alg, None))?;
+            return Ok(domain_digest(hash_alg, domains::WIDX, body));
+        }
+        MemberKind::Tree => domains::TREE,
+        MemberKind::ChunkManifest => domains::CHUNK_MANIFEST,
+        MemberKind::RevisionHeader => domains::REV,
+        MemberKind::IntentRecord => domains::INTENT,
+        MemberKind::ScopeManifest => domains::SCOPE,
+        MemberKind::CheckSpec => domains::CHECK_SPEC,
+        MemberKind::EnvFingerprint => domains::ENV_FP,
+        MemberKind::PolicyConfig => domains::POLICY,
+        MemberKind::ScopeManifestPage => domains::SCOPE_PAGE,
+        MemberKind::FileChangePage => domains::FC_PAGE,
+    };
+    cbor_decode(body)?;
+    Ok(domain_digest(hash_alg, domain, body))
+}
+
+fn verify_member_content(entry: &WidxEntry, hash_alg: HashAlg, body: &[u8]) -> Result<()> {
+    if body.len() != entry.uncompressed_len as usize {
+        return Err(CoreError::InvalidPack(format!(
+            "{:?} member is {} B, .widx declares {}",
+            entry.kind,
+            body.len(),
+            entry.uncompressed_len
+        )));
+    }
+    if member_content_id(entry.kind, hash_alg, body)?.bytes() != entry.member_id {
+        return Err(CoreError::InvalidPack(format!(
+            "{:?} member bytes do not match member_id {}",
+            entry.kind,
+            hex_encode(&entry.member_id)
+        )));
+    }
+    Ok(())
+}
+
+/// Verify a `WVNPACK1` pack's footer checksum and `.widx` directory, decode its raw (`0x00`) or
+/// zstd-compressed (`0x01`/`0x03`) members, and check every member's bytes against its `member_id`.
 pub fn parse_and_verify_pack(
     raw: &[u8],
     codec: Option<&dyn ZstdCodec>,
@@ -522,9 +588,7 @@ pub fn parse_and_verify_pack(
                 return Err(CoreError::InvalidPack("RawDict0 must use uncompressed flags=0x00".into()));
             }
             let body = frame[3..].to_vec();
-            if body.len() != e.uncompressed_len as usize {
-                return Err(CoreError::InvalidPack("RawDict0 length mismatch".into()));
-            }
+            verify_member_content(e, footer.hash_alg, &body)?;
             local_dicts.insert(e.member_id.clone(), body);
         }
     }
@@ -538,13 +602,7 @@ pub fn parse_and_verify_pack(
             return Err(CoreError::InvalidPack("WVNPACK1 frame header version/kind mismatch".into()));
         }
         let body = match frame[1] {
-            0x00 => {
-                let raw_b = frame[3..].to_vec();
-                if raw_b.len() != e.uncompressed_len as usize {
-                    return Err(CoreError::InvalidPack("uncompressed member size mismatch".into()));
-                }
-                raw_b
-            }
+            0x00 => frame[3..].to_vec(),
             0x01 => {
                 let zbytes = &frame[3..];
                 verify_rfc8878_header(zbytes, e.uncompressed_len as usize)?;
@@ -574,6 +632,7 @@ pub fn parse_and_verify_pack(
                 )));
             }
         };
+        verify_member_content(&e, footer.hash_alg, &body)?;
         out.insert((e.member_id, e.kind), body);
     }
 
@@ -609,37 +668,34 @@ pub fn parse_pack_physical_key(
     Ok((ulid.to_owned(), ep, seq))
 }
 
-/// Bijective `LocalPackStore` `a-p` nibble encoding (`PS-WIRE-DEL-01`, `LocalNames.injective`).
+/// Bijective `LocalPackStore` `a-p` nibble encoding (`PS-WIRE-DEL-01`, `LocalNames.localName`).
 ///
-/// Maps each byte of `SegmentId` into two lowercase letters in `'a'..='p'`, eliminating
-/// case-insensitive filesystem collisions on macOS/Windows without escaping ambiguity.
+/// Maps a `SegmentId` to its two nested directory names `(<high>, <low>)`: the high nibbles of every
+/// byte, then the low nibbles, each as `'a'..='p'`. This avoids case-insensitive filesystem collisions,
+/// and keeps each name within 128 bytes where one combined name could need 256.
 #[must_use]
-pub fn encode_local_nibble_segment(seg: &SegmentId) -> String {
-    let bytes = seg.as_str().as_bytes();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push((b'a' + (b >> 4)) as char);
-        out.push((b'a' + (b & 0x0F)) as char);
-    }
-    out
+pub fn encode_local_nibble_segment(seg: &SegmentId) -> (String, String) {
+    seg.as_str()
+        .bytes()
+        .map(|b| ((b'a' + (b >> 4)) as char, (b'a' + (b & 0x0F)) as char))
+        .unzip()
 }
 
 /// Inverse of [`encode_local_nibble_segment`].
-pub fn decode_local_nibble_segment(encoded: &str) -> Result<SegmentId> {
-    let b = encoded.as_bytes();
-    if b.is_empty() || b.len() % 2 != 0 {
+pub fn decode_local_nibble_segment(high: &str, low: &str) -> Result<SegmentId> {
+    if high.len() != low.len() {
         return Err(CoreError::InvalidIdentifier(
-            "nibble-encoded segment must be non-empty even length".into(),
+            "nibble directory names must have equal length".into(),
         ));
     }
-    let mut raw = Vec::with_capacity(b.len() / 2);
-    for pair in b.chunks_exact(2) {
-        if !(b'a'..=b'p').contains(&pair[0]) || !(b'a'..=b'p').contains(&pair[1]) {
+    let mut raw = Vec::with_capacity(high.len());
+    for (hi, lo) in high.bytes().zip(low.bytes()) {
+        if !(b'a'..=b'p').contains(&hi) || !(b'a'..=b'p').contains(&lo) {
             return Err(CoreError::InvalidIdentifier(
-                "nibble-encoded segment contains byte outside 'a'..='p'".into(),
+                "nibble directory name contains byte outside 'a'..='p'".into(),
             ));
         }
-        raw.push(((pair[0] - b'a') << 4) | (pair[1] - b'a'));
+        raw.push(((hi - b'a') << 4) | (lo - b'a'));
     }
     let s = String::from_utf8(raw)
         .map_err(|_| CoreError::InvalidIdentifier("decoded nibble segment not UTF-8".into()))?;
