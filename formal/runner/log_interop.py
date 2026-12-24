@@ -180,7 +180,9 @@ def published(tool, temp):
         env=env,
         stdout=subprocess.PIPE,
         text=True,
-        timeout=360,
+        # The complete signed generator can exceed six minutes while
+        # Lean compiles and both TLC traversals run on the same host.
+        timeout=20 * 60,
         check=True,
     )
     require(

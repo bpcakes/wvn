@@ -1,4 +1,5 @@
-//! Normative metered `CleanAutoRestack3Way` (`MAX_MYERS_WORK_UNITS = 262_144`) and `ProseGuard` (`PS-MUT-LAND-01`).
+//! Normative metered `CleanAutoRestack3Way` (`MAX_MYERS_WORK_UNITS = 262_144`,
+//! `MAX_PATIENCE_WORK_UNITS = 1_048_576`) and `ProseGuard` (`PS-MUT-LAND-01`).
 //!
 //! Bit-for-bit aligned with `MyersBudget.lean`, `PatienceAlignment.lean`, `MarkdownGuard.lean`,
 //! and `docs/vectors/verify_ring0_vectors.py`.
@@ -6,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use crate::bounds::{MAX_MYERS_WORK_UNITS, WHOLE_BLOB_MAX_BYTES};
+use crate::bounds::{MAX_MYERS_WORK_UNITS, MAX_PATIENCE_WORK_UNITS, WHOLE_BLOB_MAX_BYTES};
 use crate::unicode17::simple_casefold_u17;
 
 /// Split bytes into lines that keep their terminator (`TextLines.split`).
@@ -224,6 +225,7 @@ fn patience_myers_matching_budgeted(
     a: &[&[u8]],
     b: &[&[u8]],
     mut budget: Option<usize>,
+    patience_budget: &mut Option<usize>,
 ) -> MatchPairsResult {
     let mut out: Vec<(usize, usize)> = Vec::new();
     let mut work = vec![AlignStep::Partition {
@@ -267,7 +269,14 @@ fn patience_myers_matching_budgeted(
         if ma.is_empty() || mb.is_empty() {
             continue;
         }
-        let anchors = if ma.len() + mb.len() > 128 {
+        let span = ma.len() + mb.len();
+        let anchors = if span > 128 {
+            if let Some(ref mut p_fuel) = *patience_budget {
+                if *p_fuel < span {
+                    return None;
+                }
+                *p_fuel -= span;
+            }
             unique_line_anchors(ma, mb)
         } else {
             Vec::new()
@@ -305,8 +314,10 @@ fn canonical_edits_budgeted(
     base: &[&[u8]],
     side: &[&[u8]],
     budget: Option<usize>,
+    patience_budget: &mut Option<usize>,
 ) -> DiffHunksResult {
-    let (matches, fuel_left) = patience_myers_matching_budgeted(base, side, budget)?;
+    let (matches, fuel_left) =
+        patience_myers_matching_budgeted(base, side, budget, patience_budget)?;
     let mut raw_hunks: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut pb = 0usize;
     let mut ps = 0usize;
@@ -358,7 +369,8 @@ fn canonical_edits_budgeted(
 
 /// Normative metered `CleanAutoRestack3Way` (`PS-MUT-LAND-01`).
 ///
-/// Shares one `budget` (`MAX_MYERS_WORK_UNITS = 262_144` by default) across both alignments;
+/// Shares one Myers `budget` (`MAX_MYERS_WORK_UNITS = 262_144` by default) and the pinned
+/// `MAX_PATIENCE_WORK_UNITS = 1_048_576` anchor-scan allowance across both alignments;
 /// refuses NUL-containing binary blobs and blobs exceeding `WHOLE_BLOB_MAX_BYTES` (`256 KiB`).
 #[must_use]
 pub fn clean_auto_restack_3way_budgeted(
@@ -366,6 +378,24 @@ pub fn clean_auto_restack_3way_budgeted(
     left_raw: &[u8],
     right_raw: &[u8],
     budget: Option<usize>,
+) -> Option<(Vec<u8>, Option<usize>)> {
+    clean_auto_restack_3way_with_budgets(
+        base_raw,
+        left_raw,
+        right_raw,
+        budget,
+        Some(MAX_PATIENCE_WORK_UNITS),
+    )
+}
+
+/// Normative metered `CleanAutoRestack3Way` with explicit Myers and Patience budgets (`PS-MUT-LAND-01`).
+#[must_use]
+pub fn clean_auto_restack_3way_with_budgets(
+    base_raw: &[u8],
+    left_raw: &[u8],
+    right_raw: &[u8],
+    budget: Option<usize>,
+    mut patience_budget: Option<usize>,
 ) -> Option<(Vec<u8>, Option<usize>)> {
     if left_raw == right_raw {
         return Some((left_raw.to_vec(), budget));
@@ -389,8 +419,8 @@ pub fn clean_auto_restack_3way_budgeted(
     let l = split_lines_keep_nl(left_raw);
     let r = split_lines_keep_nl(right_raw);
 
-    let (ce_l, fuel_mid) = canonical_edits_budgeted(&b, &l, budget)?;
-    let (ce_r, fuel_end) = canonical_edits_budgeted(&b, &r, fuel_mid)?;
+    let (ce_l, fuel_mid) = canonical_edits_budgeted(&b, &l, budget, &mut patience_budget)?;
+    let (ce_r, fuel_end) = canonical_edits_budgeted(&b, &r, fuel_mid, &mut patience_budget)?;
 
     let el: Vec<(usize, usize, &[&[u8]])> = ce_l
         .iter()

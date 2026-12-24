@@ -75,7 +75,7 @@ theorem removed (hit : es.find? (targets x) = some e) (drop : e.advanced = none)
 structure Status where
   code : Nat
   landed : List Digest
-  queued : Bool
+  queued : Bool  -- observed before removal
   heads : List Digest
   cleared : Option Nat
   approvals : List (Nat × Digest)
@@ -98,11 +98,12 @@ theorem mixed {s : Status} (h : rev ∈ s.heads) (landed : rev ∈ s.landed) :
   exact anyHead.mpr ⟨rev,by simp [h],landed⟩
 
 def restore (s : Status) : Nat :=
-  if done s then 5 else if s.code = 7 then 7 else if s.queued then 4
+  if done s then 5 else if s.code = 7 then 7
   else if s.heads.length > 1 then 2 else if s.heads.length = 0 then 0 else if live s then 3 else 1
 
--- Publication gets its status from its validated head set. Queue exits
--- have a different input, which records any surviving admission.
+-- An admitted Change has at most one active row across all branches.
+-- Withdrawal consumes it. Only a writer publication advancing the row
+-- can keep a previously queued Change in status 4.
 inductive Recovery | withdraw | evict | abandon | clear
 
 def status (s : Status) : Recovery → Option Nat
@@ -134,6 +135,10 @@ theorem finality (h : done s = true) :
     status s .abandon = none ∧ status s .clear = none := by
   simp [status,restore,h]
 
+theorem withdrawalComplete (s : Status) : status s .withdraw ≠ some 4 := by
+  simp only [status,restore]
+  repeat' first | decide | split
+
 theorem evidence (ok : restore s = 3) :
     s.heads.length = 1 ∧ ∃ a ∈ s.approvals, s.heads = [a.2] ∧ ∀ k ∈ s.cleared, k < a.1 := by
   unfold restore at ok
@@ -151,5 +156,6 @@ theorem evidence (ok : restore s = 3) :
 #print axioms publication
 #print axioms cleared
 #print axioms finality
+#print axioms withdrawalComplete
 #print axioms evidence
 end Wvn.QueueAuthority

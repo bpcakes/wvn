@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Ring 0 v0.33 Pure-PQC Vector Generator & Standalone 2050 Stranger-Test Verifier.
+"""Reproducible Ring 0 v0.34 Pure-PQC Vector Generator & Standalone 2050 Stranger-Test Verifier.
 
 Dependencies: Python 3.11+ standard library (using stdlib `compression.zstd` on Python 3.14+ for
 `0x01`/`0x03` zstd frames) and OpenSSL 3.5+ / 4.x (`openssl` on PATH with FIPS 204 `ML-DSA-87` and
@@ -87,6 +87,7 @@ MAX_BUNDLE_META_PAGE_ROWS = 65_536           # Greedy 0..65,536-row column cap p
 MAX_BUNDLE_META_PAGE_BYTES = 16_777_216      # 16 MiB greedy BundleMetaPage CBOR cap (preflighted across all filters)
 MAX_BUNDLE_META_CAPACITY = 65_536 * MAX_BUNDLE_META_PAGE_ROWS  # 4,294,967,296 (2^32) upper count ceiling
 MAX_MYERS_WORK_UNITS = 262_144               # Metered Myers frontier + snake line-probe allowance (MyersBudget.lean)
+MAX_PATIENCE_WORK_UNITS = 1_048_576          # Shared Patience anchor-scan line allowance across both sides (MyersBudget.lean)
 
 KIND_MAX_UNCOMPRESSED = {
     1: 52_428_800,   # Tree: 50 MiB
@@ -1366,80 +1367,121 @@ def _myers_matching_pairs_budgeted(
     return None
 
 
+def _unique_line_anchors(ma: list[bytes], mb: list[bytes]) -> list[tuple[int, int]]:
+    ca = Counter(ma)
+    cb = Counter(mb)
+    pos_b = {line: j for j, line in enumerate(mb) if cb[line] == 1 and ca[line] == 1}
+    anchors_ab = [(i, pos_b[line]) for i, line in enumerate(ma) if line in pos_b]
+    if not anchors_ab:
+        return []
+    tails: list[int] = []
+    # Index-linked nodes avoid deep object chains when unwinding large files.
+    nodes: list[tuple[int, int, int]] = []
+    tail_idx: list[int] = []
+    for ia_u, jb in anchors_ab:
+        pos = bisect.bisect_left(tails, jb)
+        prior = -1 if pos == 0 else tail_idx[pos - 1]
+        node_id = len(nodes)
+        nodes.append((ia_u, jb, prior))
+        if pos == len(tails):
+            tails.append(jb)
+            tail_idx.append(node_id)
+        else:
+            tails[pos] = jb
+            tail_idx[pos] = node_id
+    lcs: list[tuple[int, int]] = []
+    cur = tail_idx[-1]
+    while cur >= 0:
+        ia_u, jb, cur = nodes[cur]
+        lcs.append((ia_u, jb))
+    lcs.reverse()
+    return lcs
+
+
+def _patience_myers_matching_both_budgets(
+    a: list[bytes],
+    b: list[bytes],
+    budget: int | None = MAX_MYERS_WORK_UNITS,
+    patience_budget: int | None = MAX_PATIENCE_WORK_UNITS,
+    a0: int = 0,
+    b0: int = 0,
+) -> tuple[list[tuple[int, int]], int | None, int | None] | None:
+    """Iterative PatienceAlignment.matching / MyersBudget.matching (`> 128` unique-line LIS + metered Myers).
+    Uses an explicit heap stack so deeply nested partitions never hit Python's recursion limit, and
+    charges `len(ma) + len(mb)` against `patience_budget` before each `> 128` anchor scan."""
+    out: list[tuple[int, int]] = []
+    # Stack frames: (0, a_lo, a_hi, b_lo, b_hi) for partition; (1, a_start, b_start, length) for matched run.
+    work: list[tuple[int, int, int, int, int]] = [(0, 0, len(a), 0, len(b))]
+    fuel_m = budget
+    fuel_p = patience_budget
+    while work:
+        step = work.pop()
+        if step[0] == 1:
+            _, sa, sb, slen, _ = step
+            for k in range(slen):
+                out.append((a0 + sa + k, b0 + sb + k))
+            continue
+        _, a_lo, a_hi, b_lo, b_hi = step
+        while a_lo < a_hi and b_lo < b_hi and a[a_lo] == b[b_lo]:
+            out.append((a0 + a_lo, b0 + b_lo))
+            a_lo += 1
+            b_lo += 1
+        suffix = 0
+        while a_lo < a_hi and b_lo < b_hi and a[a_hi - 1] == b[b_hi - 1]:
+            a_hi -= 1
+            b_hi -= 1
+            suffix += 1
+        if suffix:
+            work.append((1, a_hi, b_hi, suffix, 0))
+        if a_lo == a_hi or b_lo == b_hi:
+            continue
+        ma = a[a_lo:a_hi]
+        mb = b[b_lo:b_hi]
+        span = len(ma) + len(mb)
+        if span > 128:
+            if fuel_p is not None:
+                if fuel_p < span:
+                    return None
+                fuel_p -= span
+            anchors = _unique_line_anchors(ma, mb)
+        else:
+            anchors = []
+        if not anchors:
+            res_m = _myers_matching_pairs_budgeted(ma, mb, fuel_m)
+            if res_m is None:
+                return None
+            mp, fuel_m = res_m
+            for x, y in mp:
+                out.append((a0 + a_lo + x, b0 + b_lo + y))
+            continue
+        # Push right-to-left so the leftmost sub-partition pops (and consumes both budgets) first.
+        cur_a_hi = a_hi
+        cur_b_hi = b_hi
+        for ia, jb in reversed(anchors):
+            ax = a_lo + ia
+            by = b_lo + jb
+            work.append((0, ax + 1, cur_a_hi, by + 1, cur_b_hi))
+            work.append((1, ax, by, 1, 0))
+            cur_a_hi = ax
+            cur_b_hi = by
+        work.append((0, a_lo, cur_a_hi, b_lo, cur_b_hi))
+    return out, fuel_m, fuel_p
+
+
 def patience_myers_matching_budgeted(
     a: list[bytes],
     b: list[bytes],
     budget: int | None = MAX_MYERS_WORK_UNITS,
     a0: int = 0,
     b0: int = 0,
+    *,
+    patience_budget: int | None = MAX_PATIENCE_WORK_UNITS,
 ) -> tuple[list[tuple[int, int]], int | None] | None:
     """Exact PatienceAlignment.matching / MyersBudget.matching (`> 128` unique-line LIS + metered Myers)."""
-    n, m = len(a), len(b)
-    if n == 0 or m == 0:
-        return [], budget
-    p = 0
-    while p < n and p < m and a[p] == b[p]:
-        p += 1
-    s = 0
-    while s < (n - p) and s < (m - p) and a[n - 1 - s] == b[m - 1 - s]:
-        s += 1
-    pre = [(a0 + i, b0 + i) for i in range(p)]
-    suf = [(a0 + n - s + i, b0 + m - s + i) for i in range(s)]
-    ma = a[p : n - s]
-    mb = b[p : m - s]
-    if not ma or not mb:
-        return pre + suf, budget
-    if len(ma) + len(mb) <= 128:
-        res_m = _myers_matching_pairs_budgeted(ma, mb, budget)
-        if res_m is None:
-            return None
-        mp, fuel_out = res_m
-        return pre + [(a0 + p + x, b0 + p + y) for x, y in mp] + suf, fuel_out
-    ca = Counter(ma)
-    cb = Counter(mb)
-    pos_b = {line: j for j, line in enumerate(mb) if cb[line] == 1 and ca[line] == 1}
-    anchors_ab = [(i, pos_b[line]) for i, line in enumerate(ma) if line in pos_b]
-    if not anchors_ab:
-        res_m = _myers_matching_pairs_budgeted(ma, mb, budget)
-        if res_m is None:
-            return None
-        mp, fuel_out = res_m
-        return pre + [(a0 + p + x, b0 + p + y) for x, y in mp] + suf, fuel_out
-    tails: list[int] = []
-    tail_nodes: list[tuple[int, int, Any]] = []
-    for ia_u, jb in anchors_ab:
-        pos = bisect.bisect_left(tails, jb)
-        prior = None if pos == 0 else tail_nodes[pos - 1]
-        node = (ia_u, jb, prior)
-        if pos == len(tails):
-            tails.append(jb)
-            tail_nodes.append(node)
-        else:
-            tails[pos] = jb
-            tail_nodes[pos] = node
-    lcs: list[tuple[int, int]] = []
-    cur_n: Any = tail_nodes[-1]
-    while cur_n is not None:
-        lcs.append((cur_n[0], cur_n[1]))
-        cur_n = cur_n[2]
-    lcs.reverse()
-    mid_out: list[tuple[int, int]] = []
-    la, lb = 0, 0
-    fuel_cur = budget
-    for ia, ib in lcs:
-        sub_r = patience_myers_matching_budgeted(ma[la:ia], mb[lb:ib], fuel_cur, a0 + p + la, b0 + p + lb)
-        if sub_r is None:
-            return None
-        sub_m, fuel_cur = sub_r
-        mid_out.extend(sub_m)
-        mid_out.append((a0 + p + ia, b0 + p + ib))
-        la, lb = ia + 1, ib + 1
-    sub_tail = patience_myers_matching_budgeted(ma[la:], mb[lb:], fuel_cur, a0 + p + la, b0 + p + lb)
-    if sub_tail is None:
+    res = _patience_myers_matching_both_budgets(a, b, budget=budget, patience_budget=patience_budget, a0=a0, b0=b0)
+    if res is None:
         return None
-    sub_tm, fuel_cur = sub_tail
-    mid_out.extend(sub_tm)
-    return pre + mid_out + suf, fuel_cur
+    return res[0], res[1]
 
 
 def _patience_myers_matching_pairs(
@@ -1449,20 +1491,21 @@ def _patience_myers_matching_pairs(
     b0: int = 0,
     budget: int | None = None,
 ) -> list[tuple[int, int]] | None:
-    res = patience_myers_matching_budgeted(a, b, budget=budget, a0=a0, b0=b0)
+    res = patience_myers_matching_budgeted(a, b, budget=budget, a0=a0, b0=b0, patience_budget=None if budget is None else MAX_PATIENCE_WORK_UNITS)
     return None if res is None else res[0]
 
 
-def _canonical_edits_budgeted(
+def _canonical_edits_both_budgets(
     base: list[bytes],
     side: list[bytes],
     budget: int | None = None,
-) -> tuple[list[tuple[int, int, int, int]], int | None] | None:
+    patience_budget: int | None = None,
+) -> tuple[list[tuple[int, int, int, int]], int | None, int | None] | None:
     """Extract edit hunks (b1, b2, s1, s2) and shift ambiguous pure-insert/pure-delete/lockstep runs downward."""
-    m_res = patience_myers_matching_budgeted(base, side, budget=budget)
+    m_res = _patience_myers_matching_both_budgets(base, side, budget=budget, patience_budget=patience_budget)
     if m_res is None:
         return None
-    matches, fuel_left = m_res
+    matches, fuel_left, pfuel_left = m_res
     raw_hunks: list[list[int]] = []
     pb, ps = 0, 0
     for bi, si in matches:
@@ -1496,7 +1539,16 @@ def _canonical_edits_budgeted(
             else:
                 break
         out.append([b1, b2, s1, s2])
-    return [(h[0], h[1], h[2], h[3]) for h in out], fuel_left
+    return [(h[0], h[1], h[2], h[3]) for h in out], fuel_left, pfuel_left
+
+
+def _canonical_edits_budgeted(
+    base: list[bytes],
+    side: list[bytes],
+    budget: int | None = None,
+) -> tuple[list[tuple[int, int, int, int]], int | None] | None:
+    res = _canonical_edits_both_budgets(base, side, budget=budget, patience_budget=None if budget is None else MAX_PATIENCE_WORK_UNITS)
+    return None if res is None else (res[0], res[1])
 
 
 def _canonical_edits(base: list[bytes], side: list[bytes], budget: int | None = None) -> list[tuple[int, int, int, int]] | None:
@@ -1509,27 +1561,31 @@ def diff3_merge_budgeted(
     left_raw: bytes,
     right_raw: bytes,
     budget: int | None = MAX_MYERS_WORK_UNITS,
+    *,
+    patience_budget: int | None = MAX_PATIENCE_WORK_UNITS,
 ) -> tuple[bytes, int | None] | None:
-    """Metered MyersBudget.merge (`CleanAutoRestack3Way`, PS-MUT-LAND-01): shares `budget` across both sides."""
+    """Metered MyersBudget.merge (`CleanAutoRestack3Way`, PS-MUT-LAND-01): shares both Myers and Patience budgets across both sides."""
     if left_raw == right_raw:
         return left_raw, budget
     if left_raw == base_raw:
         return right_raw, budget
     if right_raw == base_raw:
         return left_raw, budget
+    if len(base_raw) > 262_144 or len(left_raw) > 262_144 or len(right_raw) > 262_144:
+        return None
     if b"\x00" in base_raw or b"\x00" in left_raw or b"\x00" in right_raw:
         return None
     b = _split_lines_keep_nl(base_raw)
     l = _split_lines_keep_nl(left_raw)
     r = _split_lines_keep_nl(right_raw)
-    res_l = _canonical_edits_budgeted(b, l, budget=budget)
+    res_l = _canonical_edits_both_budgets(b, l, budget=budget, patience_budget=patience_budget)
     if res_l is None:
         return None
-    ce_l, fuel_mid = res_l
-    res_r = _canonical_edits_budgeted(b, r, budget=fuel_mid)
+    ce_l, fuel_mid, pfuel_mid = res_l
+    res_r = _canonical_edits_both_budgets(b, r, budget=fuel_mid, patience_budget=pfuel_mid)
     if res_r is None:
         return None
-    ce_r, fuel_end = res_r
+    ce_r, fuel_end, _pfuel_end = res_r
     el = [(b1, b2, l[s1:s2]) for b1, b2, s1, s2 in ce_l]
     er = [(b1, b2, r[s1:s2]) for b1, b2, s1, s2 in ce_r]
     il, ir = 0, 0
@@ -9030,6 +9086,24 @@ def generate_and_verify_all(dump_json: Path | None = None, export_dir: Path | No
         assert diff3_merge_nonoverlapping(swap_base_raw, swap_left_raw, swap_edita_raw) is None
         swap_outb_raw = diff3_merge_nonoverlapping(swap_base_raw, swap_left_raw, swap_editb_raw)
         assert swap_outb_raw == "".join(["head 0 left\n"] + ps_head[1:] + ["block B 1\n", "block B 2 EDITED\n", "block B 3\n"] + ps_blk_a + ps_tail[:-1] + ["tail 69 left\n"]).encode("utf-8")
+        # v0.34 Patience anchor-scan budget (`MAX_PATIENCE_WORK_UNITS = 1_048_576`) & iterative stack safety:
+        # 500 nested anchor levels (~882k line scans <= 1_048_576) merge cleanly; 1_000 levels (~3.26M) fail closed without RecursionError.
+        def _nested_anchor_file(levels: int, mark: str, tail: str) -> bytes:
+            parts = [f"{mark}\n{k + 1}\n{k}\n" for k in range(levels)]
+            parts.append(f"{levels}\n")
+            parts.extend(f"{mark}{i % 3}\n" for i in range(130))
+            parts.append("keep 1\nkeep 2\n" + tail)
+            return "".join(parts).encode("utf-8")
+        assert diff3_merge_nonoverlapping(
+            _nested_anchor_file(500, "p", ""),
+            _nested_anchor_file(500, "q", ""),
+            _nested_anchor_file(500, "p", "right\n"),
+        ) == _nested_anchor_file(500, "q", "right\n")
+        assert diff3_merge_nonoverlapping(
+            _nested_anchor_file(1_000, "p", ""),
+            _nested_anchor_file(1_000, "q", ""),
+            _nested_anchor_file(1_000, "p", "right\n"),
+        ) is None
         ext_op_id = digest_obj(b"ext-deploy-op-1", 1)
         o_ext1, li_ext1 = [
             "acme", 3, "deploy:prod", 91, "run_1", run2_mldsa.key_id,

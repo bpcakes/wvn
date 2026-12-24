@@ -393,6 +393,12 @@ WILDCARDS = {f"docs/{s.upper()}tips.md" for s in STEMS}
 
 
 def policy_controls():
+    for path in (".md", "docs/.MD", "agents.md/notes.md", "CLAUDE.md/sub/readme.md"):
+        yield 353, [path.encode(), False, b"", b"x"], False
+    for stem in STEMS:
+        yield 353, [f"doc/{stem.upper()}-rules.Md/sub/ok.md".encode(), False, b"", b"x"], False
+        # Only a folded segment matching the full exclusion is reserved.
+        yield 353, [f"doc/{stem}.md.in/sub/ok.md".encode(), False, b"", b"x"], True
     for path in sorted(WILDCARDS):
         yield 353, [path.encode(), False, b"", b"x"], False
     for ext in (".md", "-tips.md", "_tips.MD", ".tips.md"):
@@ -492,7 +498,105 @@ def budgeted():
     yield 374, [base, other, b"C\n" * 4096, 65536], None
 
 
+def nested(levels, mark, extra=0):
+    """Only line k is unique at level k. Its removal exposes k+1."""
+    parts = [mark + b"\n"] * extra
+    for k in range(levels):
+        parts.extend((mark + b"\n", f"{k+1}\n{k}\n".encode()))
+    parts.append(f"{levels}\n".encode())
+    parts.extend(mark + f"{k % 3}\n".encode() for k in range(130))
+    return b"".join(parts) + b"keep 1\nkeep 2\n"
+
+
+def nested_cost(levels, extra=0):
+    """Exact (Myers, Patience) work for p against q with extra q lines."""
+    # The left gap before each anchor strips the shared k+1 suffix.
+    # Its edit distance is two, except in the first padded gap.
+    # The final disjoint 130 by 130 gap has distance 260 and no anchors.
+    def frontier(d):
+        return (d + 1) * (d + 2) // 2
+
+    myers = frontier(2 + extra) + (levels - 1) * frontier(2) + frontier(260)
+    scans = sum(6 * k + 262 for k in range(1, levels + 1)) + extra + 260
+    return myers, scans
+
+
+MYERS = 262_144
+PATIENCE = 1_048_576
+
+
+def patience_cases():
+    """Meter only stripped nonempty rectangles above the 128-line threshold."""
+    for levels in (500, 1000):
+        base, left = nested(levels, b"p"), nested(levels, b"q")
+        args = [base, left, base + b"right\n"]
+        work, scans = nested_cost(levels)
+        assert work < MYERS and (scans <= PATIENCE) == (levels == 500)
+        merged = left + b"right\n" if levels == 500 else None
+        yield 354, args, merged
+        yield 374, [*args, MYERS], [MYERS - work, merged] if merged else None
+        # The three-argument alignment form uses the same fixed Patience cap.
+        pairs = [[3*k + i, 3*k + i] for k in range(levels) for i in (1, 2)]
+        pairs.extend([[i, i] for i in (3*levels, 3*levels + 131, 3*levels + 132)])
+        yield 374, [base, left, MYERS], [MYERS - work, pairs] if merged else None
+
+    # Disjoint edits. Each side fits independently. Padding only the
+    # first left gap gives exactly cap-1, cap, cap+1 combined visits.
+    a, b = nested(398, b"p"), nested(353, b"p")
+    y = nested(353, b"q")
+    for extra in (1, 2, 3):
+        x = nested(398, b"q", extra)
+        m1, p1 = nested_cost(398, extra)
+        m2, p2 = nested_cost(353)
+        assert p1 + p2 == PATIENCE + extra - 2
+        work = m1 + m2
+        args = [a + b, x + b, a + y]
+        merged = x + y if extra <= 2 else None
+        yield 354, args, merged
+        yield 374, [*args, MYERS], [MYERS - work, merged] if merged else None
+        if extra == 2:
+            yield 374, [*args, work], [0, merged]
+            yield 374, [*args, work - 1], None
+        if extra == 3:
+            yield 374, [args[0], args[2], args[1], MYERS * 2], None
+
+    # One unique separator introduces sibling partitions. The parent
+    # scan plus both subtrees overrun the cap within the first alignment.
+    gap = b"separator\n"
+    base = a + gap + b
+    left = nested(398, b"q") + gap + y
+    yield 354, [base, left, base + b"right\n"], None
+    yield 374, [base, left, MYERS], None
+
+
+def compare_patience(ns):
+    """Distinguish a Patience rejection from an ordinary diff3 conflict."""
+    from .wire import require
+
+    require(ns["MAX_MYERS_WORK_UNITS"] == MYERS and
+            ns["MAX_PATIENCE_WORK_UNITS"] == PATIENCE, "restack limits")
+    align = ns["_patience_myers_matching_both_budgets"]
+    for span in (128, 129):
+        # No anchors. The larger scan must still be paid before Myers.
+        a, b = [b"a\n"] * 64, [b"b\n"] * (span - 64)
+        charge = span if span > 128 else 0
+        result = align(a, b, MYERS, charge)
+        require(result is not None and result[2] == 0, "Patience threshold")
+        if charge:
+            require(align(a, b, MYERS, charge - 1) is None, "Patience shortfall")
+    for n in (500, 1000):
+        base, left = nested(n, b"p"), nested(n, b"q")
+        myers, scans = nested_cost(n)
+        files = [base, left, base + b"right\n"]
+        merge = ns["diff3_merge_budgeted"]
+        require(merge(*files, myers, patience_budget=scans) == (left + b"right\n", 0),
+                "exact nested allowance")
+        require(merge(*files, MYERS, patience_budget=scans - 1) is None,
+                "nested Patience shortfall")
+
+
 def cases():
+    yield from patience_cases()
     yield from budgeted()
     yield from markdown()
     yield from merges()
@@ -589,6 +693,7 @@ def compare_script(script):
     """Call only after the standalone verifier's source digest has matched."""
     ns = run_path(str(script))
     compare_lock_graphs(ns)
+    compare_patience(ns)
     from . import revert_vectors
 
     revert_vectors.compare(ns)

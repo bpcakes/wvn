@@ -803,25 +803,46 @@ fn merge_of_many_unique_lines_does_not_exhaust_the_stack() {
 fn merge_of_deeply_nested_anchors_does_not_exhaust_the_stack() {
     // Line `k + 1` is unique only once line `k` has been used as an anchor, so each partition
     // contains exactly one more, nested, partition.
-    const LEVELS: usize = 1_000;
-    let file = |mark: &str, tail: &str| {
+    let build = |levels: usize, mark: &str, tail: &str| {
         let mut text = String::new();
-        for k in 0..LEVELS {
+        for k in 0..levels {
             text += &format!("{mark}\n{}\n{k}\n", k + 1);
         }
-        text += &format!("{LEVELS}\n");
+        text += &format!("{levels}\n");
         for i in 0..130 {
             text += &format!("{mark}{}\n", i % 3);
         }
         text + "keep 1\nkeep 2\n" + tail
     };
+    // 500 nested levels (~882k line scans <= MAX_PATIENCE_WORK_UNITS = 1_048_576) merge cleanly
+    // on a small 256 KiB stack without recursion overflow.
     let merged = merge_on_stack(
         256 * 1024,
-        file("p", ""),
-        file("q", ""),
-        file("p", "right\n"),
+        build(500, "p", ""),
+        build(500, "q", ""),
+        build(500, "p", "right\n"),
     );
-    assert_eq!(merged, Some(file("q", "right\n")));
+    assert_eq!(merged, Some(build(500, "q", "right\n")));
+
+    // Crafted quadratic Patience bombs (1,000 levels ~16 KB and 7,500 levels ~135 KB) exhaust
+    // MAX_PATIENCE_WORK_UNITS and fail closed quickly instead of stalling for seconds.
+    assert_eq!(
+        merge_on_stack(
+            256 * 1024,
+            build(1_000, "p", ""),
+            build(1_000, "q", ""),
+            build(1_000, "p", "right\n"),
+        ),
+        None
+    );
+    assert_eq!(
+        clean_auto_restack_3way(
+            build(7_500, "p", "").as_bytes(),
+            build(7_500, "q", "").as_bytes(),
+            build(7_500, "p", "right\n").as_bytes(),
+        ),
+        None
+    );
 }
 
 #[test]

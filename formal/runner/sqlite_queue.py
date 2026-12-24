@@ -508,3 +508,35 @@ def check_enqueue_policy():
                 ensure(snapshot(restarted) == snapshot(reader), "unstable queue on restart")
                 ensure(snapshot(restarted)[1] == [("acme", 2)], "incorrect admission high water")
     print("PASS SQLite active and candidate policy branches, bootstrap, rejected allocation and restart")
+
+
+def check_branch_admission():
+    """The live key excludes the Branch. A withdrawal releases it at commit."""
+    original = ROWS[0]
+    moved = ("acme", "next", "A", 3, "a1", None, None, None)
+    for scope in (None, "acme"):
+        with pair() as (db, reader, path):
+            queues(db, scope)
+            before = snapshot(reader)
+            # A different Repository can already have its own Change A.
+            if scope is None:
+                ensure(ROWS[5] in before[0], "Repository isolation")
+            for branch in ("main", "next"):
+                retry = (moved[0], branch, *moved[2:])
+                bad(lambda: db.execute(ENQUEUE, retry))
+                ensure(snapshot(db) == before == snapshot(reader), "active admission replaced")
+
+            with tx(db):
+                remove(db, original, "withdraw")
+                ensure(snapshot(reader) == before, "uncommitted withdrawal visible")
+            after = snapshot(reader)
+            ensure(after[0] == sorted(set(before[0]) - {original}), "wrong admission removed")
+            ensure(after[1:] == before[1:], "approval or high water lost on withdrawal")
+            with closing(sqlite3.connect(path / "wal.db")) as restarted:
+                ensure(snapshot(restarted) == after, "withdrawal lost on restart")
+                with tx(restarted):
+                    restarted.execute(ENQUEUE, moved)
+                rows, counts, votes = snapshot(reader)
+                ensure(rows == sorted([*after[0], moved]), "branch move did not commit")
+                ensure(dict(counts)["acme"] == 3 and votes == before[2], "allocation or votes")
+    print("PASS SQLite one active Change per Repository, two branches, withdrawal and restart")

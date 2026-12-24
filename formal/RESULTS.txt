@@ -1,11 +1,11 @@
-wvn v0.33 formal verification record
-RFC SHA-256 674a002e2057b4d9d94195f1f4b3bdb7efe657f8a36482e5373a2a3b40d4bc73
-Glossary SHA-256 c9c1819e0d4789b8ff32834cea7f8396912aa614f38fecc5ef04fde9712ed94e
-Protocol SHA-256 2ff0685160bbe6fd203e8895beabd0fdc20456c658dea49e3e4d4bd0daa4c6fc
-Vectors SHA-256 33a6dd5ce1b03809829cc295a5c6782e36755fc6a685f1815e0de2c76ffa18ba
-Input SHA-256 0f30156181055e603c6ffa0518d8e0811f72ad38c1b7068bfa6bbb491fe9dccb
-Corpus SHA-256 d338f93aaebffed827484e65b6025b1c5417bd882b889fe73039c915fd9fab8f
-Recorded 2026-12-24 08:48:16 UTC
+wvn v0.34 formal verification record
+RFC SHA-256 b1b142e24a8b5965312dfbb8d76815b152afef8010f5dc72fd1baffbe9ac97b0
+Glossary SHA-256 72b85b09bffaf16d17dc9a50c3d510a778ecbaf9573a600a5a320257e1f9cb04
+Protocol SHA-256 287b33650583d7c0fd7b79576ff634289d98c4441c3929c40b96c7f2dbec1a1c
+Vectors SHA-256 a89c3cc4a74d0fa77d9debe44d37727e76f4d007106699afa1fa42240860016a
+Input SHA-256 34ef0c2cbbd374957d29205e8d21f417dd7a803ed01aec290b9b0aec9b9e3479
+Corpus SHA-256 1dba014498a69388842e73bac0d791b7027fee69f8697315bad7403092d558e7
+Recorded 2026-12-24 20:06:35 UTC
 Spec Ring 0  0 Conflict, 0 Partial, 0 Open, 21/21 Closed
 Spec Ring 1  0 Conflict, 8 Partial, 0 Open, 0/8 Closed
 Impl Ring 0  21 Open, 0 Partial, 0/21 Closed
@@ -14,7 +14,7 @@ Spec  All 21 Ring 0 groups marked Closed with zero Conflicts. A current full rec
 HOLD Impl  29 unresolved implementation groups across both rings
   Spec Partial  G01, V02, D01, D02, T01, K01, E01, E02
   Impl Open  A01, A02, A03, S01, S02, S03, S04, S05, S06, S08, V01, V03, C01, C02, C03, C04, C05, R01, R02, T02, X01, G01, V02, D01, D02, T01, K01, E01, E02
-40 mapped RFC lines and 476 checked evidence links
+40 mapped RFC lines and 496 checked evidence links
 
 Reproduce with python3 formal/check.py --record
 Check freshness with python3 formal/check.py --status
@@ -24,8 +24,8 @@ Results cover modeled rules and assumptions. Passing this run alone does not cle
 
 Python 3.15.2, SQLite 3.54.1, leanprover/lean4:v4.22.0
 Single-log scope  PS-PROJ-01..08, 8 models, 16,457 states per traversal, 42,570/42,570 changing edges compared, 122,465 Lean decisions
-Single-log scope  124 negative controls, 110 reachability witnesses, 37 core SQLite checks
-Single-log scope  375 Lean files and 3,132 audits in 18 Ring 0 areas
+Single-log scope  124 negative controls, 110 reachability witnesses, 38 core SQLite checks
+Single-log scope  375 Lean files and 3,147 audits in 18 Ring 0 areas
 16,457 distinct states summed over 8 separate positive model graphs per traversal
 8 configured temporal properties
 Tool Lean (version 4.22.0, arm64-apple-darwin23.6.0, commit ba2cbbf09d4978f416e0ebd1fceeebc2c4138c05, Release)
@@ -75,6 +75,7 @@ PASS SQLite check_qualification_cut  core policy-owned receipt, inclusive age, t
 PASS SQLite check_historical_roles  core historical roles, two rewrites, same digest in another slot, tombstone and missing directory
 PASS SQLite check_purge_recovery  core 64 purge restart cuts, reader drain, distinct pack/checkpoint/cache and durable confirmation
 PASS SQLite check_queue_fence  core RepoQueueSeq across seven mutations, shared reads and all six group-consumption orders
+PASS SQLite check_branch_admission  core one active Change per Repository, two branches, withdrawal and restart
 PASS SQLite check_permission_replay  core three queue stops, nine initiating credentials, live sponsor roles and restart
 PASS SQLite check_live_parent  core ever-landed bases, abandoned follow-up, divergent landed head and exact approval
 PASS SQLite check_constraint_stop  core dependency, co-landing and combined stops across four exits, restart and two resets
@@ -156,7 +157,7 @@ PASS Lean LocalNames  8 axiom reports
 PASS Lean CorePack  13 axiom reports
 PASS Lean SignedRecords  22 axiom reports
 PASS Lean RecordEquality  5 axiom reports
-PASS Lean ProseGuard  5 axiom reports
+PASS Lean ProseGuard  7 axiom reports
 PASS Lean ReleaseEvidence  3 axiom reports
 PASS Lean QueuePeriod  11 axiom reports
 PASS Lean RedactionAuthority  10 axiom reports
@@ -262,7 +263,7 @@ PASS Lean AuthorityRoster  8 axiom reports
 PASS Lean CallerEvidence  13 axiom reports
 PASS Lean BonsaiProjection  12 axiom reports
 PASS Lean RetryLookup  5 axiom reports
-PASS Lean MyersBudget  18 axiom reports
+PASS Lean MyersBudget  25 axiom reports
 PASS Lean InventoryPlan  5 axiom reports
 PASS Lean ReceiptBytes  7 axiom reports
 PASS Lean CatalogAudit  4 axiom reports
@@ -414,7 +415,7 @@ PASS Lean ModuleReplay  10 axiom reports
 PASS Lean QueueDisclosure  9 axiom reports
 PASS Lean QueueSequence  12 axiom reports
 PASS Lean EvictionCut  6 axiom reports
-PASS Lean QueueAuthority  11 axiom reports
+PASS Lean QueueAuthority  12 axiom reports
 PASS Lean WriterRevision  5 axiom reports
 PASS Lean DelegationOracle  2 axiom reports
 PASS Lean WaiverEvidence  8 axiom reports
@@ -440,7 +441,7 @@ PASS Lean BranchProtection  15 axiom reports
 PASS Lean EnqueuePolicy  7 axiom reports
 PASS Lean RetryProvenance  8 axiom reports
 PASS Lean ExportAdmission  9 axiom reports
-PASS Lean QueueCut  11 axiom reports
+PASS Lean QueueCut  16 axiom reports
 PASS Lean WriterPublication  5 axiom reports
 PASS Lean ReviewHistory  9 axiom reports
 PASS Lean GroupReservation  6 axiom reports
@@ -461,8 +462,8 @@ PASS Lean TrainView  20 axiom reports
 PASS Lean QueueRevocation  14 axiom reports
 PASS Lean RefinementOracle  2 axiom reports
 PASS Lean Oracle  3 axiom reports
-PASS Lean 3132 audited declarations including combined imports
-PASS oracle  218873 CBOR decisions and rejections, 3 stream errors, Ring 0 with 67942 single-log interop cases, 204 single-log operations exercised (15,523 erasure timing, 7,314 exact inverse and 15,872 MergeConflict path decisions)
+PASS Lean 3147 audited declarations including combined imports
+PASS oracle  218915 CBOR decisions and rejections, 3 stream errors, Ring 0 with 67951 single-log interop cases, 204 single-log operations exercised (15,523 erasure timing, 7,314 exact inverse and 15,872 MergeConflict path decisions)
 PASS native wvn-spec-oracle  verified all CBOR and stream cases
 PASS pinned generator  16 SignedJournalFrames, 5 store and bundle runs, 13 complex valid histories, 88 checked negative controls
 PASS structural bounds  961 scalar and boundary cases across 22 entry tags including typed operator commands
@@ -481,7 +482,7 @@ PASS scope layout  227 comparisons of page and row lengths, including the publis
 PASS signed jobs  3,326 cold settlement decisions, 45 ExternalEffect cases and 7,044 Runner ledger comparisons
 PASS MergeTrain  27 receipt indexes, 39 cross-branch allocations, 36 retry observations and 38 autonomous and grouped landing decisions
 PASS residual diff  119 path decisions, 18 signed generator cases, 46 signed lock graph probes and 131 physical projections
-PASS restack  830 Markdown decisions, 1,148 alignments, 3,645 line merges and 47 irreversible path cases
+PASS restack  846 Markdown decisions, 1,148 alignments, 3,651 line merges and 47 irreversible path cases
 PASS protected paths and all four signed lock graph roles, including local workspace origins
 PASS PolicyCut  21 policy bindings, 30 landing checks and 576 policy edit cases
 PASS policy source  105 normalized declaration decisions over 7 Check fields and 11 branch fields
@@ -494,7 +495,7 @@ PASS attachments  78 log, trace, IntentRecord and environment decisions across 2
 PASS qualification  62 cases including distinct negative fixture, strict lease and pre-frame Pack identity
 PASS filtered inventories  78 SQLite cuts with 297 plans, 167 rejection cases and 5 physical Pack measurements
 PASS pre-append checks  65 frame and restore cases, 83 joined prefix cuts and 49 independent rejection probes
-PASS work budget  8,092 metered alignment and three-way merge cases including NUL and exhaustion
+PASS work budget  8,103 metered cases including NUL and shared Myers and Patience limits
 PASS authority replay  83 signed history cuts and 320 rejection cases including ExternalEffect retry evidence
 PASS approval  140 branch and clearing cases, 131 paired cuts, 114 primary branch decisions
 PASS publication  24,696 parent-delta comparisons, 24 autonomous origins, 20 Release provenance cases
@@ -504,7 +505,7 @@ PASS retraction  533 cut, path, archive and overlap checks, 12 empty residual sa
 PASS queue  74 local removal observations, 328 co-landing preimages and 281 group and dependency cuts
 PASS queue authority  22 exchange probes, 19 shared-read cases, 3,458 status decisions and 122 filtered landing checks
 PASS product  790 effect bounds for signed cuts, local operations and independent mutations
-PASS filtered replay  172 decoded prefix probes including 50 withdrawal and re-admission cases, 235 raw journal decisions
+PASS filtered replay  175 decoded prefix probes including cross-branch admission, 241 raw journal decisions
 PASS Enqueue  active and candidate policy checks agree with full and filtered reference replay
 PASS permission  5,211 stop and replay cases, 459 solo and ancestor decisions, 422 credential checks and 61 live-parent observations
 PASS auto_enqueue  six signed histories, both views, all four declarations and caller reset
@@ -521,7 +522,7 @@ PASS journal tip  erasure 94d2b576182bd47082ac6a36e9fbb60bc7764394906f1a5a277ce5
 PASS journal tip  consolidated 44b6b1c049c5cc6ca95099d014eb2494ea2bc719b8f6f9dfed6155aaa8fb916c
 PASS journal tip  retry 525ffcdf5d34bcb36c18b0f35ce67bc6fbef4ebc93bc6648f2725491f7263594
 PASS native terminology in glossary, architecture, protocol and formal documentation
-PASS protocol  48 clauses, 948 checked evidence links, 22 log tags, 37 domain separators
+PASS protocol  48 clauses, 985 checked evidence links, 22 log tags, 37 domain separators
 PASS inventory  18 areas, 375 Lean files, 8 bounded models, 29 obligation groups
 PASS 8 bounded models, 124 negative controls, 110 reachability witnesses, 375 Lean files
 PASS IdentityTokenMachine  2,800 distinct states
@@ -766,4 +767,4 @@ PASS ParallelMergeTrainMachine  744 distinct states
   reachable  NoForwardDependency  RetractRange -> EraseLater -> RebuildRange
   reachable  NoFullErase  RetractRange -> EraseLater -> RebuildRange
   reachable  NoEarlyReject  ErasedAtCut
-Record SHA-256 0bccb698eea8096b15666c68e1f4efb82550b3b20cb49dae37bde1e09901e1e5
+Record SHA-256 206d4d5cf8e047eccb0ce5815e822208c8acd16e4677a43932d0183a15b49817

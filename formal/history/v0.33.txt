@@ -1,0 +1,769 @@
+wvn v0.33 formal verification record
+RFC SHA-256 674a002e2057b4d9d94195f1f4b3bdb7efe657f8a36482e5373a2a3b40d4bc73
+Glossary SHA-256 c9c1819e0d4789b8ff32834cea7f8396912aa614f38fecc5ef04fde9712ed94e
+Protocol SHA-256 2ff0685160bbe6fd203e8895beabd0fdc20456c658dea49e3e4d4bd0daa4c6fc
+Vectors SHA-256 33a6dd5ce1b03809829cc295a5c6782e36755fc6a685f1815e0de2c76ffa18ba
+Input SHA-256 0f30156181055e603c6ffa0518d8e0811f72ad38c1b7068bfa6bbb491fe9dccb
+Corpus SHA-256 d338f93aaebffed827484e65b6025b1c5417bd882b889fe73039c915fd9fab8f
+Recorded 2026-12-24 08:48:16 UTC
+Spec Ring 0  0 Conflict, 0 Partial, 0 Open, 21/21 Closed
+Spec Ring 1  0 Conflict, 8 Partial, 0 Open, 0/8 Closed
+Impl Ring 0  21 Open, 0 Partial, 0/21 Closed
+Impl Ring 1  8 Open, 0 Partial, 0/8 Closed
+Spec  All 21 Ring 0 groups marked Closed with zero Conflicts. A current full record is required.
+HOLD Impl  29 unresolved implementation groups across both rings
+  Spec Partial  G01, V02, D01, D02, T01, K01, E01, E02
+  Impl Open  A01, A02, A03, S01, S02, S03, S04, S05, S06, S08, V01, V03, C01, C02, C03, C04, C05, R01, R02, T02, X01, G01, V02, D01, D02, T01, K01, E01, E02
+40 mapped RFC lines and 476 checked evidence links
+
+Reproduce with python3 formal/check.py --record
+Check freshness with python3 formal/check.py --status
+Check readiness with --require-spec-complete before Ring 0 Rust or --require-complete for both stages.
+See formal/COVERAGE.md for assumptions and formal/STORAGE.md for failure schedules.
+Results cover modeled rules and assumptions. Passing this run alone does not clear either stage.
+
+Python 3.15.2, SQLite 3.54.1, leanprover/lean4:v4.22.0
+Single-log scope  PS-PROJ-01..08, 8 models, 16,457 states per traversal, 42,570/42,570 changing edges compared, 122,465 Lean decisions
+Single-log scope  124 negative controls, 110 reachability witnesses, 37 core SQLite checks
+Single-log scope  375 Lean files and 3,132 audits in 18 Ring 0 areas
+16,457 distinct states summed over 8 separate positive model graphs per traversal
+8 configured temporal properties
+Tool Lean (version 4.22.0, arm64-apple-darwin23.6.0, commit ba2cbbf09d4978f416e0ebd1fceeebc2c4138c05, Release)
+Tool OpenSSL 4.1.0, blake3 1.0.12, zstandard 0.26.0
+Tool Java openjdk version "25.0.5.1" 2026-11-17 LTS
+Tool tla2tools.jar SHA-256 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+PASS Primary   TLC workers 1, fingerprint 0, seed 1
+PASS Alternate   TLC workers 2, fingerprint 7, seed 7411
+PASS TLC replay  234 executions, 1125 states, 891 transitions in formal/traces/corpus.json
+PASS TraceSpec  110 Safe paths, 499 projected transitions
+PASS KernelTraceEvent  110 single-log paths in 8 machines, 499 actions, 609 stutters
+PASS projections  499 Lean decisions from 110 Safe paths in 8 models, SHA-256 fdcf804212de6ef8fa088f0c288da61ec617f166c9ba0842fd6110a00e8fa9d8
+PASS Safe graph IdentityTokenMachine  10440/10440 changing edges compared, 24382 Lean decisions, SHA-256 65a47366d53d3454ba6fa338f3cb5fac1f0ef692654fbce89ecddd7dc0c55e60
+PASS Safe graph PackRedactionMachine  516/516 changing edges compared, 1646 Lean decisions, SHA-256 87379bb78249d8f78dd02f1e0ea03fcd4ae7490ff684b30d8ca5d77897b2e9b7
+PASS Safe graph CheckSettlementMachine  3985/3985 changing edges compared, 10552 Lean decisions, SHA-256 92da33a713e1f883c0a0b9a2ffa3a0e276b1aa114d4f6e5ca4f6843c63087b5f
+PASS Safe graph LogAppenderMachine  24942/24942 changing edges compared, 76696 Lean decisions, SHA-256 02557af7ffd067f9b52ee2ff48dc3919b5dee0eb74d4cf109789c29bc3693afa
+PASS Safe graph BundleVerifyMachine  198/198 changing edges compared, 1256 Lean decisions, SHA-256 f1f0c116f3d2a96318bc9fc05824b4a78748a419a82a700569dba73a24e2d0f7
+PASS Safe graph FailoverCheckpointMachine  270/270 changing edges compared, 844 Lean decisions, SHA-256 eec48fb7cde1d0fd85165d787041a11f3a00c51443ec1fdd00751c3df9fccf88
+PASS Safe graph ReleaseBisectMachine  662/662 changing edges compared, 2212 Lean decisions, SHA-256 a0d36ecfcfdaaecd8d05190b8efe687de6e3f5adfeb028d7014c36ddf4002c4f
+PASS Safe graph ParallelMergeTrainMachine  1557/1557 changing edges compared, 4877 Lean decisions, SHA-256 1dc9a82ba314e93f87b1f42763307eff8ec4e7f38a07b7f6070926290b665f02
+Both TLC traversals passed every control, witness and graph comparison with one audited native oracle.
+All distinct executions were replayed. The corpus contains the primary path for each named case.
+
+PASS SQLite check_atomic_cursor  core single-log cursor, 64 ordered slots, disconnect, unknown tag and signed headroom
+PASS SQLite check_clock_authority  core full-store previous jump, live administrator, voted advance and takeover headroom
+PASS SQLite check_read_lease  core strict 10 s read fence, inclusive ordinal refresh, stale snapshot and 11001 ms local drain
+PASS SQLite check_disposable_view  core authenticated checkpoint bytes, invalid prefix, clean suffix and cold rebuild
+PASS SQLite check_sequence_history  core tag 19 gapless sequences, repository-scoped actor key, immutable effects, cold replay and overflow
+PASS SQLite check_principal_rotation  core signer continuity, spent key, eight live keys, post-frame administrators and distinct quorum
+PASS SQLite check_ancestor_access  core eight parent links, cycle, missing or revoked ancestor, repo scope and fresh authorization cut
+PASS SQLite check_incarnation_custody  core Tree, Data and IntentRecord custody, failed heads, 24 h strict age and delete retry
+PASS SQLite check_redaction_survival  core redaction copies, role-sensitive survival, epoch overflow, persistent purge and reopen
+PASS SQLite check_sibling_settlements  core isolated settlement roots, roles 8 to 10, prior scope and two inadmissible siblings
+PASS SQLite check_effect_custody  core four terminal kinds, wrong origin, both sibling orders and two durable effect retries
+PASS SQLite check_module_replay  core delegated ModuleEvent actor, independent sponsor, scoped replay and epoch owner
+PASS SQLite check_parallel_landing  core 16 branch targets, 64 landed items, empty branch, stale expectation and atomic rollback
+PASS SQLite check_queue_period  core eleven-field queue target, five-field periods, candidate advance and stale readmission
+PASS SQLite check_taint_cut  core one evidence row, tombstones, freshness and subtraction-first taint arithmetic
+PASS SQLite check_release_verdict  core ordered release evidence, empty-check promotion, explicit failure and parser-free replay
+PASS SQLite check_write_drain  core 16 publication and takeover cuts, pending offers, stale reader and 600000 ms PUT drain
+PASS SQLite check_epoch_allocation  core 70 epoch and counter boundaries, lost response, restart claim and signed stop
+PASS SQLite check_inventory_order  core ordered bundle columns with 256 digests, five retirements, co-framed slots and read cuts
+PASS SQLite check_purge_restarts  core 13 purge restart cuts, four targets, pin barrier, lost replies and attempt binding
+PASS SQLite check_ordinal_floor  core cached length 2 versus observed ordinal 2, future floor and same-tick drain
+PASS SQLite check_stack_limits  core depth 64, fan-out 65, local exit, blocked descendants and stale admission
+PASS SQLite check_qualification_cut  core policy-owned receipt, inclusive age, three signer grants, taint and distinct strict negative control
+PASS SQLite check_historical_roles  core historical roles, two rewrites, same digest in another slot, tombstone and missing directory
+PASS SQLite check_purge_recovery  core 64 purge restart cuts, reader drain, distinct pack/checkpoint/cache and durable confirmation
+PASS SQLite check_queue_fence  core RepoQueueSeq across seven mutations, shared reads and all six group-consumption orders
+PASS SQLite check_permission_replay  core three queue stops, nine initiating credentials, live sponsor roles and restart
+PASS SQLite check_live_parent  core ever-landed bases, abandoned follow-up, divergent landed head and exact approval
+PASS SQLite check_constraint_stop  core dependency, co-landing and combined stops across four exits, restart and two resets
+PASS SQLite check_retraction_rebuild  core stable Release and dependency membership across six retraction and erasure cuts
+PASS SQLite check_merge_conflict  core MergeConflict binds the admission and tip across two erased versions, empty bytes and chunks
+PASS SQLite check_approval_cut  core branch-bound approvals, withdrawal, expiry, primary branch policy and live revocation
+PASS SQLite check_group_projection  core five local exits, four filtered views, two withdrawal orders, restart and stale admission
+PASS SQLite check_group_reservation  core S03 group transfer fenced in both orders, next frame accepted
+PASS SQLite check_group_authority  core group roster, local authority, automatic head advance and spent groups
+PASS SQLite check_dependency_reservation  core S03 indirect dependency walk fenced in both orders, split frames
+PASS SQLite check_enqueue_policy  core active and candidate policy branches, bootstrap, rejected allocation and restart
+PASS Lean DistinctKeys  1 axiom reports
+PASS Lean FrameIndependence  18 axiom reports
+PASS Lean Closure  6 axiom reports
+PASS Lean Unicode17  1 axiom reports
+PASS Lean Evidence  12 axiom reports
+PASS Lean ScopeCapacity  6 axiom reports
+PASS Lean LogBounds  19 axiom reports
+PASS Lean BundleScope  12 axiom reports
+PASS Lean PrefixSearch  8 axiom reports
+PASS Lean OracleCbor  3 axiom reports
+PASS Lean PackBytes  6 axiom reports
+PASS Lean ChunkWire  1 axiom reports
+PASS Lean ZstdHeader  7 axiom reports
+PASS Lean TraceSpec  10 axiom reports
+PASS Lean ScopeGlob  7 axiom reports
+PASS Lean RoleMatrix  5 axiom reports
+PASS Lean DerivedData  1 axiom reports
+PASS Lean Evolog  7 axiom reports
+PASS Lean UnicodePath  4 axiom reports
+PASS Lean CheckDecision  7 axiom reports
+PASS Lean ScopeInputs  7 axiom reports
+PASS Lean PolicyCut  2 axiom reports
+PASS Lean ScopePaging  16 axiom reports
+PASS Lean ClockCut  8 axiom reports
+PASS Lean ReadLease  10 axiom reports
+PASS Lean LogReplay  13 axiom reports
+PASS Lean BundleCompleteness  7 axiom reports
+PASS Lean Regression  14 axiom reports
+PASS Lean WireCbor  12 axiom reports
+PASS Lean OracleArgs  2 axiom reports
+PASS Lean PackDirectory  10 axiom reports
+PASS Lean PackRecognition  2 axiom reports
+PASS Lean FastCDC  4 axiom reports
+PASS Lean FiniteGraph  8 axiom reports
+PASS Lean ScopeColumns  9 axiom reports
+PASS Lean Approval  10 axiom reports
+PASS Lean ScopeStability  5 axiom reports
+PASS Lean TreeExpansion  10 axiom reports
+PASS Lean ReadCut  15 axiom reports
+PASS Lean PrincipalKeys  13 axiom reports
+PASS Lean PublicationHeads  9 axiom reports
+PASS Lean LogOrder  9 axiom reports
+PASS Lean BundleStream  10 axiom reports
+PASS Lean AttemptChain  13 axiom reports
+PASS Lean SearchDecision  7 axiom reports
+PASS Lean RepoPath  16 axiom reports
+PASS Lean JournalCbor  6 axiom reports
+PASS Lean WireFields  10 axiom reports
+PASS Lean CoreCuts  14 axiom reports
+PASS Lean LogAppenderGraph  6 axiom reports
+PASS Lean FailoverCheckpointGraph  5 axiom reports
+PASS Lean ReleaseBisectGraph  4 axiom reports
+PASS Lean Lockfile  9 axiom reports
+PASS Lean ReadDecision  12 axiom reports
+PASS Lean GrantAncestry  8 axiom reports
+PASS Lean RedactionClosure  12 axiom reports
+PASS Lean HeadTransition  7 axiom reports
+PASS Lean RunnerLedger  13 axiom reports
+PASS Lean PolicyBisect  5 axiom reports
+PASS Lean PackWire  1 axiom reports
+PASS Lean RecordCbor  14 axiom reports
+PASS Lean ApprovalDecision  9 axiom reports
+PASS Lean RepositoryAccess  12 axiom reports
+PASS Lean IndexedCheck  5 axiom reports
+PASS Lean ErasureReplay  10 axiom reports
+PASS Lean ProbeSchedule  5 axiom reports
+PASS Lean LocalNames  8 axiom reports
+PASS Lean CorePack  13 axiom reports
+PASS Lean SignedRecords  22 axiom reports
+PASS Lean RecordEquality  5 axiom reports
+PASS Lean ProseGuard  5 axiom reports
+PASS Lean ReleaseEvidence  3 axiom reports
+PASS Lean QueuePeriod  11 axiom reports
+PASS Lean RedactionAuthority  10 axiom reports
+PASS Lean PackLifecycle  13 axiom reports
+PASS Lean CoreDirectory  17 axiom reports
+PASS Lean CoreEnvelope  8 axiom reports
+PASS Lean PageAdmission  20 axiom reports
+PASS Lean CoreTree  4 axiom reports
+PASS Lean KernelEvent  5 axiom reports
+PASS Lean SequenceWire  16 axiom reports
+PASS Lean LandingApproval  6 axiom reports
+PASS Lean TextLines  7 axiom reports
+PASS Lean ReleaseHistory  9 axiom reports
+PASS Lean QueueDependencies  5 axiom reports
+PASS Lean QueueProgress  11 axiom reports
+PASS Lean ArchiveProvenance  7 axiom reports
+PASS Lean DeleteAuthority  9 axiom reports
+PASS Lean PackRedactionGraph  4 axiom reports
+PASS Lean PublicationCut  8 axiom reports
+PASS Lean CoreReader  5 axiom reports
+PASS Lean GreedyBound  9 axiom reports
+PASS Lean CoreRevision  7 axiom reports
+PASS Lean DecisionOracle  2 axiom reports
+PASS Lean IdentityHistory  11 axiom reports
+PASS Lean SequenceFold  17 axiom reports
+PASS Lean CoreManifest  11 axiom reports
+PASS Lean ProjectionProduct  19 axiom reports
+PASS Lean EntryLinks  15 axiom reports
+PASS Lean MarkdownGuard  10 axiom reports
+PASS Lean MatchingBlock  8 axiom reports
+PASS Lean PurgeRecovery  9 axiom reports
+PASS Lean IncarnationCode  17 axiom reports
+PASS Lean ScopeCharge  9 axiom reports
+PASS Lean WireCapacity  13 axiom reports
+PASS Lean ScopeListing  9 axiom reports
+PASS Lean SequenceOrder  14 axiom reports
+PASS Lean ChunkBudget  8 axiom reports
+PASS Lean LogSchemas  16 axiom reports
+PASS Lean PatienceAlignment  6 axiom reports
+PASS Lean DeleteCut  11 axiom reports
+PASS Lean PackAttempts  7 axiom reports
+PASS Lean OccurrenceCharge  11 axiom reports
+PASS Lean ChangePlanner  20 axiom reports
+PASS Lean CoreDerived  8 axiom reports
+PASS Lean CatalogEpoch  9 axiom reports
+PASS Lean EntryMerkle  14 axiom reports
+PASS Lean LogOracle  4 axiom reports
+PASS Lean SeedVolume  8 axiom reports
+PASS Lean FrameProjection  9 axiom reports
+PASS Lean ProjectionGuard  11 axiom reports
+PASS Lean StrictFields  6 axiom reports
+PASS Lean QueueBook  11 axiom reports
+PASS Lean CanonicalHunks  6 axiom reports
+PASS Lean MyersCost  12 axiom reports
+PASS Lean OrphanAdmission  7 axiom reports
+PASS Lean ChargedPages  6 axiom reports
+PASS Lean ChangeLimit  18 axiom reports
+PASS Lean DagSlots  9 axiom reports
+PASS Lean LineHistory  13 axiom reports
+PASS Lean TrigramCoverage  8 axiom reports
+PASS Lean CompanionRecords  7 axiom reports
+PASS Lean LoggedRequest  8 axiom reports
+PASS Lean SignatureBinding  12 axiom reports
+PASS Lean CheckedFrame  8 axiom reports
+PASS Lean QueueAllocation  7 axiom reports
+PASS Lean LineEdits  6 axiom reports
+PASS Lean ColumnBytes  18 axiom reports
+PASS Lean ScopeLimit  6 axiom reports
+PASS Lean BlameRuns  6 axiom reports
+PASS Lean ParentRank  7 axiom reports
+PASS Lean SearchShard  8 axiom reports
+PASS Lean RunnerLease  7 axiom reports
+PASS Lean MemberInput  9 axiom reports
+PASS Lean DeleteRecords  7 axiom reports
+PASS Lean RootAction  10 axiom reports
+PASS Lean DelegatedGrant  9 axiom reports
+PASS Lean SequenceBridge  11 axiom reports
+PASS Lean WriterAuthority  4 axiom reports
+PASS Lean ScopeDisclosure  5 axiom reports
+PASS Lean LineClusters  8 axiom reports
+PASS Lean ProjectionBudget  12 axiom reports
+PASS Lean ColumnShape  8 axiom reports
+PASS Lean ColdJob  8 axiom reports
+PASS Lean LargeRecords  1 axiom reports
+PASS Lean TreeCatalog  7 axiom reports
+PASS Lean CatalogFrame  7 axiom reports
+PASS Lean PurgeInventory  10 axiom reports
+PASS Lean TargetNames  12 axiom reports
+PASS Lean EntityRing  7 axiom reports
+PASS Lean DelegationCut  18 axiom reports
+PASS Lean SequenceReplies  16 axiom reports
+PASS Lean MixedOracle  4 axiom reports
+PASS Lean EpochOwner  9 axiom reports
+PASS Lean LineMerge  6 axiom reports
+PASS Lean LandingSize  9 axiom reports
+PASS Lean MetaBudget  6 axiom reports
+PASS Lean TreeLimit  6 axiom reports
+PASS Lean PackLookup  9 axiom reports
+PASS Lean DeleteLedger  9 axiom reports
+PASS Lean LockEndpoint  9 axiom reports
+PASS Lean ClockAuthority  9 axiom reports
+PASS Lean AuthorityRoster  8 axiom reports
+PASS Lean CallerEvidence  13 axiom reports
+PASS Lean BonsaiProjection  12 axiom reports
+PASS Lean RetryLookup  5 axiom reports
+PASS Lean MyersBudget  18 axiom reports
+PASS Lean InventoryPlan  5 axiom reports
+PASS Lean ReceiptBytes  7 axiom reports
+PASS Lean CatalogAudit  4 axiom reports
+PASS Lean FileRead  5 axiom reports
+PASS Lean DeleteFence  7 axiom reports
+PASS Lean LockReach  6 axiom reports
+PASS Lean FilteredClock  8 axiom reports
+PASS Lean AuthorityPrefix  7 axiom reports
+PASS Lean GrantOrder  7 axiom reports
+PASS Lean IdentityTokenGraph  5 axiom reports
+PASS Lean TreeSplice  6 axiom reports
+PASS Lean PublicationBinding  7 axiom reports
+PASS Lean RecoveryReply  5 axiom reports
+PASS Lean PackFormat  8 axiom reports
+PASS Lean EvidenceClosure  14 axiom reports
+PASS Lean LookupOracle  3 axiom reports
+PASS Lean AuthenticatedFile  5 axiom reports
+PASS Lean ControlPrefix  6 axiom reports
+PASS Lean PublicationState  11 axiom reports
+PASS Lean Recovery  11 axiom reports
+PASS Lean ReceiptCut  8 axiom reports
+PASS Lean BundleInventory  8 axiom reports
+PASS Lean EvidenceOracle  4 axiom reports
+PASS Lean ArchiveDirectory  11 axiom reports
+PASS Lean Dictionary  6 axiom reports
+PASS Lean PrefixJobs  4 axiom reports
+PASS Lean DerivedBounds  8 axiom reports
+PASS Lean EnvironmentMatch  5 axiom reports
+PASS Lean BundleSeal  8 axiom reports
+PASS Lean InventoryBounds  11 axiom reports
+PASS Lean HistoricalLookup  10 axiom reports
+PASS Lean RetiredIndex  5 axiom reports
+PASS Lean Merkle  6 axiom reports
+PASS Lean DagPages  8 axiom reports
+PASS Lean SymbolPages  4 axiom reports
+PASS Lean WideSymbol  11 axiom reports
+PASS Lean ReceiptRule  10 axiom reports
+PASS Lean InventorySubset  11 axiom reports
+PASS Lean RewriteAdmission  3 axiom reports
+PASS Lean SubmitCatalog  4 axiom reports
+PASS Lean ArchiveLedger  11 axiom reports
+PASS Lean RecoveredIndex  7 axiom reports
+PASS Lean ArchiveOracle  3 axiom reports
+PASS Lean DagReader  16 axiom reports
+PASS Lean MergeSearch  10 axiom reports
+PASS Lean RetractEpoch  6 axiom reports
+PASS Lean PolicyConfiguration  8 axiom reports
+PASS Lean ReceiptOracle  3 axiom reports
+PASS Lean BisectClosure  9 axiom reports
+PASS Lean ScopeMaterial  6 axiom reports
+PASS Lean QueueEvidence  6 axiom reports
+PASS Lean BundleVerifyGraph  6 axiom reports
+PASS Lean ProjectionCapacity  8 axiom reports
+PASS Lean ChangePages  5 axiom reports
+PASS Lean SubmitClosure  10 axiom reports
+PASS Lean EnvironmentReplay  9 axiom reports
+PASS Lean ArchiveReplay  4 axiom reports
+PASS Lean PurgeScope  7 axiom reports
+PASS Lean RetractionRange  9 axiom reports
+PASS Lean ApprovalAuthority  6 axiom reports
+PASS Lean LockWitness  10 axiom reports
+PASS Lean PolicyDecision  8 axiom reports
+PASS Lean BisectWire  5 axiom reports
+PASS Lean NegativeControl  6 axiom reports
+PASS Lean LaneScope  7 axiom reports
+PASS Lean LeaseSettlement  6 axiom reports
+PASS Lean QueueOracle  4 axiom reports
+PASS Lean InventoryCut  13 axiom reports
+PASS Lean PurgeCycle  6 axiom reports
+PASS Lean CallerGrant  18 axiom reports
+PASS Lean FirstLanding  13 axiom reports
+PASS Lean NestedNames  9 axiom reports
+PASS Lean LockTier  5 axiom reports
+PASS Lean PolicyVotes  9 axiom reports
+PASS Lean BisectPath  5 axiom reports
+PASS Lean QualificationEvidence  8 axiom reports
+PASS Lean DiagnosticReplay  5 axiom reports
+PASS Lean QueueBinding  5 axiom reports
+PASS Lean InventoryFold  8 axiom reports
+PASS Lean IssuerPath  6 axiom reports
+PASS Lean LandingGroup  18 axiom reports
+PASS Lean GrantPresentation  5 axiom reports
+PASS Lean BonsaiCommit  6 axiom reports
+PASS Lean BranchEvidence  2 axiom reports
+PASS Lean MemberScope  9 axiom reports
+PASS Lean ResidualFiles  8 axiom reports
+PASS Lean WindowChecks  4 axiom reports
+PASS Lean ConfiguredCheck  4 axiom reports
+PASS Lean QueueRetry  8 axiom reports
+PASS Lean FootprintWire  4 axiom reports
+PASS Lean RevisionBasis  4 axiom reports
+PASS Lean QueueLedger  8 axiom reports
+PASS Lean PolicySource  4 axiom reports
+PASS Lean DisclosureCut  6 axiom reports
+PASS Lean RestackTrees  8 axiom reports
+PASS Lean BranchCommit  7 axiom reports
+PASS Lean RunnerPrefix  10 axiom reports
+PASS Lean LiveAttempt  9 axiom reports
+PASS Lean RegeneratedCut  5 axiom reports
+PASS Lean BisectResolution  7 axiom reports
+PASS Lean ReleasePublication  3 axiom reports
+PASS Lean SlotAuthority  5 axiom reports
+PASS Lean PairedApproval  8 axiom reports
+PASS Lean PolicyDocument  13 axiom reports
+PASS Lean ParentLane  11 axiom reports
+PASS Lean LandingCut  5 axiom reports
+PASS Lean CheckHistory  8 axiom reports
+PASS Lean ReceiptIndex  9 axiom reports
+PASS Lean QueueRoute  8 axiom reports
+PASS Lean ReleasePromotion  4 axiom reports
+PASS Lean ReleaseResources  4 axiom reports
+PASS Lean QueueKeys  7 axiom reports
+PASS Lean ControlAccess  6 axiom reports
+PASS Lean JobAccess  15 axiom reports
+PASS Lean SubmitGrant  6 axiom reports
+PASS Lean LandingDecision  7 axiom reports
+PASS Lean TrainInputs  2 axiom reports
+PASS Lean CheckResolution  10 axiom reports
+PASS Lean UpstreamCommit  5 axiom reports
+PASS Lean PolicyArchive  5 axiom reports
+PASS Lean RevertEvidence  15 axiom reports
+PASS Lean TierThree  8 axiom reports
+PASS Lean ReleaseLineage  10 axiom reports
+PASS Lean IdentityIndex  7 axiom reports
+PASS Lean WorkAccess  14 axiom reports
+PASS Lean SubmitJoin  10 axiom reports
+PASS Lean FrameApproval  6 axiom reports
+PASS Lean TrainOracle  2 axiom reports
+PASS Lean ConsumerCheck  7 axiom reports
+PASS Lean LeaseBinding  5 axiom reports
+PASS Lean RevertShape  11 axiom reports
+PASS Lean ResidualPlan  6 axiom reports
+PASS Lean Release  9 axiom reports
+PASS Lean FrameSelectors  9 axiom reports
+PASS Lean QueueProjection  4 axiom reports
+PASS Lean Sponsor  6 axiom reports
+PASS Lean ConflictOrigin  8 axiom reports
+PASS Lean PolicyAdmission  5 axiom reports
+PASS Lean ContentOracle  3 axiom reports
+PASS Lean DerivedOracle  2 axiom reports
+PASS Lean FilteredLanding  9 axiom reports
+PASS Lean UpstreamDisclosure  4 axiom reports
+PASS Lean RevertPoint  17 axiom reports
+PASS Lean LockGraphs  8 axiom reports
+PASS Lean ResidualOracle  1 axiom reports
+PASS Lean FailureOrigin  3 axiom reports
+PASS Lean EffectJournal  9 axiom reports
+PASS Lean ModuleReplay  10 axiom reports
+PASS Lean QueueDisclosure  9 axiom reports
+PASS Lean QueueSequence  12 axiom reports
+PASS Lean EvictionCut  6 axiom reports
+PASS Lean QueueAuthority  11 axiom reports
+PASS Lean WriterRevision  5 axiom reports
+PASS Lean DelegationOracle  2 axiom reports
+PASS Lean WaiverEvidence  8 axiom reports
+PASS Lean FilteredAttestation  7 axiom reports
+PASS Lean DependencyCut  6 axiom reports
+PASS Lean MergeConflict  13 axiom reports
+PASS Lean ReleasePrefix  4 axiom reports
+PASS Lean CheckSettlementGraph  7 axiom reports
+PASS Lean EffectBatch  17 axiom reports
+PASS Lean QueueCohort  10 axiom reports
+PASS Lean BoundaryOracle  3 axiom reports
+PASS Lean QualifiedLanding  11 axiom reports
+PASS Lean EvictionProof  12 axiom reports
+PASS Lean AdmissionView  11 axiom reports
+PASS Lean QueueLanding  8 axiom reports
+PASS Lean CarryAudit  7 axiom reports
+PASS Lean LandingPolicy  10 axiom reports
+PASS Lean AuthorizedView  9 axiom reports
+PASS Lean QueueFrame  6 axiom reports
+PASS Lean CarryJob  4 axiom reports
+PASS Lean ApprovalTrail  7 axiom reports
+PASS Lean BranchProtection  15 axiom reports
+PASS Lean EnqueuePolicy  7 axiom reports
+PASS Lean RetryProvenance  8 axiom reports
+PASS Lean ExportAdmission  9 axiom reports
+PASS Lean QueueCut  11 axiom reports
+PASS Lean WriterPublication  5 axiom reports
+PASS Lean ReviewHistory  9 axiom reports
+PASS Lean GroupReservation  6 axiom reports
+PASS Lean QueuePacket  7 axiom reports
+PASS Lean VerifiedRestack  7 axiom reports
+PASS Lean DependencyReservation  9 axiom reports
+PASS Lean QueueStop  21 axiom reports
+PASS Lean QueueAdmissionFence  18 axiom reports
+PASS Lean QueueOrigin  6 axiom reports
+PASS Lean QueueLineage  8 axiom reports
+PASS Lean QueuePermit  10 axiom reports
+PASS Lean RetractionReplay  12 axiom reports
+PASS Lean TrainReplay  6 axiom reports
+PASS Lean ParallelMergeTrainGraph  25 axiom reports
+PASS Lean QueueJournal  11 axiom reports
+PASS Lean TrainSnapshot  7 axiom reports
+PASS Lean TrainView  20 axiom reports
+PASS Lean QueueRevocation  14 axiom reports
+PASS Lean RefinementOracle  2 axiom reports
+PASS Lean Oracle  3 axiom reports
+PASS Lean 3132 audited declarations including combined imports
+PASS oracle  218873 CBOR decisions and rejections, 3 stream errors, Ring 0 with 67942 single-log interop cases, 204 single-log operations exercised (15,523 erasure timing, 7,314 exact inverse and 15,872 MergeConflict path decisions)
+PASS native wvn-spec-oracle  verified all CBOR and stream cases
+PASS pinned generator  16 SignedJournalFrames, 5 store and bundle runs, 13 complex valid histories, 88 checked negative controls
+PASS structural bounds  961 scalar and boundary cases across 22 entry tags including typed operator commands
+PASS byte parity  16 journal objects, 11 active Packs, 4 WVNBNDL1 streams, FastCDC, 16 Pack roles x 3 digest widths
+PASS Unicode 17.0.0  1,114,112 simple folds and NFC decisions, composition controls and exact pinned tables
+PASS online and post-purge replay  5 histories, 260 signature uses, 20 final streams and 83 SQLite cuts
+PASS prefix verification  297 Repository and full views, 97 distinct signed manifests including empty inventories
+PASS authority cuts  388 logged requests, 882 footprint histories and 1,327 grant comparisons
+PASS clocks  113 frame decisions, 565 disclosure decisions and 1,408 read certificates
+PASS historical membership  188 RetiredWidx comparisons, including a 7,001-member directory
+PASS physical inventory  112 purge cycles, 297 seed volume histories, 1,240 deletion paths, 312 orphan admissions
+PASS capacity  145 change admissions, 19 greedy FileChangePage layouts, 65 frame projections, 109 metadata pages
+PASS inventory  32 greedy layouts and 30 preflight decisions with 161,695-byte operator command fixture
+PASS inventory regression  blocked a 65,537-page filter when the full view fits in 65,536 pages
+PASS scope layout  227 comparisons of page and row lengths, including the published ScopeManifestPages
+PASS signed jobs  3,326 cold settlement decisions, 45 ExternalEffect cases and 7,044 Runner ledger comparisons
+PASS MergeTrain  27 receipt indexes, 39 cross-branch allocations, 36 retry observations and 38 autonomous and grouped landing decisions
+PASS residual diff  119 path decisions, 18 signed generator cases, 46 signed lock graph probes and 131 physical projections
+PASS restack  830 Markdown decisions, 1,148 alignments, 3,645 line merges and 47 irreversible path cases
+PASS protected paths and all four signed lock graph roles, including local workspace origins
+PASS PolicyCut  21 policy bindings, 30 landing checks and 576 policy edit cases
+PASS policy source  105 normalized declaration decisions over 7 Check fields and 11 branch fields
+PASS review  64 contributor and ancestry decisions, 12 archive policy guards and 50 fork basis checks
+PASS signed branch probes  HeadReconcile, 42 contribution decisions, required fresh TreePacks and inclusive retraction
+PASS Release checks  29 cut decisions and 103 branch projections
+PASS disclosure  76 filtered writer attestations, 604 manifest and inventory decisions and 14 consumer openings
+PASS upstream binding  43 decisions on nonce openings and downstream records
+PASS attachments  78 log, trace, IntentRecord and environment decisions across 256 KiB and two separate chunks
+PASS qualification  62 cases including distinct negative fixture, strict lease and pre-frame Pack identity
+PASS filtered inventories  78 SQLite cuts with 297 plans, 167 rejection cases and 5 physical Pack measurements
+PASS pre-append checks  65 frame and restore cases, 83 joined prefix cuts and 49 independent rejection probes
+PASS work budget  8,092 metered alignment and three-way merge cases including NUL and exhaustion
+PASS authority replay  83 signed history cuts and 320 rejection cases including ExternalEffect retry evidence
+PASS approval  140 branch and clearing cases, 131 paired cuts, 114 primary branch decisions
+PASS publication  24,696 parent-delta comparisons, 24 autonomous origins, 20 Release provenance cases
+PASS policy  243 declaration, 262 source and 35 Enqueue policy cases, 36 duty sets and 78 local and qualified waiver decisions
+PASS receipt  155 live and 49 historical environment comparisons, 32 LeaseCheckJob bindings
+PASS retraction  533 cut, path, archive and overlap checks, 12 empty residual safeguards
+PASS queue  74 local removal observations, 328 co-landing preimages and 281 group and dependency cuts
+PASS queue authority  22 exchange probes, 19 shared-read cases, 3,458 status decisions and 122 filtered landing checks
+PASS product  790 effect bounds for signed cuts, local operations and independent mutations
+PASS filtered replay  172 decoded prefix probes including 50 withdrawal and re-admission cases, 235 raw journal decisions
+PASS Enqueue  active and candidate policy checks agree with full and filtered reference replay
+PASS permission  5,211 stop and replay cases, 459 solo and ancestor decisions, 422 credential checks and 61 live-parent observations
+PASS auto_enqueue  six signed histories, both views, all four declarations and caller reset
+PASS S03  sequence reservation rejects both group and ancestor pairs in both orders, split retries succeed
+PASS retraction overlaps  both views and native replay agree on four same-tip and multiple-shape histories
+PASS filtered reader  both disclosed Withdraw and Enqueue orders rejected on RepoQueueSeq
+PASS Shape 2  exact clean regions retained in signed full and filtered views with LF and CRLF
+PASS retraction replay  later erasure preserves dependency and Release eligibility in full and filtered views
+PASS MergeConflict  10 signed histories in both views and 38 journal queries
+PASS graph replay  1,248 DagSegment decisions, 692 lock graph decisions and 53 endpoint identifiers
+PASS journal tip  published 64743f14017ae926b529af431ca5cde755e132f0542596e0f43ad73e6bb22adb
+PASS journal tip  delegated d2cd5e180425ed0db82fd3f5339da29a7dcbe6074792dfc0f767993f35517834
+PASS journal tip  erasure 94d2b576182bd47082ac6a36e9fbb60bc7764394906f1a5a277ce5db405b13e2
+PASS journal tip  consolidated 44b6b1c049c5cc6ca95099d014eb2494ea2bc719b8f6f9dfed6155aaa8fb916c
+PASS journal tip  retry 525ffcdf5d34bcb36c18b0f35ce67bc6fbef4ebc93bc6648f2725491f7263594
+PASS native terminology in glossary, architecture, protocol and formal documentation
+PASS protocol  48 clauses, 948 checked evidence links, 22 log tags, 37 domain separators
+PASS inventory  18 areas, 375 Lean files, 8 bounded models, 29 obligation groups
+PASS 8 bounded models, 124 negative controls, 110 reachability witnesses, 375 Lean files
+PASS IdentityTokenMachine  2,800 distinct states
+  control CountKeys  LiveAdmin  Remove
+  control DropLast  Rotation  Rotate
+  control ReplayRetired  SignedCommand  Promote -> Rotate -> ApplyRole
+  control AssumeRoot  Cascade  Authorize
+  control LeafOnly  Cascade  Revoke -> Authorize
+  control IgnoreRunner  RetiredRunner  Retire -> Report
+  control Widen  Cascade  Authorize
+  control SkipOwner  Cascade  IssuerLoss
+  reachable  NoHandover  Promote -> Remove -> Retire -> ApplyRole -> Rotate -> Authorize -> Revoke -> Report -> IssuerLoss
+  reachable  NoFenced  Revoke -> Deny
+  reachable  NoOldKey  Promote -> Rotate -> Discard
+  reachable  NoIncomplete  Deny
+  reachable  NoLate  Retire -> Report
+  reachable  NoWider  Deny
+  reachable  NoIssuerFence  IssuerLoss -> Deny
+  reachable  NoIssuerRace  Authorize -> IssuerLoss
+PASS PackRedactionMachine  234 distinct states
+  control DigestOnly  Survival  Reserve -> Put -> DeliverPut -> Redact
+  control TooEarly  OldEnough  Reserve -> Put -> Expire -> DeliverPut -> ConfirmTip -> Intent
+  control IgnorePin  ReaderDrain  Reserve -> Put -> DeliverPut -> Redact -> Intent
+  control BlindDelete  PriorIntent  Reserve -> Put -> Expire -> Age -> Remove
+  control ForgetDebt  Confirmed  Reserve -> Put -> Expire -> Age -> Restart
+  control EarlyAck  Removed  Reserve -> Put -> Drain -> DeliverPut -> Redact -> Intent -> Remove -> Receipt -> Acknowledge
+  control IgnoreOffer  Resolved  Reserve -> Put -> DeliverPut -> Expire -> Age -> ConfirmTip -> Intent
+  control IgnorePut  SettledPut  Reserve -> Put -> Expire -> Age -> ConfirmTip -> Intent
+  control BlindTip  TipCheck  Reserve -> Put -> Expire -> Age -> DeliverPut -> Intent
+  reachable  NoOrphan  Reserve -> Put -> Expire -> Age -> DeliverPut -> ConfirmTip -> Intent -> Remove -> Receipt -> Acknowledge
+  reachable  NoResume  Reserve -> Put -> Drain -> DeliverPut -> Redact -> Intent -> Remove -> Restart
+  reachable  NoPurged  Reserve -> Put -> Drain -> DeliverPut -> Redact -> Intent -> Remove -> Receipt -> PurgeCache -> PurgeCheckpoint -> Restart -> Acknowledge
+  reachable  NoReader  Reserve -> Put -> DeliverPut -> Redact -> PurgeCache -> PurgeCheckpoint
+  reachable  NoOldOffer  Reserve -> Put -> DeliverPut -> Expire -> Age -> Restart
+  reachable  NoLateWin  Reserve -> Put -> Drain -> DeliverPut -> Expire -> ResolveWin -> Intent -> Remove -> Receipt -> PurgeCache -> PurgeCheckpoint -> Restart -> Acknowledge
+  reachable  NoTimedOut  Reserve -> Put -> Expire -> Age -> ConfirmTip
+PASS CheckSettlementMachine  1,460 distinct states
+  control RetryRunning  OneExecution  Dispatch -> Start -> Replace
+  control ForgetStop  OneExecution  Dispatch -> NeverStarted -> Delayed
+  control Sibling  OwnClosure  Dispatch -> Start -> PublishPage -> SettleActive
+  control CrossRoot  Satisfied  Dispatch -> Start -> SettleOwn -> Reuse
+  control OldScope  Satisfied  Dispatch -> Start -> SettleOwn -> Qualify -> BumpScope -> Reuse
+  control OldEpoch  Satisfied  Dispatch -> Start -> SettleOwn -> Qualify -> BumpRepo -> Reuse
+  control NoDispatch  HasDispatch  Start
+  control SiblingPage  HasPage  Dispatch -> Start -> Publish -> SettleActive
+  control SkipSettlementGrant  AtProof  Dispatch -> Start -> SettleOwn -> Qualify
+  control SkipParityGrant  AtProof  Dispatch -> Start -> SettleOwn -> Qualify
+  control SkipCurrentGrant  Satisfied  Dispatch -> Start -> SettleOwn -> Qualify -> Reuse
+  control DoubleOffer  EffectFence  Redispatch
+  control PendingRetry  EffectFence  OfferEffect -> Redispatch
+  control UnloggedStop  EffectFence  OfferEffect -> ObserveStop -> Redispatch
+  control RetryOther  EffectFence  OfferEffect -> RecordOther -> Redispatch
+  control LostLedger  EffectFence  OfferEffect -> ObserveStop -> RecordNever -> RecoverLedger -> Redispatch
+  reachable  NoRecovery  Dispatch -> NeverStarted -> Replace -> BeginNext -> Delayed -> SettleOwn -> Qualify -> Reuse
+  reachable  NoTermination  Dispatch -> Start -> Terminate -> Replace -> BeginNext -> Publish -> PublishPage -> SettleActive -> Qualify -> Reuse
+  reachable  NoLocal  Dispatch -> Start -> SettleOwn -> Qualify -> Reuse
+  reachable  NoRedaction  Dispatch -> Start -> SettleOwn -> Qualify -> BumpRepo -> BumpScope -> Reject
+  reachable  NoPriorPage  Dispatch -> Start -> Publish -> PublishPage -> SettleActive -> Qualify -> Reuse
+  reachable  NoGrantChange  Dispatch -> Start -> SettleOwn -> Qualify -> Reject
+  reachable  NoRestoredGrant  Dispatch -> Start -> SettleOwn -> Reject
+  reachable  NoRestartRetry  OfferEffect -> ObserveStop -> RecordNever -> RecoverLedger -> Redispatch
+  reachable  NoPassedStop  OfferEffect -> RecordOther -> FinishOther
+  reachable  NoFailedStop  OfferEffect -> RecordOther -> FinishOther
+  reachable  NoCancelledStop  OfferEffect -> RecordOther -> FinishOther
+PASS LogAppenderMachine  10,516 distinct states
+  control IgnoreEpoch  SingleWriter  Claim -> RejectOld
+  control ShortClock  ClockFence  Claim
+  control Expired  BoundedAge  Tick -> Tick -> Serve
+  control IgnoreCursor  ClientFence  Claim -> Serve
+  control SameFrame  Disjoint  Offer
+  control EarlyAck  PostAck  Claim -> Revoke -> Acknowledge -> Serve
+  control StrictGreater  ClientFence  Claim -> Serve
+  control AtBoundary  BoundedAge  Tick -> Tick -> Serve
+  reachable  NoStaleRead  Claim -> Revoke -> Serve
+  reachable  NoLateReject  Tick -> Tick -> Tick -> Tick -> Deny
+  reachable  NoPriorOffer  Offer -> Claim -> Revoke -> Tick -> Tick -> Tick -> Halt -> Deny -> Acknowledge
+  reachable  NoCollision  Claim -> RejectOld -> Revoke -> Tick -> Tick -> Tick -> Halt -> Deny -> Acknowledge
+  reachable  NoGroup  Offer
+  reachable  NoDrain  Claim -> Revoke -> Tick -> Tick -> Tick -> Deny -> Acknowledge
+  reachable  NoEqualReject  Tick -> Tick -> Deny
+PASS BundleVerifyMachine  231 distinct states
+  control NewRoot  AnchorOK  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control AnySigner  Authority  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control SkipRoot  Chain  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control SkipPacks  Closure  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control ScopeOnly  Privacy  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control DigestOnly  Completeness  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control AnyWriter  OfflineAudit  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control SkipPages  MetaOK  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control NoSeed  SeedOK  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control UseActiveOnly  Closure  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control WrapLength  MetaOK  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control RawLength  MetaOK  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control SubsetFits  MetaOK  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control OverColumn  MetaOK  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  control PlainBinding  Privacy  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  reachable  NoFull  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  reachable  NoOne  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  reachable  NoOmission  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+  reachable  NoMixed  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+  reachable  NoMissing  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+  reachable  NoUnaudited  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+  reachable  NoOpaque  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  reachable  NoPageLoss  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+  reachable  NoLostSeed  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+  reachable  NoMissingStamp  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+  reachable  NoLengthOverflow  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+  reachable  NoFrameBoundary  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  reachable  NoRepack  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+  reachable  NoFullBoundary  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Accept
+  reachable  NoUpstream  Anchor -> Manifest -> Prove -> Catalog -> Audience -> Reject
+PASS FailoverCheckpointMachine  124 distinct states
+  control ByteOnly  ExactFold  Boot
+  control Damaged  ExactFold  Boot
+  control Skip  ExactFold  Boot -> Scan -> Scan -> Project
+  control StaleClaim  NoLostTail  Boot -> Claim
+  control Premature  Scanned  Boot -> Project
+  reachable  NoRebuild  Boot -> Extend -> Crash -> Boot -> Purge -> Scan -> Project -> Claim
+  reachable  NoFastStart  Boot
+  reachable  NoBadViewFallback  Boot -> Scan -> Scan -> Project -> Project -> Claim
+  reachable  NoRace  Boot -> Extend
+  reachable  NoIncomplete  Boot -> Scan -> Scan -> Project -> Extend
+PASS ReleaseBisectMachine  348 distinct states
+  control Reuse  InOrder  Issue -> Issue
+  control Implicit  Explicit  Issue -> Publish
+  control ForgetEffect  Permanent  Issue -> Publish -> Receipts -> Verify -> RecordEffect -> Rebuild
+  control Guess  Adjacent  Issue -> Publish -> Failures -> FailChecks -> Unknown -> Decide
+  control PolicyChange  UnchangedPolicy  Issue -> Publish -> Failures -> FailChecks -> PassMid -> PassMid -> Decide
+  control WrongReceipts  Aligned  Issue -> Publish -> Verify
+  control WrongFailures  Relevant  Issue -> Publish -> FailChecks
+  reachable  NoVerified  Issue -> Issue -> Publish -> Rebuild -> Receipts -> Verify -> RecordEffect
+  reachable  NoFirst  Issue -> Issue -> Publish -> Failures -> FailChecks -> FailMid -> FailMid -> Decide
+  reachable  NoLast  Issue -> Issue -> Publish -> Failures -> FailChecks -> PassMid -> PassMid -> Decide
+  reachable  NoAmbiguous  Issue -> Issue -> Publish -> Failures -> FailChecks -> PassMid -> Unknown -> Decide
+  reachable  NoChanged  Issue -> Issue -> Publish -> Failures -> FailChecks -> PassMid -> PassMid -> Decide
+  reachable  NoResolved  Issue -> Issue -> Publish -> Receipts -> Failures -> Verify -> RecordEffect
+PASS ParallelMergeTrainMachine  744 distinct states
+  control TipReset  CurrentPeriod  Fail -> Sibling
+  control MixKeys  CurrentPeriod  Fail -> ScopeChange
+  control Revive  CurrentPeriod  Fail -> Pass
+  control IgnorePass  LiveVeto  Pass -> Fail
+  control PartialCommit  Atomic  Commit
+  control StaleWindow  Reviewed  Race -> Commit
+  control Unqualified  LaneEligible  Sibling
+  control OrphanStack  ChildBlocked  Fail -> Fail -> Evict
+  control LeftOnly  LaneEligible  Sibling
+  control RightOnly  LaneEligible  Sibling
+  control HiddenCascade  PairVisible  JoinPair -> WithdrawLeft
+  control Cascade  LocalRemoval  JoinPair -> WithdrawLeft
+  control EvictPartner  LocalRemoval  JoinPair -> EvictLeft
+  control ReuseAdmission  FreshPair  JoinPair -> WithdrawLeft -> RestartPair -> RequeueOne
+  control AutoWithdrawal  CallerOnly  JoinPair -> WithdrawLeft
+  control Underfilled  ExactGroup  JoinPair -> LandPair
+  control SplitLanding  OneLanding  JoinPair -> LandPair
+  control NoStub  PartnerSlots  JoinPair -> LandPair
+  control Substitute  Members  JoinPair -> LandPair
+  control ApprovalOnly  ActiveRow  JoinPair -> WithdrawLeft -> AttemptRevoked
+  control OldRevision  CurrentHead  JoinPair -> AdvanceHead -> LandPair
+  control DropAdmission  KeepAdmission  JoinPair -> AdvanceHead
+  control Sequential  Reserved  JoinPair -> ObserveExchange
+  control OnlyParent  AncestorsReserved  JoinStack -> WithdrawRoot -> ObserveDependency
+  control RestackResets  StopPersists  OpenSolo -> StopSolo -> RestackSolo
+  control RestartResets  StopPersists  OpenSolo -> StopSolo -> ResumeSolo
+  control AutoRetry  NoImplicitGrant  OpenSolo -> StopSolo -> ResumeSolo -> AttemptAuto
+  control MissedReset  FreshCaller  OpenSolo -> StopSolo -> ResumeSolo -> CallerReturns
+  control OldSponsor  CurrentConsent  OpenSolo -> RevokeCaller -> DecideSolo
+  control HistoricalParent  LiveDependency  OpenSolo -> RetractParent -> DecideSolo
+  control SkipRepair  RepairedOnly  ObserveStack
+  control NoSequenceRead  SequenceRead  OpenSolo -> ObserveNeutral
+  control ReuseGroup  SpentAtCut  JoinPair -> ObserveConsumed
+  control HeadBaseOnly  CheckEveryBase  ObserveStack
+  control SkipDependency  ConstraintSet  DeclareConstraints
+  control SkipGroup  ConstraintSet  DeclareConstraints
+  control BlockPlain  ConstraintSet  DeclareConstraints
+  control ExclusiveOr  ConstraintSet  DeclareConstraints
+  control PublishDrops  ConstraintPersists  DeclareConstraints -> PublishAfterEntry
+  control RestartDrops  ConstraintPersists  DeclareConstraints -> PublishAfterEntry -> ResumeAfterFix
+  control BypassConstraint  ConstraintBlocked  DeclareConstraints -> PublishAfterEntry -> ResumeAfterFix -> SoloAttempt
+  control KeepConstraint  ExplicitReset  DeclareConstraints -> PublishAfterEntry -> ResumeAfterFix -> ExplicitSolo
+  control KeepAfterLanding  LandingReset  DeclareConstraints -> LandAdmitted
+  control LeafOnly  EveryActor  OpenSolo -> LoseGrant -> DecideSolo
+  control IgnoreRole  LiveQueueRole  OpenSolo -> LoseGrant -> DecideSolo
+  control SoleHead  ProtectAllHeads  AbandonHead
+  control DropAbandoned  FollowupParent  AbandonHead -> FollowupChild
+  control OneIndex  DependencyScope  RetractRange
+  control ReleaseSelective  FullReleaseCut  RetractRange
+  control UnstablePriority  FixedProjection  RetractRange -> EraseLater -> RebuildRange
+  control EraseTooSoon  ErasureCut  ErasedAtCut
+  control RollbackFirst  FixedProjection  RetractRange -> EraseLater -> RebuildRange
+  control OneSide  BothChanged  ObserveEdit -> DecideEdit
+  control IgnoreClean  CleanRefused  ObserveEdit -> DecideEdit
+  control MergeChunk  ActualConflict  ObserveEdit -> DecideEdit
+  control EmptyFallback  AfterErase  ObserveEdit -> DecideEdit -> ReplayEdit
+  reachable  NoTipChange  Sibling -> Fail -> Fail -> Evict
+  reachable  NoReview  Fail -> Fail -> Evict -> Race -> Review -> Commit
+  reachable  NoVeto  ScopeChange -> Pass -> Expire -> Fail -> Fail -> Evict -> Commit
+  reachable  NoConflict  Fail -> Fail -> Evict -> Race
+  reachable  NoSolo  Fail -> Fail -> Evict -> Commit
+  reachable  NoProspective  Fail -> Fail -> Evict -> Commit
+  reachable  NoOverlap  Fail -> Fail -> Evict -> Commit
+  reachable  NoLeftRemoval  JoinPair -> WithdrawLeft
+  reachable  NoRightRemoval  JoinPair -> ClearRight
+  reachable  NoRequeue  JoinPair -> WithdrawLeft -> RestartPair -> RequeueOne
+  reachable  NoPartialPair  JoinPair
+  reachable  NoGroupLanding  JoinPair -> LandPair
+  reachable  NoRewithdraw  JoinPair -> WithdrawLeft -> RestartPair -> RequeueOne -> WithdrawAgain
+  reachable  NoEvictLeft  JoinPair -> EvictLeft
+  reachable  NoAdvancedLanding  JoinPair -> AdvanceHead -> LandPair
+  reachable  NoExchange  JoinPair -> ObserveExchange
+  reachable  NoAncestorGap  JoinStack -> WithdrawRoot -> ObserveDependency
+  reachable  NoAncestorRetry  JoinStack -> WithdrawRoot -> ClearAncestor -> RetryRoot
+  reachable  NoResumeStop  OpenSolo -> StopSolo -> RestackSolo -> ResumeSolo
+  reachable  NoDeniedAuto  OpenSolo -> StopSolo -> ResumeSolo -> AttemptAuto
+  reachable  NoCallerRetry  OpenSolo -> StopSolo -> ResumeSolo -> CallerReturns
+  reachable  NoCredentialStop  OpenSolo -> RevokeCaller -> DecideSolo
+  reachable  NoDependencyStop  OpenSolo -> RetractParent -> DecideSolo
+  reachable  NoValidSolo  OpenSolo -> StopSolo -> ResumeSolo -> CallerReturns -> DecideSolo
+  reachable  NoRepairStop  ObserveStack
+  reachable  NoConsumed  JoinPair -> ObserveConsumed
+  reachable  NoNeutral  OpenSolo -> ObserveNeutral
+  reachable  NoStackStop  ObserveStack
+  reachable  NoPairStop  DeclareConstraints -> PublishAfterEntry
+  reachable  NoPairDenial  DeclareConstraints -> ExitBeforeFix -> PublishAfterEntry -> ResumeAfterFix -> SoloAttempt
+  reachable  NoDependencyDenial  DeclareConstraints -> PublishAfterEntry -> ResumeAfterFix -> SoloAttempt
+  reachable  NoCombinedDenial  DeclareConstraints -> ExitBeforeFix -> PublishAfterEntry -> ResumeAfterFix -> SoloAttempt
+  reachable  NoPlainReturn  DeclareConstraints -> ExitBeforeFix -> PublishAfterEntry -> ResumeAfterFix -> SoloAttempt
+  reachable  NoSoloReset  DeclareConstraints -> PublishAfterEntry -> ResumeAfterFix -> ExplicitSolo
+  reachable  NoLandingReset  DeclareConstraints -> LandAdmitted
+  reachable  NoParentDenial  OpenSolo -> LoseGrant -> DecideSolo
+  reachable  NoLeafDenial  OpenSolo -> LoseGrant -> DecideSolo
+  reachable  NoRoleLoss  OpenSolo -> LoseGrant -> DecideSolo
+  reachable  NoMixedHead  AbandonHead
+  reachable  NoFollowup  AbandonHead -> FollowupChild
+  reachable  NoStableRollback  RetractRange -> EraseLater -> RebuildRange
+  reachable  NoFullInverse  RetractRange -> EraseLater -> RebuildRange
+  reachable  NoTipOverlap  RetractRange -> EraseLater -> RebuildRange
+  reachable  NoCleanRefusal  ObserveEdit -> DecideEdit -> ReplayEdit
+  reachable  NoDoubleErase  ObserveEdit -> DecideEdit -> ReplayEdit
+  reachable  NoChunkEviction  ObserveEdit -> DecideEdit -> ReplayEdit
+  reachable  NoEarlierErase  ObserveEdit -> DecideEdit -> ReplayEdit
+  reachable  NoCleanErase  RetractRange -> EraseLater -> RebuildRange
+  reachable  NoForwardDependency  RetractRange -> EraseLater -> RebuildRange
+  reachable  NoFullErase  RetractRange -> EraseLater -> RebuildRange
+  reachable  NoEarlyReject  ErasedAtCut
+Record SHA-256 0bccb698eea8096b15666c68e1f4efb82550b3b20cb49dae37bde1e09901e1e5

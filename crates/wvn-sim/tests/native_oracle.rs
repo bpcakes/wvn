@@ -1,4 +1,4 @@
-//! Compare Rust with the v0.33 Python cases and the compiled Lean oracle in one session.
+//! Compare Rust with the v0.34 Python cases and the compiled Lean oracle in one session.
 //! Run from the workspace root with the toolchain described in `formal/README.md`.
 //!
 //! ```sh
@@ -116,7 +116,7 @@ fn rust_matches_native_oracle() {
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .args(["-B", "-c", include_str!("oracle_cases.py")])
         .output()
-        .expect("run the v0.33 case generator");
+        .expect("run the v0.34 case generator");
     assert!(
         output.status.success(),
         "{}",
@@ -142,6 +142,6 @@ fn rust_matches_native_oracle() {
     // Detect a missing or silently reduced input family.
     assert_eq!(
         counts,
-        BTreeMap::from([(207, 336), (213, 8), (353, 830), (354, 3645), (374, 4998)])
+        BTreeMap::from([(207, 336), (213, 8), (353, 846), (354, 3651), (374, 5006)])
     );
 }

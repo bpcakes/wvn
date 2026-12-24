@@ -2,7 +2,7 @@
 
 [Verification guide](../README.md) · [Results and checksums](../RESULTS.txt) · [Exporter](../runner/corpus.py) · [Semantic replay](../runner/trace_replay.py) · [Reverse validation](../runner/trace_spec.py)
 
-The v0.33 primary corpus in `formal/traces/corpus.json` contains 124 negative controls and 110 reachability witnesses for 8 models. Each trace starts with the complete initial state and ends at the first state violating the named predicate. A successful safety or liveness traversal produces no counterexample. Both full traversals are recorded in [the report](../RESULTS.txt).
+The v0.34 primary corpus in `formal/traces/corpus.json` contains 124 negative controls and 110 reachability witnesses for 8 models. Each trace starts with the complete initial state and ends at the first state violating the named predicate. A successful safety or liveness traversal produces no counterexample. Both full traversals are recorded in [the report](../RESULTS.txt).
 
 ```sh
 python3 formal/check.py --status

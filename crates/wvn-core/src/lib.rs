@@ -24,7 +24,7 @@ pub use ids::{
     encode_fixed_ulid, validate_scoped_id, validate_segment_id, validate_slash_id,
 };
 pub use merge::{
-    clean_auto_restack_3way, clean_auto_restack_3way_budgeted, extract_markdown_code_fences,
-    is_prose_guard_path,
+    clean_auto_restack_3way, clean_auto_restack_3way_budgeted,
+    clean_auto_restack_3way_with_budgets, extract_markdown_code_fences, is_prose_guard_path,
 };
 pub use unicode17::{RepoPath, is_nfc_u17, simple_casefold_u17, validate_repo_path};

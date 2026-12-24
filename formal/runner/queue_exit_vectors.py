@@ -67,6 +67,38 @@ def blocked(names, entries):
     return 312, [cuts + [last]], not overlap
 
 
+def admission_cases(b, temp, first, withdraw, *, probe, authority):
+    """Reuse the Change on another branch before and after releasing it.
+
+    The new Enqueue is solo, has a fresh admission number and shares no
+    group with the old row. Only the live (Repository, Change) can block it.
+    """
+    repo = first[0]
+    _, branch, name, rev, _, _ = first[2][0][1]
+    full = "Enqueue requires existing non-queued Change with sole conflict-free head == expected_rev"
+    for target, release in ((branch, False), ("next", False), ("next", True)):
+        request = [0, [2, target, name, rev, None, None]]
+        again = b.client(16, [request], "second_" + target)
+        history = [(1320, [first])]
+        steps = [([], [first], [])]
+        if release:
+            history.append((1330, [withdraw]))
+            steps.append(([withdraw], [], []))
+        history.append((1340, [again]))
+        steps.append(([], [again], []))
+        yield replay(repo, steps, observation(2, [2]) if release else None)
+        signed = b.snapshot(*history)
+        if probe:
+            for i in (0, 2):
+                accepted = pinned(temp, signed, i, denial=None if release else full)
+                require(accepted == release, "one active admission across branches")
+        if authority is not None:
+            from .journal_vectors import returning
+
+            expect = {repo: (2, [2]), "acme": (0, [])} if release else None
+            yield from returning(authority, signed, expect)
+
+
 def order_cases(tool, temp, base, *, probe, authority, emit=None):
     """Signed frame 14, swapping just two already signed payloads.
 
@@ -90,6 +122,7 @@ def order_cases(tool, temp, base, *, probe, authority, emit=None):
     x = issue(1, "main", "chg_one", 1300, "first")
     y = issue(2, "next", "chg_two", 1310, "second")
     wd = b.client(16, [[1, ["main", "chg_one"]]], "withdraw")
+    yield from admission_cases(b, temp, x, wd, probe=probe, authority=authority)
     duplicate = ("ERR_COLAND_GROUP_DUPLICATE_REPO: co_land_group already has "
                  "an active QueueEntry in this repository")
     for suffix, denial in (
@@ -273,7 +306,8 @@ def statuses():
     ):
         final = any(revision in landed for revision in heads)
         live = any((cleared is None or n > cleared) and heads == [r] for n, r in approvals)
-        withdrawn = (5 if final else 7 if code == 7 else 4 if queued else
+        # The input flag describes the pre-cut. The sole admission is gone.
+        withdrawn = (5 if final else 7 if code == 7 else
                      2 if len(heads) > 1 else 0 if not heads else 3 if live else 1)
         yield 395, [code, landed, queued, heads, cleared, approvals], [
             withdrawn, 5 if final else 6, None if final else 7,

@@ -2,13 +2,14 @@
 
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from formal.runner import homebrew_executable, openssl, tlc
+from formal.runner import homebrew_executable, interop, openssl, tlc
 
 
 class ToolDiscovery(unittest.TestCase):
@@ -32,6 +33,28 @@ class ToolDiscovery(unittest.TestCase):
         exe.touch()
         exe.chmod(0o700)
         return str(exe)
+
+    def test_interop_timeout_cleans_child_scratch(self):
+        def interrupted(command, *, env, timeout, **kwargs):
+            work = Path(env["TMPDIR"])
+            self.assertTrue(work.is_dir())
+            self.assertNotEqual(work, self.root)
+            child = work / "unfinished"
+            child.mkdir()
+            (child / "partial").write_bytes(b"partial vector")
+            pending.append(child)
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        pending = []
+        with (
+            patch.object(interop, "vector_runtime", return_value=(["python"], {"TMPDIR": str(self.root)})),
+            patch.object(interop.subprocess, "run", interrupted),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            interop.prepared.__wrapped__()
+        self.assertEqual(len(pending), 1)
+        self.assertFalse(pending[0].parent.exists())
+        self.assertTrue(self.root.is_dir())
 
     def test_path_only(self):
         self.assertIsNone(homebrew_executable("openssl@4", "openssl"))

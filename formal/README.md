@@ -1,6 +1,6 @@
-# wvn v0.33 architecture verification
+# wvn v0.34 architecture verification
 
-**All 21 Ring 0 specification groups are Closed.** The [register](COVERAGE.md) maps the pinned rules to the current evidence. [Queue constraints](STORAGE.md#constraints-after-a-fix) prevent an automatic retry from silently dropping a dependency or co-landing group after a fix. [Rollback precedence](STORAGE.md#stable-precedence) preserves live prerequisites across erasure. [Conflict eviction](STORAGE.md#mergeconflict-after-erasure) remains reproducible when multiple versions have been erased. The [record](RESULTS.txt) covers Stage 1. The eight companion specifications remain Partial and all 29 implementation groups remain Open.
+**All 21 Ring 0 specification groups are Closed.** The [register](COVERAGE.md) maps the pinned rules to evidence. The [merge proofs](STORAGE.md#shared-restack-budgets) cover separate Patience and Myers limits and protected Markdown segments. [Queue replay](STORAGE.md#one-active-admission) checks one active admission per Change across all Branches in its Repository. The [record](RESULTS.txt) covers Stage 1. The eight companion specifications remain Partial and all 29 implementation groups remain Open.
 
 [Proof and model index](specs/README.md) · [Native oracle](runner/ORACLE.md) · [Replay corpus](traces/README.md) · [Reviewed inputs](#reviewed-inputs)
 
@@ -38,7 +38,7 @@ python3 -B -m unittest discover -s formal/runner -p 'test_*.py'
 python3 formal/check.py --record
 ```
 
-- **Focused checks** run the terminology audit, the 37 SQLite checks, the signed interoperability suite or a single area with its transitive Lean dependencies. The terminology audit works before re-pinning. Use an area without the executable driver for quick theorem work.
+- **Focused checks** run the terminology audit, the 38 SQLite checks, the signed interoperability suite or a single area with its transitive Lean dependencies. The terminology audit works before re-pinning. Use an area without the executable driver for quick theorem work.
 - **Single-log evidence** covers eight machines. The two traversals each visit 16,457 distinct positive states summed over those models and compare all 42,570 changing edges. The 124 negative controls and 110 witnesses are separate runs. Each control must fail the named property in its weakened mode. Each witness must reach its stated outcome in Safe mode. [The trace guide](traces/README.md) describes the distinction.
 - **Native execution** uses a fresh full build of `wvn-spec-oracle`. The [recording driver](runner/record.py) reuses the executable for the CBOR corpus, both graph comparisons and projected traces. It checks declarations with warnings as errors, checks the combined imports and allows only `propext`, `Classical.choice` and `Quot.sound` as axiom dependencies. `--build-oracle PATH` also tests the binary before writing it to a new path outside this directory.
 - **Independent histories** cover the published 16-frame chain, delegation, erasure, consolidation and a signed NeverStarted retry. The [second reader](runner/log_interop.py) compares literal bytes, Pack roles, signer observations, replay after purge and full and filtered views. Separate signed branches test direct restack, single-entry removal, autonomous landing, co-landing commitments, retraction, primary selection and policy source checks. Six [signed queue histories](runner/permission_vectors.py#L280) compare full and filtered replay with automatic admission enabled. The [signed S03 cases](STORAGE.md#reproduce-the-signed-cases) compare both slot orders and split frames. The [retraction histories](runner/retract_histories.py) compare all three shapes, before and after a later erasure, in both full and filtered bundles. The [eviction cases](runner/merge_conflict_vectors.py) check admission, tip, chunked inputs and loss of up to three versions. No server, personal keys or live object store are used.
@@ -88,7 +88,7 @@ The report records tested versions. [The Unicode tables](specs/changes/Unicode17
 
 | Document | SHA-256 |
 | --- | --- |
-| [RFC](../docs/architecture-rfc.md) | `674a002e2057b4d9d94195f1f4b3bdb7efe657f8a36482e5373a2a3b40d4bc73` |
-| [Glossary](../GLOSSARY.md) | `c9c1819e0d4789b8ff32834cea7f8396912aa614f38fecc5ef04fde9712ed94e` |
-| [Normative companion](../docs/protocol-spec.md) | `2ff0685160bbe6fd203e8895beabd0fdc20456c658dea49e3e4d4bd0daa4c6fc` |
-| [Signed vector generator](../docs/vectors/verify_ring0_vectors.py) | `33a6dd5ce1b03809829cc295a5c6782e36755fc6a685f1815e0de2c76ffa18ba` |
+| [RFC](../docs/architecture-rfc.md) | `b1b142e24a8b5965312dfbb8d76815b152afef8010f5dc72fd1baffbe9ac97b0` |
+| [Glossary](../GLOSSARY.md) | `72b85b09bffaf16d17dc9a50c3d510a778ecbaf9573a600a5a320257e1f9cb04` |
+| [Normative companion](../docs/protocol-spec.md) | `287b33650583d7c0fd7b79576ff634289d98c4441c3929c40b96c7f2dbec1a1c` |
+| [Signed vector generator](../docs/vectors/verify_ring0_vectors.py) | `a89c3cc4a74d0fa77d9debe44d37727e76f4d007106699afa1fa42240860016a` |

@@ -10,6 +10,7 @@ from .sqlite_permission import (
 )
 from .sqlite_queue import (
     check_queue_fence,
+    check_branch_admission,
     check_approval_cut, check_group_projection, check_group_reservation,
     check_group_authority,
     check_dependency_reservation,
@@ -20,6 +21,7 @@ CORE_CHECKS = CHECKS = (
     *BASE_CHECKS,
     *EXTRA_CHECKS,
     check_queue_fence,
+    check_branch_admission,
     check_permission_replay,
     check_live_parent,
     check_constraint_stop,

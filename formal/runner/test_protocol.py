@@ -295,6 +295,44 @@ class CompanionTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     self.inspect(self.doc.replace(item, "wrong"))
 
+    def test_scoped_restack_and_admission_guards(self):
+        # Alter one clause while leaving the second occurrence intact.
+        for term in (
+            "MAX_MYERS_WORK_UNITS = 262_144",
+            "MAX_PATIENCE_WORK_UNITS = 1_048_576",
+            "len(ma) + len(mb) > 128",
+            "ERR_CHANGE_ALREADY_QUEUED",
+        ):
+            matches = list(re.finditer(re.escape(term), self.doc))
+            self.assertGreaterEqual(len(matches), 2)
+            for match in matches:
+                i = match.start()
+                with self.subTest(term=term, index=i):
+                    with self.assertRaisesRegex(RuntimeError, "Missing reviewed protocol term"):
+                        self.inspect(self.doc[:i] + self.doc[i:].replace(term, "wrong", 1))
+        for before, after in (
+            ("immediately before every", "immediately after every"),
+            ("all Patience partitions and both merge alignments", "one merge alignment"),
+            ("segments matching", "basenames matching"),
+            ('".md"', '".bad"'),
+            ("across every Branch", "on the current Branch"),
+            ("`7` if `Abandoned`, `2` if", "`7` if `Abandoned`, `4` if queued elsewhere, `2` if"),
+        ):
+            with self.subTest(before=before):
+                self.assertIn(before, self.doc)
+                with self.assertRaisesRegex(RuntimeError, "Missing reviewed protocol term"):
+                    self.inspect(self.doc.replace(before, after))
+
+    def test_queue_summaries(self):
+        for phrase in ("ERR_CHANGE_ALREADY_QUEUED", "last queued with a declared"):
+            for index in (0, 1):
+                texts = [self.rfc, self.gloss]
+                with self.subTest(term=phrase, document=index):
+                    self.assertIn(phrase, texts[index])
+                    texts[index] = texts[index].replace(phrase, "wrong")
+                    with self.assertRaisesRegex(RuntimeError, "Missing reviewed protocol term"):
+                        protocol.inspect(self.doc, *texts, self.pins["version"])
+
     def test_queue_constraint_lifetime(self):
         # Break each end of the rule on its own. The same words elsewhere
         # in the companion must never suffice for a missing clause.

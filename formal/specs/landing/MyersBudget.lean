@@ -1,13 +1,11 @@
 import MyersCost
 import LineMerge
 
-/- PS-MUT-LAND-01. Bound Myers
-   expansions across a whole alignment. A frontier point costs one
-   unit and each additional equal line costs one. Construct the complete
-   level before selecting the first finish, just like MatchingBlock.wave.
-   Charge before the line probe. Exhaustion never returns an empty match
-   as a substitute for an answer. This is a count of line operations,
-   not a wall clock or a claim about the full Patience implementation. -/
+/- PS-MUT-LAND-01. Myers charges one frontier point and one unit per
+   matched snake line, including the complete final wave. Patience
+   charges both stripped lengths before each scan over 128 lines.
+   Each budget is shared across partitions and both alignments. These
+   units measure line operations, independent of elapsed time. -/
 namespace Wvn.MyersBudget
 open MatchingBlock
 open MyersCost (visits)
@@ -147,11 +145,63 @@ theorem reject (apart : MyersCost.Apart a b) (lhs : a.isEmpty = false)
 
 open PatienceAlignment (move run common anchors link align)
 
-abbrev Match := File → File → Run (List Pair)
-def refines (worker : Match) (original : File → File → List Pair) : Prop :=
-  ∀ a b n ps left, worker a b n = some (ps,left) → ps = original a b ∧ left ≤ n
+-- The low-level Myers worker spends only its own counter. At the
+-- alignment boundary, thread both counters in a single immutable value.
+def allowance : Nat := 262144
+def patienceAllowance : Nat := 1048576
 
-def weave (recur : Match) (a b : File) : Nat → Nat → List Pair → Run (List Pair)
+structure Fuel where
+  myers : Nat
+  patience : Nat
+
+def Fuel.spent (initial final : Fuel) (cost : Nat) : Prop :=
+  final.myers ≤ initial.myers ∧ final.patience + cost = initial.patience
+
+theorem idle (n : Fuel) : n.spent n 0 := ⟨Nat.le_refl _,rfl⟩
+
+theorem combineCosts (h : Fuel.spent n m i) (k : Fuel.spent m z j) :
+    n.spent z (i+j) := by
+  unfold Fuel.spent at *
+  omega
+
+abbrev Match := File → File → Fuel → Option (List Pair × Fuel)
+abbrev Cost := File → File → Nat
+
+-- Count the stripped rectangles on the unmetered alignment tree. This
+-- specification is used only in proofs. The evaluator never traverses
+-- a subtree after exhaustion just to compute how much work it skipped.
+def scanCost (a b : File) :=
+  if a.size + b.size > 128 then a.size + b.size else 0
+
+def partitionCost (cost : Cost) (a b : File) : Nat → Nat → List Pair → Nat
+  | l,r,[] => cost (a.extract l) (b.extract r)
+  | l,r,(i,j)::ps => cost (a.extract l i) (b.extract r j) +
+      partitionCost cost a b (i+1) (j+1) ps
+
+def middleCost (cost : Cost) (a b : File) :=
+  if a.isEmpty || b.isEmpty then 0 else
+  scanCost a b + match anchors a b with
+    | [] => 0
+    | ps => partitionCost cost a b 0 0 ps
+
+def alignmentCost : Nat → Cost
+  | 0,_,_ => 0
+  | k+1,a,b =>
+    if a.isEmpty || b.isEmpty then 0 else
+    let p := common a b
+    let x := a.extract p
+    let y := b.extract p
+    let s := common x.reverse y.reverse
+    middleCost (alignmentCost k) (x.extract 0 (x.size-s)) (y.extract 0 (y.size-s))
+
+def work (a b : File) := alignmentCost (min a.size b.size+1) a b
+
+def refines (worker : Match) (original : File → File → List Pair) (cost : Cost) : Prop :=
+  ∀ a b n ps left, worker a b n = some (ps,left) →
+    ps = original a b ∧ Fuel.spent n left (cost a b)
+
+def weave (recur : Match) (a b : File) : Nat → Nat → List Pair → Fuel →
+    Option (List Pair × Fuel)
   | l,r,[],n => do
     let (xs,m) ← recur (a.extract l) (b.extract r) n
     return (move l r xs,m)
@@ -160,9 +210,9 @@ def weave (recur : Match) (a b : File) : Nat → Nat → List Pair → Run (List
     let (ys,z) ← weave recur a b (i+1) (j+1) ps m
     return (move l r xs ++ (i,j)::ys,z)
 
-theorem shared (small : refines recur original)
+theorem shared (small : refines recur original cost)
     (ok : weave recur a b l r ps n = some (xs,left)) :
-    xs = link original a b l r ps ∧ left ≤ n := by
+    xs = link original a b l r ps ∧ n.spent left (partitionCost cost a b l r ps) := by
   induction ps generalizing l r n xs with
   | nil =>
     simp [weave,Option.bind_eq_some_iff] at ok
@@ -175,27 +225,68 @@ theorem shared (small : refines recur original)
     obtain ⟨v,m,h,tail,yes,rfl⟩ := ok
     obtain ⟨eq,le⟩ := small _ _ _ _ _ h
     obtain ⟨more,lt⟩ := ih yes
-    exact ⟨by rw [eq,more]; rfl,Nat.le_trans lt le⟩
+    exact ⟨by rw [eq,more]; rfl,combineCosts le lt⟩
 
-def middle (worker : Match) (a b : File) (n : Nat) :=
+def middle (worker : Match) (a b : File) (n : Fuel) : Option (List Pair × Fuel) :=
   if a.isEmpty || b.isEmpty then some ([],n) else
+  let charge := scanCost a b
+  if n.patience < charge then none else
+  let paid := {n with patience := n.patience - charge}
   match anchors a b with
-  | [] => limited a b n
-  | ps => weave worker a b 0 0 ps n
+  | [] => do
+    let (ps,m) ← limited a b paid.myers
+    return (ps,{paid with myers := m})
+  | ps => weave worker a b 0 0 ps paid
 
-theorem middleOK (small : refines worker original)
+theorem patienceExhausted (a b : File) (n : Fuel) (lhs : a.isEmpty = false)
+    (rhs : b.isEmpty = false) (large : 128 < a.size + b.size)
+    (short : n.patience < a.size + b.size) : middle worker a b n = none := by
+  simp [middle,lhs,rhs,scanCost,large,short]
+
+theorem smallMiddle {a b : File} (small : a.size + b.size ≤ 128) (n : Fuel) :
+    middle worker a b n =
+      (limited a b n.myers).map fun (ps,m) => (ps,{n with myers := m}) := by
+  by_cases empty : a.isEmpty || b.isEmpty
+  · simp [middle,empty,limited]
+  · simp only [middle,if_neg empty,scanCost,if_neg (Nat.not_lt_of_ge small),
+      Nat.not_lt_zero,↓reduceIte,Nat.sub_zero,PatienceAlignment.empty small]
+    cases limited a b n.myers <;> rfl
+
+-- Even when the scan finds no anchors, the fallback must keep the
+-- exact Patience debit. Equality with the remaining budget is legal.
+theorem paidFallback {a b : File} (lhs : a.isEmpty = false) (rhs : b.isEmpty = false)
+    (large : 128 < a.size + b.size) (absent : anchors a b = [])
+    (enough : a.size + b.size ≤ p) (ok : limited a b n = some (ps,m)) :
+    middle worker a b ⟨n,p⟩ = some (ps,⟨m,p-(a.size+b.size)⟩) := by
+  simp [middle,lhs,rhs,scanCost,large,Nat.not_lt_of_ge enough,absent,ok]
+
+theorem middleOK (small : refines worker original cost)
     (ok : middle worker a b n = some (xs,left)) :
     xs = (if a.isEmpty || b.isEmpty then [] else
           match anchors a b with
           | [] => myers a b
-          | ps => link original a b 0 0 ps) ∧ left ≤ n := by
+          | ps => link original a b 0 0 ps) ∧ n.spent left (middleCost cost a b) := by
   unfold middle at ok
+  unfold middleCost
   split at ok
-  · rename_i h; rw [if_pos h]; cases ok; exact ⟨rfl,Nat.le_refl _⟩
-  · rename_i h; rw [if_neg h]
+  · rename_i h; rw [if_pos h,if_pos h]; cases ok; exact ⟨rfl,idle n⟩
+  · rename_i h; rw [if_neg h,if_neg h]
+    by_cases short : n.patience < scanCost a b
+    · simp [short] at ok
+    simp only [if_neg short] at ok
+    let paid := {n with patience := n.patience - scanCost a b}
+    have charge : n.spent paid (scanCost a b) :=
+      ⟨Nat.le_refl _,Nat.sub_add_cancel (Nat.le_of_not_lt short)⟩
     cases hit : anchors a b with
-    | nil => rw [hit] at ok; exact correct ok
-    | cons => rw [hit] at ok; exact shared small ok
+    | nil =>
+      simp [hit,Option.bind_eq_some_iff] at ok
+      obtain ⟨ps,m,good,rfl,rfl⟩ := ok
+      obtain ⟨eq,le⟩ := correct good
+      exact ⟨eq,combineCosts charge ⟨le,rfl⟩⟩
+    | cons =>
+      rw [hit] at ok
+      obtain ⟨eq,le⟩ := shared small ok
+      exact ⟨eq,combineCosts charge le⟩
 
 def patched : Nat → Match
   | 0,_,_,_ => none
@@ -208,16 +299,16 @@ def patched : Nat → Match
     let (xs,left) ← middle (patched k) (x.extract 0 (x.size-s)) (y.extract 0 (y.size-s)) n
     return (run 0 0 p ++ move p p xs ++ run (a.size-s) (b.size-s) s,left)
 
-theorem alignment (k : Nat) : refines (patched k) (align k) := by
+theorem alignment (k : Nat) : refines (patched k) (align k) (alignmentCost k) := by
   induction k with
   | zero => intro _ _ _ _ _ h; contradiction
   | succ k ih =>
     intro a b n xs left ok
     rw [patched] at ok
-    rw [align]
+    rw [align,alignmentCost]
     split at ok
-    · rename_i h; rw [if_pos h]; cases ok; exact ⟨rfl,Nat.le_refl _⟩
-    · rename_i h; rw [if_neg h]
+    · rename_i h; rw [if_pos h,if_pos h]; cases ok; exact ⟨rfl,idle n⟩
+    · rename_i h; rw [if_neg h,if_neg h]
       simp only [bind,pure,Option.bind_eq_some_iff] at ok
       obtain ⟨⟨ps,m⟩,good,out⟩ := ok
       obtain ⟨eq,le⟩ := middleOK ih good
@@ -232,27 +323,37 @@ theorem alignment (k : Nat) : refines (patched k) (align k) := by
       generalize (y.extract 0 (y.size-s)) = v
       cases anchors u v <;> rfl
 
-def matching (a b : File) (fuel : Nat) : Option (List Pair × Nat) := do
+def matchBoth (a b : File) (fuel : Fuel) : Option (List Pair × Fuel) := do
   let (ps,left) ← patched (min a.size b.size+1) a b fuel
   guard (PatienceAlignment.check a b 0 0 ps)
   return (ps,left)
 
-theorem equivalent (ok : matching a b budget = some (ps,left)) :
-    PatienceAlignment.matching a b = some ps ∧ left ≤ budget := by
-  simp [matching,guard,Option.bind_eq_some_iff] at ok
+theorem matchCost (ok : matchBoth a b n = some (ps,left)) :
+    PatienceAlignment.matching a b = some ps ∧ n.spent left (work a b) := by
+  simp [matchBoth,guard,Option.bind_eq_some_iff] at ok
   obtain ⟨_,_,call,good,rfl,rfl⟩ := ok
   obtain ⟨eq,le⟩ := alignment _ _ _ _ _ _ call
   exact ⟨by simp [PatienceAlignment.matching,← eq,good,guard],le⟩
 
+-- Keep the wire-facing pair and the caller-selected Myers limit.
+def matching (a b : File) (fuel : Nat) : Option (List Pair × Nat) :=
+  (matchBoth a b ⟨fuel,patienceAllowance⟩).map fun (ps,left) => (ps,left.myers)
 
--- Charge both alignments to the same allowance and run the existing
--- canonical hunk and diff3 checks on the actual metered result.
+theorem equivalent (ok : matching a b budget = some (ps,left)) :
+    PatienceAlignment.matching a b = some ps ∧ left ≤ budget := by
+  obtain ⟨⟨_,_⟩,call,out⟩ := Option.map_eq_some_iff.mp ok
+  cases out
+  obtain ⟨eq,le⟩ := matchCost call
+  exact ⟨eq,le.1⟩
+
+-- Charge both alignments to the same allowances and run the canonical
+-- hunk and diff3 checks on the metered results.
 open TextLines (Raw lines lf)
 open LineEdits (Edit pieces before after locate)
 open LineClusters (clusters scan)
 
-def script (a b : Lines) (n : Nat) : Option (List Edit × Nat) := do
-  let (ps,left) ← matching a.toArray b.toArray n
+def script (a b : Lines) (n : Fuel) : Option (List Edit × Fuel) := do
+  let (ps,left) ← matchBoth a.toArray b.toArray n
   let spans := CanonicalHunks.normalize a.toArray b.toArray
     (CanonicalHunks.raw a.toArray.size b.toArray.size 0 0 ps)
   let cs := pieces a.toArray b.toArray 0 spans
@@ -260,28 +361,28 @@ def script (a b : Lines) (n : Nat) : Option (List Edit × Nat) := do
   return (locate cs 0,left)
 
 theorem edits (ok : script a b n = some (es,left)) :
-    LineEdits.edits a b = some es ∧ left ≤ n := by
+    LineEdits.edits a b = some es ∧ n.spent left (work a.toArray b.toArray) := by
   simp [script,guard,Option.bind_eq_some_iff] at ok
   obtain ⟨ps,_,hit,good,rfl,rfl⟩ := ok
-  obtain ⟨exactPs,le⟩ := equivalent hit
+  obtain ⟨exactPs,le⟩ := matchCost hit
   exact ⟨by simp [LineEdits.edits,LineEdits.partition,CanonicalHunks.hunks,
     exactPs,guard,good],le⟩
 
-def join (x a b : Lines) (n : Nat) : Option (Lines × Nat) := do
+def join (x a b : Lines) (n : Fuel) : Option (Lines × Fuel) := do
   let (left,k) ← script x a n
   let (right,rest) ← script x b k
   let out ← LineMerge.applyGroups x.toArray 0 (clusters (scan left right))
   return (out,rest)
 
+def totalWork (x a b : Lines) := work x.toArray a.toArray + work x.toArray b.toArray
+
 theorem clean (ok : join x a b n = some (out,left)) :
-    LineMerge.merged x a b = some out ∧ left ≤ n := by
+    LineMerge.merged x a b = some out ∧ n.spent left (totalWork x a b) := by
   simp [join,Option.bind_eq_some_iff] at ok
   obtain ⟨l,k,a1,r,_,b1,_,both,rfl,rfl⟩ := ok
   obtain ⟨eq1,le⟩ := edits a1
   obtain ⟨eq2,lt⟩ := edits b1
-  exact ⟨by simpa [LineMerge.merged,eq1,eq2] using both,Nat.le_trans lt le⟩
-
-def allowance : Nat := 262144
+  exact ⟨by simpa [LineMerge.merged,eq1,eq2] using both,combineCosts le lt⟩
 
 def binary (x a b : Raw) :=
   x.contains 0 || a.contains 0 || b.contains 0
@@ -294,7 +395,8 @@ def merge (x a b : Raw) (n : Nat) :=
   if a = x then some (b,n) else
   if b = x then some (a,n) else
   if binary x a b || !bounded x a b then none else
-  (join (lines lf x) (lines lf a) (lines lf b) n).map fun (out,left) => (out.flatten,left)
+  (join (lines lf x) (lines lf a) (lines lf b) ⟨n,patienceAllowance⟩).map fun (out,left) =>
+    (out.flatten,left.myers)
 
 theorem transfer (ok : merge x a b n = some (out,left)) :
     LineMerge.merge x a b = some out ∧ left ≤ n := by
@@ -318,7 +420,22 @@ theorem transfer (ok : merge x a b n = some (out,left)) :
   obtain ⟨exactMerge,le⟩ := clean admitted
   cases eq
   rw [exactMerge]
-  exact ⟨rfl,le⟩
+  exact ⟨rfl,le.1⟩
+
+-- In particular, even if each alignment fits in isolation, a combined
+-- overrun rejects the merge for every caller-supplied Myers limit.
+theorem mergeExhausted (ab : a ≠ b) (ax : a ≠ x) (bx : b ≠ x)
+    (over : patienceAllowance < totalWork (lines lf x) (lines lf a) (lines lf b)) :
+    merge x a b n = none := by
+  simp only [merge,if_neg ab,if_neg ax,if_neg bx]
+  split
+  · rfl
+  · cases accepted : join (lines lf x) (lines lf a) (lines lf b) ⟨n,patienceAllowance⟩ with
+    | none => rfl
+    | some res =>
+      obtain ⟨out,left⟩ := res
+      have total := (clean accepted).2.2
+      exact (Nat.not_le_of_lt over (Nat.le_trans (Nat.le_add_left _ _) (Nat.le_of_eq total))).elim
 
 theorem noApproval (conflict : LineMerge.merge x a b = none) :
     merge x a b budget = none := by
@@ -368,13 +485,20 @@ theorem refinesMerge (ok : decision x a b = some out) :
 #print axioms result
 #print axioms correct
 #print axioms reject
+#print axioms idle
+#print axioms combineCosts
 #print axioms shared
+#print axioms patienceExhausted
+#print axioms smallMiddle
+#print axioms paidFallback
 #print axioms middleOK
 #print axioms alignment
+#print axioms matchCost
 #print axioms equivalent
 #print axioms edits
 #print axioms clean
 #print axioms transfer
+#print axioms mergeExhausted
 #print axioms noApproval
 #print axioms binaryConflict
 #print axioms trivial

@@ -164,8 +164,8 @@ HISTORY = {
     395: 3458,
     396: 49,
     397: 122,
-    398: 172,
-    399: 235,
+    398: 175,
+    399: 241,
     402: 5211,
     403: 459,
     404: 422,
@@ -204,7 +204,7 @@ RESULT = (
     "PASS signed jobs  3,326 cold settlement decisions, 45 ExternalEffect cases and 7,044 Runner ledger comparisons",
     "PASS MergeTrain  27 receipt indexes, 39 cross-branch allocations, 36 retry observations and 38 autonomous and grouped landing decisions",
     "PASS residual diff  119 path decisions, 18 signed generator cases, 46 signed lock graph probes and 131 physical projections",
-    "PASS restack  830 Markdown decisions, 1,148 alignments, 3,645 line merges and 47 irreversible path cases",
+    "PASS restack  846 Markdown decisions, 1,148 alignments, 3,651 line merges and 47 irreversible path cases",
     "PASS protected paths and all four signed lock graph roles, including local workspace origins",
     "PASS PolicyCut  21 policy bindings, 30 landing checks and 576 policy edit cases",
     "PASS policy source  105 normalized declaration decisions over 7 Check fields and 11 branch fields",
@@ -217,7 +217,7 @@ RESULT = (
     "PASS qualification  62 cases including distinct negative fixture, strict lease and pre-frame Pack identity",
     "PASS filtered inventories  78 SQLite cuts with 297 plans, 167 rejection cases and 5 physical Pack measurements",
     "PASS pre-append checks  65 frame and restore cases, 83 joined prefix cuts and 49 independent rejection probes",
-    "PASS work budget  8,092 metered alignment and three-way merge cases including NUL and exhaustion",
+    "PASS work budget  8,103 metered cases including NUL and shared Myers and Patience limits",
     "PASS authority replay  83 signed history cuts and 320 rejection cases including ExternalEffect retry evidence",
     "PASS approval  140 branch and clearing cases, 131 paired cuts, 114 primary branch decisions",
     "PASS publication  24,696 parent-delta comparisons, 24 autonomous origins, 20 Release provenance cases",
@@ -227,7 +227,7 @@ RESULT = (
     "PASS queue  74 local removal observations, 328 co-landing preimages and 281 group and dependency cuts",
     "PASS queue authority  22 exchange probes, 19 shared-read cases, 3,458 status decisions and 122 filtered landing checks",
     "PASS product  790 effect bounds for signed cuts, local operations and independent mutations",
-    "PASS filtered replay  172 decoded prefix probes including 50 withdrawal and re-admission cases, 235 raw journal decisions",
+    "PASS filtered replay  175 decoded prefix probes including cross-branch admission, 241 raw journal decisions",
     "PASS Enqueue  active and candidate policy checks agree with full and filtered reference replay",
     "PASS permission  5,211 stop and replay cases, 459 solo and ancestor decisions, 422 credential checks and 61 live-parent observations",
     "PASS auto_enqueue  six signed histories, both views, all four declarations and caller reset",
@@ -328,14 +328,17 @@ def prepared():
     cmd, env = vector_runtime()
     stream = tempfile.TemporaryFile()
     try:
-        reply = subprocess.run(
-            cmd + ["-B", "-m", "runner.log_interop", "--oracle-inputs"],
-            cwd=ROOT,
-            env=env,
-            stdout=stream,
-            stderr=subprocess.PIPE,
-            timeout=2700,
-        )
+        # Own the entire subprocess scratch tree, including temporary
+        # files that an interrupted reference verifier cannot remove.
+        with tempfile.TemporaryDirectory(prefix="wvn-interop-") as work:
+            reply = subprocess.run(
+                cmd + ["-B", "-m", "runner.log_interop", "--oracle-inputs"],
+                cwd=ROOT,
+                env={**env, "TMPDIR": work},
+                stdout=stream,
+                stderr=subprocess.PIPE,
+                timeout=2 * 60 * 60,
+            )
         if reply.returncode:
             raise RuntimeError(
                 "Single-log interop requires a generator Python with compression.zstd, "

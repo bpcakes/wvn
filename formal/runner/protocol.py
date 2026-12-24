@@ -311,6 +311,12 @@ def check_tags(rows):
         "1 <= len(waived_checks) + len(waived_consumers) <= 128",
         "bind_nonce: bstr(32)",
         "co_land_group: ?CoLandGroupSpec",
+        "zero existing active QueueEntry rows for (repo_id, *, change_id) across "
+        "every Branch in repo_id (ERR_CHANGE_ALREADY_QUEUED, QueueCut.fresh",
+        "restores Change.status deterministically (5 if is_head_landed(Change), "
+        "7 if Abandoned, 2 if |heads| > 1, 0 if heads == [], "
+        "3 iff a live logged ApproveRevision exists at ordinal > approvals_cleared_ordinal "
+        "covering the exact current sole head heads[0], else 1)",
         "adding (repo_id, branch, change_id) to constrained_auto_enq_blocked "
         "when co_land_group != null || depends_on_change != null",
         "clearing constrained_auto_enq_blocked only on caller-authenticated "
@@ -370,9 +376,21 @@ def check_tags(rows):
         "PolicyConfig (11 fields",
         "ERR_POLICY_TOML_CBOR_MISMATCH",
     )
+    for section in ("PS-CORE-03", "PS-MUT-LAND-01"):
+        must(
+            rows[section],
+            "MAX_MYERS_WORK_UNITS = 262_144",
+            "MAX_PATIENCE_WORK_UNITS = 1_048_576",
+            "len(ma) + len(mb) > 128",
+        )
     must(
         rows["PS-MUT-LAND-01"],
-        "MAX_MYERS_WORK_UNITS = 262_144",
+        "charging len(ma) + len(mb) immediately before every len(ma) + len(mb) > 128 "
+        "unique-anchor scan across all Patience partitions and both merge alignments, "
+        "returning None fail-closed if exhausted",
+        r"segments matching ^(?:agents|claude|gemini|skill|copilot|cursor).*\.md$",
+        '".md", *.test.md',
+        "Patience unique-line LCS anchors when len(ma) + len(mb) > 128",
         "bisect_left",
         "MyersBudget.merge",
     )
@@ -405,6 +423,8 @@ def check_tags(rows):
     must(rows["PS-WIRE-TOK-01"], "auto_enqueue == true && depends_on_change == null && co_land_group == null")
     must(
         rows["PS-MUT-QUE-01"],
+        "no existing active QueueEntry for (repo_id, *, change_id) on any branch "
+        "(ERR_CHANGE_ALREADY_QUEUED)",
         "WriterAutonomous auto_enqueue additionally requires (repo_id, branch, change_id) "
         "∉ (auto_enq_blocked ∪ constrained_auto_enq_blocked)",
         "replaceable Ring 1 MergeTrain scheduler", "zero cascade",
@@ -423,6 +443,14 @@ def inspect(content, rfc, glossary, version):
     for doc, source in ((RFC, rfc), (GLOSSARY, glossary), (PROTOCOL, content)):
         portable(doc, source)
     must(rfc, "non-paired/non-dependent Changes with landed bases")
+    for summary in (rfc, glossary):
+        must(
+            summary.replace("\x60", ""),
+            "at most one active QueueEntry per (repo_id, change_id) across the Repository "
+            "with ERR_CHANGE_ALREADY_QUEUED",
+            "last queued with a declared depends_on_change or in a CoLandGroupSpec",
+            "explicit caller unconstrained solo re-enqueue even after fixes",
+        )
     locations = clauses(content)
     clean = content.replace("\x60", "").replace("**", "").replace("\\|", "|")
     lines = clean.splitlines()
@@ -524,6 +552,9 @@ def inspect(content, rfc, glossary, version):
     )
     # PS-MUT-00 includes the subordinate selector rows before PS-MUT-LOG-01.
     sections = {key: lines[i - 1] for key, i in locations.items()}
+    sections["PS-CORE-03"] = "\n".join(
+        lines[locations["PS-CORE-03"] - 1:locations["PS-CORE-04"] - 1]
+    )
     sections["PS-MUT-00"] = "\n".join(
         lines[locations["PS-MUT-00"] - 1:locations["PS-MUT-LOG-01"] - 1]
     )

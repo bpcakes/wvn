@@ -7,15 +7,16 @@ import RepoPath
 namespace Wvn.ProseGuard
 open Approval
 
-def restricted (s : String) : Bool :=
-  [".claude",".codex",".agents",".github",".cursor",".wvn","tests","__tests__"].contains
-    (UnicodePath.fold s)
-
 def stems := ["agents","claude","gemini","skill","copilot","cursor"]
+
+def restricted (s : String) : Bool :=
+  let n := UnicodePath.fold s
+  [".claude",".codex",".agents",".github",".cursor",".wvn","tests","__tests__"].contains n ||
+    (n.endsWith ".md" && stems.any n.startsWith)
 
 def filename (name : String) :=
   let n := UnicodePath.fold name
-  n.endsWith ".md" && !n.endsWith ".test.md" && !(stems.any n.startsWith)
+  n != ".md" && n.endsWith ".md" && !n.endsWith ".test.md" && !(stems.any n.startsWith)
 
 def permitted (xs : List String) := xs.getLast?.any filename && !(xs.any restricted)
 
@@ -24,7 +25,23 @@ theorem basename (ok : permitted xs = true) (last : xs.getLast? = some n) :
     (UnicodePath.fold n).endsWith ".test.md" = false ∧
     ∀ stem ∈ stems, (UnicodePath.fold n).startsWith stem = false := by
   have good := (Bool.and_eq_true_iff.mp ok).1
-  simpa [last,filename,and_assoc,List.any_eq_false] using good
+  simp [last,filename,and_assoc,List.any_eq_false] at good
+  exact good.2
+
+theorem nonemptyStem (ok : permitted xs = true) (last : xs.getLast? = some n) :
+    UnicodePath.fold n ≠ ".md" := by
+  have good := (Bool.and_eq_true_iff.mp ok).1
+  simp [last,filename,and_assoc] at good
+  exact good.1
+
+theorem protectedSegment (mem : n ∈ xs) (listed : stem ∈ stems)
+    (starts : (UnicodePath.fold n).startsWith stem = true)
+    (ext : (UnicodePath.fold n).endsWith ".md" = true) : permitted xs = false := by
+  have anyStem : stems.any (UnicodePath.fold n).startsWith = true :=
+    List.any_eq_true.mpr ⟨stem,listed,starts⟩
+  have bad : xs.any restricted = true :=
+    List.any_eq_true.mpr ⟨n,mem,by simp [restricted,ext,anyStem]⟩
+  simp [permitted,bad]
 
 def site (parts : List String) (driver executable syntaxOK : Bool) (kind : Region) : ChangeSite :=
   ⟨kind,permitted parts,driver,executable,syntaxOK⟩
@@ -67,6 +84,8 @@ theorem driverPath : eligible opt raw true exec syntaxOK kind = false := by
   exact Bool.noConfusion good.2.2.1
 
 #print axioms basename
+#print axioms nonemptyStem
+#print axioms protectedSegment
 #print axioms exact
 #print axioms excluded
 #print axioms nonprose

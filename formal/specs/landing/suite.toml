@@ -118,7 +118,7 @@ audit = ["tie", "distance", "onLine", "extendsPath", "inside", "next", "valid", 
 
 [lean.MyersBudget]
 namespace = "Wvn.MyersBudget"
-audit = ["probed", "rowOK", "levelOK", "result", "correct", "reject", "shared", "middleOK", "alignment", "equivalent", "edits", "clean", "transfer", "noApproval", "binaryConflict", "trivial", "nontrivial", "refinesMerge"]
+audit = ["probed", "rowOK", "levelOK", "result", "correct", "reject", "idle", "combineCosts", "shared", "patienceExhausted", "smallMiddle", "paidFallback", "middleOK", "alignment", "matchCost", "equivalent", "edits", "clean", "transfer", "mergeExhausted", "noApproval", "binaryConflict", "trivial", "nontrivial", "refinesMerge"]
 
 [lean.MyersCost]
 namespace = "Wvn.MyersCost"
@@ -166,7 +166,7 @@ audit = ["halve", "adjacent", "guarded", "broken", "inconclusive", "flake", "bas
 
 [lean.ProseGuard]
 namespace = "Wvn.ProseGuard"
-audit = ["basename", "exact", "excluded", "nonprose", "driverPath"]
+audit = ["basename", "nonemptyStem", "protectedSegment", "exact", "excluded", "nonprose", "driverPath"]
 
 [lean.QualifiedLanding]
 namespace = "Wvn.QualifiedLanding"

@@ -1,4 +1,4 @@
-"""Export the v0.33 decisions exercised by the Rust native oracle test."""
+"""Export the v0.34 decisions exercised by the Rust native oracle test."""
 
 import sys
 

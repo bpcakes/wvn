@@ -77,6 +77,9 @@ pub const MAX_MANIFEST_CHUNKS: usize = 16_384;
 /// Shared Myers frontier-point + snake-line probe allowance for `CleanAutoRestack3Way`.
 pub const MAX_MYERS_WORK_UNITS: usize = 262_144;
 
+/// Shared Patience anchor-scan line allowance across both `CleanAutoRestack3Way` merge alignments.
+pub const MAX_PATIENCE_WORK_UNITS: usize = 1_048_576;
+
 /// Maximum `depends_on_change` queue chain depth.
 pub const MAX_QUEUE_DEPENDENCY_DEPTH: usize = 64;
 
