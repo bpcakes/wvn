@@ -20,8 +20,8 @@ pub use frame::{
 pub use lease::{ReadFreshness, ReadLeaseState};
 pub use trace::{KernelTraceEvent, TraceKind, machines};
 pub use train::{
-    ChangeRecord, ChangeStatus, CoLandGroupSpec, CommitLandingItem, CredentialStatus, EnqueueParams,
-    EnqueuedBy, MergeTrainState, QueueEntry, RepoCommitLanding, TreeFileVersion,
+    ChangeRecord, ChangeStatus, CoLandGroupSpec, CommitLandingItem, CredentialStatus,
+    EnqueueParams, EnqueuedBy, MergeTrainState, QueueEntry, RepoCommitLanding, TreeFileVersion,
     compute_coland_group_commit, compute_coland_member_tag, has_evict_merge_conflict,
     retract_is_full_rollback,
 };

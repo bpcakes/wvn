@@ -59,16 +59,18 @@ fn fresh_temp_dir(prefix: &str) -> Result<PathBuf> {
 #[must_use]
 pub fn find_openssl_bin() -> Option<String> {
     for candidate in ["/opt/homebrew/bin/openssl", "openssl"] {
-        if let Ok(out) = Command::new(candidate).arg("version").output()
-            && out.status.success()
+        let Ok(out) = Command::new(candidate).arg("version").output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.contains("OpenSSL 3.5")
+            || text.contains("OpenSSL 3.6")
+            || text.contains("OpenSSL 4.")
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if text.contains("OpenSSL 3.5")
-                || text.contains("OpenSSL 3.6")
-                || text.contains("OpenSSL 4.")
-            {
-                return Some(candidate.to_owned());
-            }
+            return Some(candidate.to_owned());
         }
     }
     None
@@ -139,14 +141,7 @@ impl PqcVerifier for OpenSslPqcVerifier {
         }
 
         let output = Command::new(&self.bin)
-            .args([
-                "pkeyutl",
-                "-verify",
-                "-pubin",
-                "-keyform",
-                "DER",
-                "-inkey",
-            ])
+            .args(["pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey"])
             .arg(&pub_p)
             .arg("-rawin")
             .arg("-in")
@@ -288,7 +283,9 @@ impl OpenSslPqcKeypair {
             .args(["-pkeyopt", "deterministic:1", "-out"])
             .arg(&sig_p)
             .output()
-            .map_err(|e| CoreError::InvalidSignature(format!("openssl pkeyutl -sign failed: {e}")))?;
+            .map_err(|e| {
+                CoreError::InvalidSignature(format!("openssl pkeyutl -sign failed: {e}"))
+            })?;
         if !out.status.success() {
             return Err(CoreError::InvalidSignature(format!(
                 "openssl sign error: {}",

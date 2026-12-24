@@ -3,25 +3,91 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use wvn_cas::{
-    MemberKind, PackFooter, PackKind, WVNPACK_FOOTER_LEN, ZstdCodec, build_raw_pack,
+    ChunkManifest, MemberKind, PackFooter, PackKind, WVNPACK_FOOTER_LEN, ZstdCodec, build_raw_pack,
     decode_local_nibble_segment, encode_local_nibble_segment, parse_and_verify_pack,
 };
 use wvn_core::{
-    BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, PositiveSqlInt, QueueAdmissionId,
-    SegmentId, blake3_hash, cbor_encode, clean_auto_restack_3way, digest_bytes, domain_digest,
-    domains, extract_markdown_code_fences, is_prose_guard_path,
+    BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, PositiveSqlInt,
+    QueueAdmissionId, SegmentId, blake3_hash, cbor_encode, clean_auto_restack_3way, digest_bytes,
+    domain_digest, domains, extract_markdown_code_fences, is_prose_guard_path,
 };
 use wvn_kernel::{
     ChangeRecord, ChangeStatus, CommitLandingItem, CredentialStatus, EnqueueParams, EnqueuedBy,
-    FrameHeader, MergeTrainState, RepoCommitLanding, TokenChainGrantLink,
-    compute_disclosed_entry_commitments, compute_entries_root, delegated_caller_grant_reads,
-    entry_leaf, verify_projected_bundle_frame,
+    FrameHeader, MergeTrainState, ReadFreshness, ReadLeaseState, RepoCommitLanding,
+    TokenChainGrantLink, compute_disclosed_entry_commitments, compute_entries_root,
+    delegated_caller_grant_reads, entry_leaf, verify_projected_bundle_frame,
 };
 
 const B3: HashAlg = HashAlg::Blake3_256;
 
 fn d(b: u8) -> Digest {
     Digest::new(B3, vec![b; 32]).unwrap()
+}
+
+fn n(value: u64) -> BoundedSqlInt {
+    BoundedSqlInt::new(value).unwrap()
+}
+
+#[test]
+fn tip_progress_and_takeover_cannot_renew_a_read_lease() {
+    let read = ReadFreshness::Ordinary {
+        min_seen_ordinal: None,
+    };
+    let mut lease = ReadLeaseState::new(n(5), PositiveSqlInt::ONE, 10_000, n(10_000), None);
+    assert!(lease.requires_inline_refresh(read, 20_000).unwrap());
+    lease.record_tip_advanced(n(6), n(20_000), 20_000).unwrap();
+    assert!(lease.requires_inline_refresh(read, 20_001).unwrap());
+    assert!(lease.validate_post_refresh_read(read, 20_001).is_err());
+    lease.record_head_not_found(20_001).unwrap();
+    assert!(!lease.requires_inline_refresh(read, 20_002).unwrap());
+
+    // Even an unexpired lease from the old epoch cannot authorize the new writer.
+    lease
+        .record_takeover(n(7), PositiveSqlInt::new(2).unwrap(), n(30_000), 20_003)
+        .unwrap();
+    assert!(lease.requires_inline_refresh(read, 20_004).unwrap());
+    lease.record_head_not_found(20_004).unwrap();
+    assert!(lease.is_ordinary_lease_valid(30_003));
+    assert!(!lease.is_ordinary_lease_valid(30_004));
+    assert!(!lease.can_acknowledge_security_narrowing(31_003));
+    assert!(lease.can_acknowledge_security_narrowing(31_004));
+}
+
+#[test]
+fn delayed_head_for_an_old_cursor_or_epoch_cannot_refresh_the_tip() {
+    let mut lease = ReadLeaseState::new(n(5), PositiveSqlInt::ONE, 10_000, n(10_000), None);
+    lease.record_tip_advanced(n(6), n(10_001), 15_000).unwrap();
+    assert_eq!(lease.last_uncontested_tip_ms, 10_000);
+    for start in [14_999, 15_000] {
+        let before = lease.clone();
+        assert!(lease.record_head_not_found(start).is_err());
+        assert_eq!(lease, before);
+    }
+    // At the same timestamp only the probed key disambiguates the two cursors.
+    assert!(
+        lease
+            .record_head_not_found_at(n(5), PositiveSqlInt::ONE, 15_000)
+            .is_err()
+    );
+    lease
+        .record_head_not_found_at(n(6), PositiveSqlInt::ONE, 15_000)
+        .unwrap();
+    assert!(lease.is_ordinary_lease_valid(15_000));
+    lease
+        .record_takeover(n(7), PositiveSqlInt::new(2).unwrap(), n(20_001), 16_000)
+        .unwrap();
+    assert!(lease.record_head_not_found(15_999).is_err());
+    assert!(
+        lease
+            .record_head_not_found_at(n(7), PositiveSqlInt::ONE, 16_000)
+            .is_err()
+    );
+    assert!(!lease.is_ordinary_lease_valid(16_001));
+    lease.record_head_not_found(16_001).unwrap();
+    assert!(lease.is_ordinary_lease_valid(16_001));
+    lease.halt_fenced();
+    assert!(lease.record_head_not_found(16_002).is_err());
+    assert!(!lease.is_ordinary_lease_valid(16_002));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -123,7 +189,10 @@ fn enqueue_records_a_caller_exactly_when_one_signed_it() {
     writer_with_credentials.is_writer_autonomous = true;
     for params in [caller_without_credentials, writer_with_credentials] {
         assert_eq!(
-            train_with_approved_change().enqueue(params).unwrap_err().code(),
+            train_with_approved_change()
+                .enqueue(params)
+                .unwrap_err()
+                .code(),
             Some("ERR_ENQUEUED_BY_MISMATCH")
         );
     }
@@ -144,7 +213,11 @@ fn landing_requires_the_sole_head_of_a_known_change() {
     let approved = train_with_approved_change;
     for (mut train, items, code) in [
         (approved(), vec![("ghost", d(1))], "ERR_CHANGE_NOT_FOUND"),
-        (approved(), vec![("chg", d(66))], "ERR_EXPECTED_REV_MISMATCH"),
+        (
+            approved(),
+            vec![("chg", d(66))],
+            "ERR_EXPECTED_REV_MISMATCH",
+        ),
         (divergent, vec![("chg", d(1))], "ERR_EXPECTED_REV_MISMATCH"),
         (abandoned, vec![("chg", d(1))], "ERR_CHANGE_ABANDONED"),
         (
@@ -155,7 +228,12 @@ fn landing_requires_the_sole_head_of_a_known_change() {
     ] {
         let before = train.clone();
         let err = train
-            .commit_landing_group(&landing(false, &items), &CredentialStatus::default(), 6_000, 0)
+            .commit_landing_group(
+                &landing(false, &items),
+                &CredentialStatus::default(),
+                6_000,
+                0,
+            )
             .unwrap_err();
         assert_eq!(err.code(), Some(code));
         assert_eq!(train, before, "a rejected landing must not change state");
@@ -163,7 +241,12 @@ fn landing_requires_the_sole_head_of_a_known_change() {
 
     let mut train = approved();
     train
-        .commit_landing_group(&landing(false, &[("chg", d(1))]), &CredentialStatus::default(), 6_000, 0)
+        .commit_landing_group(
+            &landing(false, &[("chg", d(1))]),
+            &CredentialStatus::default(),
+            6_000,
+            0,
+        )
         .unwrap();
     let landed = train.changes.values().next().unwrap();
     assert!(landed.is_head_landed());
@@ -177,8 +260,177 @@ fn landing_requires_the_sole_head_of_a_known_change() {
             clock,
             0,
         );
-        assert!(matches!(result, Err(CoreError::BoundsViolation(_))), "clock {clock}");
+        assert!(
+            matches!(result, Err(CoreError::BoundsViolation(_))),
+            "clock {clock}"
+        );
     }
+}
+
+#[test]
+fn each_landing_window_must_have_one_to_64_items_before_the_group_commits() {
+    for count in [0u8, 1, 64, 65] {
+        let mut train = train_with_approved_change();
+        let [first] = landing(false, &[("chg", d(1))]);
+        let [mut second] = landing(false, &[]);
+        second.repo_id = "web".into();
+        for id in 1..=count {
+            let change_id = format!("chg{id}");
+            train.changes.insert(
+                (second.repo_id.clone(), change_id.clone()),
+                ChangeRecord::new_with_head(d(id), ChangeStatus::Approved),
+            );
+            second.items.push(CommitLandingItem {
+                change_id,
+                revision_id: d(id),
+                landed_at_ms: 5_000,
+            });
+        }
+        let before = train.clone();
+        let result =
+            train.commit_landing_group(&[first, second], &CredentialStatus::default(), 6_000, 0);
+        if matches!(count, 1 | 64) {
+            result.unwrap();
+            assert!(
+                train
+                    .changes
+                    .values()
+                    .all(|c| c.status == ChangeStatus::Landed)
+            );
+        } else {
+            assert!(
+                matches!(result, Err(CoreError::BoundsViolation(_))),
+                "window size {count}"
+            );
+            assert_eq!(
+                train, before,
+                "invalid sibling window must abort the whole group"
+            );
+        }
+    }
+}
+
+#[test]
+fn publication_compares_heads_before_changing_the_queue() {
+    let mut train = train_with_approved_change();
+    train.enqueue(enqueue("main", 1, Some(bob()))).unwrap();
+    for autonomous in [false, true] {
+        let before = train.clone();
+        let err = train
+            .on_publish_revision(
+                "acme",
+                "chg",
+                &[d(2)],
+                vec![d(3)],
+                ChangeStatus::Ready,
+                autonomous,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Some("ERR_EXPECTED_HEADS_MISMATCH"));
+        assert_eq!(train, before);
+    }
+
+    train
+        .on_publish_revision(
+            "acme",
+            "chg",
+            &[d(1)],
+            vec![d(3)],
+            ChangeStatus::Ready,
+            true,
+        )
+        .unwrap();
+    let change = train.changes.values().next().unwrap();
+    assert_eq!(change.heads, [d(3)]);
+    assert_eq!(change.status, ChangeStatus::Queued);
+    assert_eq!(
+        train.queue_entries.values().next().unwrap().expected_rev,
+        d(3)
+    );
+}
+
+#[test]
+fn publication_must_match_every_head_in_order() {
+    let mut train = train_with_approved_change();
+    train
+        .on_publish_revision(
+            "acme",
+            "chg",
+            &[d(1)],
+            vec![d(1), d(2)],
+            ChangeStatus::Divergent,
+            false,
+        )
+        .unwrap();
+    let before = train.clone();
+    for stale in [vec![d(1)], vec![d(2), d(1)], vec![d(1), d(3)]] {
+        let err = train
+            .on_publish_revision(
+                "acme",
+                "chg",
+                &stale,
+                vec![d(4)],
+                ChangeStatus::Ready,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Some("ERR_EXPECTED_HEADS_MISMATCH"));
+        assert_eq!(train, before);
+    }
+    train
+        .on_publish_revision(
+            "acme",
+            "chg",
+            &[d(1), d(2)],
+            vec![d(4)],
+            ChangeStatus::Ready,
+            false,
+        )
+        .unwrap();
+}
+
+#[test]
+fn missing_and_abandoned_changes_start_with_empty_heads() {
+    let mut train = train_with_approved_change();
+    train.on_abandon("acme", "chg").unwrap();
+    for id in ["new", "chg"] {
+        let before = train.clone();
+        assert!(
+            train
+                .on_publish_revision("acme", id, &[d(1)], vec![d(2)], ChangeStatus::Ready, false)
+                .is_err()
+        );
+        assert_eq!(train, before);
+        train
+            .on_publish_revision("acme", id, &[], vec![d(2)], ChangeStatus::Ready, false)
+            .unwrap();
+    }
+}
+
+#[test]
+fn autonomous_publication_cannot_replace_a_landed_head() {
+    let mut train = train_with_approved_change();
+    train
+        .commit_landing_group(
+            &landing(false, &[("chg", d(1))]),
+            &CredentialStatus::default(),
+            6_000,
+            0,
+        )
+        .unwrap();
+    let before = train.clone();
+    let err = train
+        .on_publish_revision(
+            "acme",
+            "chg",
+            &[d(1)],
+            vec![d(2)],
+            ChangeStatus::Ready,
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), Some("ERR_CHANGE_ALREADY_LANDED"));
+    assert_eq!(train, before);
 }
 
 #[test]
@@ -186,23 +438,48 @@ fn publish_revision_bounds_heads_and_status() {
     use ChangeStatus::{Abandoned, Approved, Divergent, Landed, NeedsRepair, Queued, Ready, Wip};
     let publish = |heads: u8, status, autonomous| {
         let mut train = train_with_approved_change();
+        // A divergent publication adds one revision alongside the surviving heads.
+        let previous: Vec<_> = (1..heads.max(2)).map(d).collect();
+        let change = train.changes.values_mut().next().unwrap();
+        change.heads = previous.clone();
+        if previous.len() > 1 {
+            change.status = Divergent;
+        }
         let before = train.clone();
         let result = train.on_publish_revision(
             "acme",
-            if autonomous { "chg" } else { "new" },
-            &[d(1)],
-            (0..heads).map(|h| d(100 + h)).collect(),
+            "chg",
+            &previous,
+            (1..=heads)
+                .map(|h| if h == heads { d(100) } else { d(h) })
+                .collect(),
             status,
             autonomous,
         );
-        assert!(result.is_ok() || train == before, "a rejected publication must not change state");
+        assert!(
+            result.is_ok() || train == before,
+            "a rejected publication must not change state"
+        );
         result
     };
-    for (heads, status) in [(1, Wip), (1, Ready), (2, Wip), (2, Ready), (2, Divergent), (16, Ready)] {
-        assert!(publish(heads, status, false).is_ok(), "{heads} heads, {status:?}");
+    for (heads, status) in [
+        (1, Wip),
+        (1, Ready),
+        (2, Wip),
+        (2, Ready),
+        (2, Divergent),
+        (16, Ready),
+    ] {
+        assert!(
+            publish(heads, status, false).is_ok(),
+            "{heads} heads, {status:?}"
+        );
     }
     for (heads, status) in [(0, Ready), (17, Ready), (1, Divergent)] {
-        assert!(publish(heads, status, false).is_err(), "{heads} heads, {status:?}");
+        assert!(
+            publish(heads, status, false).is_err(),
+            "{heads} heads, {status:?}"
+        );
     }
     for status in [Approved, Queued, Landed, NeedsRepair, Abandoned] {
         for autonomous in [false, true] {
@@ -218,7 +495,10 @@ fn abandon_drops_every_head() {
     let mut train = train_with_approved_change();
     train.on_abandon("acme", "chg").unwrap();
     let change = train.changes.values().next().unwrap();
-    assert_eq!((change.heads.as_slice(), change.status), (&[][..], ChangeStatus::Abandoned));
+    assert_eq!(
+        (change.heads.as_slice(), change.status),
+        (&[][..], ChangeStatus::Abandoned)
+    );
 }
 
 #[test]
@@ -255,7 +535,12 @@ fn one_member_pack(kind: MemberKind, id: Digest, body: &[u8]) -> Vec<u8> {
 struct RepeatCodec;
 
 impl ZstdCodec for RepeatCodec {
-    fn decompress(&self, frame: &[u8], len: usize, _dict: Option<&[u8]>) -> wvn_core::Result<Vec<u8>> {
+    fn decompress(
+        &self,
+        frame: &[u8],
+        len: usize,
+        _dict: Option<&[u8]>,
+    ) -> wvn_core::Result<Vec<u8>> {
         Ok(vec![frame[9]; len])
     }
 }
@@ -265,7 +550,11 @@ fn compressed_pack(len: usize, stored: usize, with_dict: bool) -> Vec<u8> {
     let dict = b"dictionary";
     let dict_id = digest_bytes(B3, dict);
     let body = vec![b'z'; len];
-    let mut frame = if with_dict { dict_id.bytes().to_vec() } else { Vec::new() };
+    let mut frame = if with_dict {
+        dict_id.bytes().to_vec()
+    } else {
+        Vec::new()
+    };
     frame.extend_from_slice(b"\x28\xb5\x2f\xfd\xa0"); // single segment, 4-byte Frame_Content_Size
     frame.extend_from_slice(&(len as u32).to_le_bytes());
     frame.resize(stored, b'z');
@@ -279,7 +568,10 @@ fn compressed_pack(len: usize, stored: usize, with_dict: bool) -> Vec<u8> {
         PackKind::DataPack,
         B3,
         &ulid,
-        &[(id.clone(), MemberKind::WholeBlob, &frame), (dict_id.clone(), MemberKind::RawDict0, dict)],
+        &[
+            (id.clone(), MemberKind::WholeBlob, &frame),
+            (dict_id.clone(), MemberKind::RawDict0, dict),
+        ],
     )
     .unwrap();
     let row = usize::from(id.bytes() > dict_id.bytes());
@@ -304,11 +596,15 @@ fn compressed_members_must_be_over_64_bytes_and_shrink() {
     ] {
         let pack = compressed_pack(len, stored, with_dict);
         let result = parse_and_verify_pack(&pack, Some(&RepeatCodec), &BTreeMap::new());
-        assert_eq!(result.is_ok(), accepted, "{len} B stored as {stored}, dict {with_dict}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "{len} B stored as {stored}, dict {with_dict}: {result:?}"
+        );
     }
 }
 
-/// Rewrite the footer checksum, so only the member's content ID can reveal the edit.
+/// Refresh the checksum so that verification reaches the directory and member checks.
 fn reseal(pack: &mut Vec<u8>) {
     let body_len = pack.len() - WVNPACK_FOOTER_LEN;
     let mut footer = PackFooter::parse(&pack[body_len..]).unwrap();
@@ -318,8 +614,75 @@ fn reseal(pack: &mut Vec<u8>) {
 }
 
 #[test]
+fn directory_must_cover_the_payload_exactly() {
+    for kind in [MemberKind::WholeBlob, MemberKind::RawDict0] {
+        // The last byte matches the first fanout byte. A cross-boundary read would
+        // therefore still satisfy the content digest in the shorter payload case.
+        let body = b"bytes\0";
+        let pack = one_member_pack(kind, digest_bytes(B3, body), body);
+        let end = pack.len() - WVNPACK_FOOTER_LEN;
+        let footer = PackFooter::parse(&pack[end..]).unwrap();
+        let offset = footer.index_offset as usize;
+        let directory = &pack[offset..end];
+        assert_eq!(body.last(), directory.first());
+        for size in [offset - 1, offset, offset + 1] {
+            let mut altered = pack[..offset].to_vec();
+            altered.resize(size, 0);
+            altered.extend_from_slice(directory);
+            let mut updated = footer.clone();
+            updated.index_offset = size as u64;
+            updated.pack_blake3_32 = blake3_hash(&altered);
+            altered.extend_from_slice(&updated.to_bytes());
+            let result = parse_and_verify_pack(&altered, None, &BTreeMap::new());
+            if size == offset {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(CoreError::InvalidPack(_))),
+                    "{kind:?}, payload {size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_final_fastcdc_chunk_may_be_short() {
+    use wvn_core::bounds::{FASTCDC_MAX, FASTCDC_MIN};
+    let min = FASTCDC_MIN as u32;
+    let max = FASTCDC_MAX as u32;
+    for (lengths, valid) in [
+        (vec![min + 1], true),
+        (vec![min, 1], true),
+        (vec![min, min], true),
+        (vec![max, max, 1], true),
+        (vec![1, min], false),
+        (vec![min - 1, 2], false),
+        (vec![min, min - 1, 1], false),
+        (vec![min, 0], false),
+        (vec![min, max + 1], false),
+    ] {
+        let manifest = ChunkManifest {
+            whole_blob_id: d(1),
+            total_size_bytes: lengths.iter().copied().map(u64::from).sum(),
+            chunks: lengths.iter().map(|&len| (d(2), len)).collect(),
+        };
+        let raw = manifest.to_cbor_bytes().unwrap();
+        assert_eq!(
+            ChunkManifest::from_cbor_bytes(&raw).is_ok(),
+            valid,
+            "{lengths:?}"
+        );
+    }
+}
+
+#[test]
 fn pack_members_of_every_kind_must_match_their_content_id() {
-    let record = cbor_encode(&CborValue::Array(vec![CborValue::Uint(1), CborValue::Uint(7)])).unwrap();
+    let record = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Uint(7),
+    ]))
+    .unwrap();
     let signed = cbor_encode(&CborValue::Array(vec![
         CborValue::Bytes(record.clone()),
         CborValue::Array(vec![CborValue::Uint(1), CborValue::Bytes(vec![0; 8])]),
@@ -361,7 +724,9 @@ fn pack_members_of_every_kind_must_match_their_content_id() {
 
             // Edit a byte that keeps typed records canonical: the last of `record`, or of the blob.
             let edited = match kind {
-                MemberKind::SignedJobSettlement | MemberKind::SignedReceipt => 3 + 2 + record.len() - 1,
+                MemberKind::SignedJobSettlement | MemberKind::SignedReceipt => {
+                    3 + 2 + record.len() - 1
+                }
                 _ => 3 + body.len() - 1,
             };
             pack[edited] ^= 1;
@@ -378,15 +743,27 @@ fn pack_members_of_every_kind_must_match_their_content_id() {
 #[test]
 fn local_store_names_are_a_high_and_a_low_nibble_directory() {
     let acme = SegmentId::parse("acme").unwrap();
-    assert_eq!(encode_local_nibble_segment(&acme), ("gggg".into(), "bdnf".into()));
+    assert_eq!(
+        encode_local_nibble_segment(&acme),
+        ("gggg".into(), "bdnf".into())
+    );
 
     let longest = SegmentId::parse("z".repeat(128)).unwrap();
     let (high, low) = encode_local_nibble_segment(&longest);
     assert_eq!((high.len(), low.len()), (128, 128));
     assert_eq!(decode_local_nibble_segment(&high, &low).unwrap(), longest);
 
-    for (high, low) in [("gggg", "bdn"), ("", ""), ("gq", "ba"), ("GG", "bd"), ("c", "p")] {
-        assert!(decode_local_nibble_segment(high, low).is_err(), "{high:?}/{low:?}");
+    for (high, low) in [
+        ("gggg", "bdn"),
+        ("", ""),
+        ("gq", "ba"),
+        ("GG", "bd"),
+        ("c", "p"),
+    ] {
+        assert!(
+            decode_local_nibble_segment(high, low).is_err(),
+            "{high:?}/{low:?}"
+        );
     }
 }
 
@@ -438,7 +815,12 @@ fn merge_of_deeply_nested_anchors_does_not_exhaust_the_stack() {
         }
         text + "keep 1\nkeep 2\n" + tail
     };
-    let merged = merge_on_stack(256 * 1024, file("p", ""), file("q", ""), file("p", "right\n"));
+    let merged = merge_on_stack(
+        256 * 1024,
+        file("p", ""),
+        file("q", ""),
+        file("p", "right\n"),
+    );
     assert_eq!(merged, Some(file("q", "right\n")));
 }
 
@@ -462,7 +844,8 @@ fn prose_guard_excludes_drivers_and_agent_files_at_every_depth() {
 fn code_fences_split_at_every_unicode_line_boundary() {
     // Every terminator opens a fence line and closes it, and protects a lone include line.
     for eol in [
-        "\n", "\r\n", "\r", "\u{b}", "\u{c}", "\u{1c}", "\u{1d}", "\u{1e}", "\u{85}", "\u{2028}", "\u{2029}",
+        "\n", "\r\n", "\r", "\u{b}", "\u{c}", "\u{1c}", "\u{1d}", "\u{1e}", "\u{85}", "\u{2028}",
+        "\u{2029}",
     ] {
         let md = format!("text{eol}```rust{eol}code{eol}```\nmore{eol}include_str!(\"x\"){eol}end");
         let expected = [
@@ -524,7 +907,9 @@ fn seeds() -> BTreeMap<String, [u8; 32]> {
 #[test]
 fn bundle_frames_reject_co_framed_singletons() {
     let leaf = |i, e: &CborValue| {
-        compute_disclosed_entry_commitments(B3, ORDINAL, i, e, &seeds()).unwrap().2
+        compute_disclosed_entry_commitments(B3, ORDINAL, i, e, &seeds())
+            .unwrap()
+            .2
     };
     let (claim, enroll) = (entry(None, 1), entry(None, 3));
     let alone = projected_frame(vec![disclosed(&claim)], &[leaf(0, &claim)]);
@@ -537,7 +922,8 @@ fn bundle_frames_reject_co_framed_singletons() {
 
     // A withheld neighbour counts too.
     let (tag, body, web_leaf) =
-        compute_disclosed_entry_commitments(B3, ORDINAL, 1, &entry(Some("web"), 11), &seeds()).unwrap();
+        compute_disclosed_entry_commitments(B3, ORDINAL, 1, &entry(Some("web"), 11), &seeds())
+            .unwrap();
     let hidden = projected_frame(
         vec![disclosed(&claim), withheld(&tag, &body)],
         &[leaf(0, &claim), web_leaf],
@@ -548,7 +934,8 @@ fn bundle_frames_reject_co_framed_singletons() {
 #[test]
 fn withheld_slots_need_the_filter_seed_and_the_frame_hash_algorithm() {
     let (tag, body, leaf) =
-        compute_disclosed_entry_commitments(B3, ORDINAL, 0, &entry(Some("web"), 11), &seeds()).unwrap();
+        compute_disclosed_entry_commitments(B3, ORDINAL, 0, &entry(Some("web"), 11), &seeds())
+            .unwrap();
     let frame = projected_frame(vec![withheld(&tag, &body)], &[leaf]);
     assert!(verify_projected_bundle_frame(&frame, Some("acme"), &seeds()).is_ok());
     assert!(verify_projected_bundle_frame(&frame, Some("web"), &seeds()).is_err());

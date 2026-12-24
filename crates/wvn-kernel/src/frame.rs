@@ -97,7 +97,9 @@ impl FrameHeader {
             )));
         }
         if arr[0].as_u64()? != 1 {
-            return Err(CoreError::InvalidFrame("unsupported FrameHeader version".into()));
+            return Err(CoreError::InvalidFrame(
+                "unsupported FrameHeader version".into(),
+            ));
         }
         let ordinal = BoundedSqlInt::new(arr[1].as_u64()?)?;
         let prev_frame_digest = if arr[2].is_null() {
@@ -150,7 +152,10 @@ impl FrameHeader {
     /// Compute `FrameDigest = Digest(frame_alg, "wvn-jframe-v1\0" || header_cbor)`.
     pub fn frame_digest(&self) -> Result<Digest> {
         let header_cbor = self.encode_canonical()?;
-        Ok(frame_digest_from_header_bytes(self.frame_alg(), &header_cbor))
+        Ok(frame_digest_from_header_bytes(
+            self.frame_alg(),
+            &header_cbor,
+        ))
     }
 }
 
@@ -577,7 +582,9 @@ pub fn verify_projected_bundle_frame(
     for (i, slot_val) in raw_slots.iter().enumerate() {
         let sa = slot_val.as_array()?;
         if sa.len() != 2 {
-            return Err(CoreError::InvalidFrame("BundleFrameSlot expects 2 elements".into()));
+            return Err(CoreError::InvalidFrame(
+                "BundleFrameSlot expects 2 elements".into(),
+            ));
         }
         let slot_idx = i as u16;
         match sa[0].as_u64()? {
@@ -589,12 +596,12 @@ pub fn verify_projected_bundle_frame(
                         raw_slots.len()
                     )));
                 }
-                if let (Some(target), Some(sr)) = (filter_repo, scope_repo)
-                    && sr != target
-                {
-                    return Err(CoreError::InvalidBundle(format!(
-                        "foreign repo {sr:?} disclosed in {target:?} bundle"
-                    )));
+                if let (Some(target), Some(sr)) = (filter_repo, scope_repo) {
+                    if sr != target {
+                        return Err(CoreError::InvalidBundle(format!(
+                            "foreign repo {sr:?} disclosed in {target:?} bundle"
+                        )));
+                    }
                 }
                 let (_st, _bd, leaf) =
                     compute_disclosed_entry_commitments(alg, ord, slot_idx, &sa[1], repo_seeds)?;
@@ -609,7 +616,9 @@ pub fn verify_projected_bundle_frame(
                 };
                 let pair = sa[1].as_array()?;
                 if pair.len() != 2 {
-                    return Err(CoreError::InvalidFrame("withheld stub expects [ScopeTag, BodyDigest]".into()));
+                    return Err(CoreError::InvalidFrame(
+                        "withheld stub expects [ScopeTag, BodyDigest]".into(),
+                    ));
                 }
                 let stag = Digest::from_cbor(&pair[0])?;
                 let bdig = Digest::from_cbor(&pair[1])?;

@@ -52,7 +52,9 @@ impl TraceKind {
         match arr[0].as_u64()? {
             0 => Ok(Self::Action(seg)),
             1 => Ok(Self::Stutter(seg)),
-            tag => Err(CoreError::InvalidCbor(format!("unknown TraceKind tag {tag}"))),
+            tag => Err(CoreError::InvalidCbor(format!(
+                "unknown TraceKind tag {tag}"
+            ))),
         }
     }
 }

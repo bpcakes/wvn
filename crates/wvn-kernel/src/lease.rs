@@ -21,7 +21,10 @@ pub enum ReadFreshness {
 pub struct ReadLeaseState {
     pub applied_log_len: BoundedSqlInt,
     pub held_epoch: PositiveSqlInt,
+    /// Start of the last successful absence check. Progress alone never moves this timestamp.
     pub last_uncontested_tip_ms: u64,
+    /// Time of the most recent cursor or epoch change still awaiting a successful HEAD.
+    unconfirmed_since_ms: Option<u64>,
     pub last_journal_clock_ms: BoundedSqlInt,
     /// Local continuous monotonic timestamp when this node's `ClaimWriterEpoch` committed (`None` for genesis epoch 1).
     pub takeover_committed_at_ms: Option<u64>,
@@ -29,6 +32,7 @@ pub struct ReadLeaseState {
 }
 
 impl ReadLeaseState {
+    /// Initialize from a known successful HEAD for this cursor and epoch on this continuous clock.
     #[must_use]
     pub const fn new(
         applied_log_len: BoundedSqlInt,
@@ -41,6 +45,10 @@ impl ReadLeaseState {
             applied_log_len,
             held_epoch,
             last_uncontested_tip_ms,
+            unconfirmed_since_ms: match takeover_committed_at_ms {
+                Some(t) if t >= last_uncontested_tip_ms => Some(t),
+                _ => None,
+            },
             last_journal_clock_ms,
             takeover_committed_at_ms,
             halted: false,
@@ -60,7 +68,10 @@ impl ReadLeaseState {
                 "applied_log_len reached M - 2",
             ));
         }
-        if self.last_journal_clock_ms.get().saturating_add(WRITER_READ_LEASE_MS)
+        if self
+            .last_journal_clock_ms
+            .get()
+            .saturating_add(WRITER_READ_LEASE_MS)
             > MAX_JOURNAL_CLOCK_MS
         {
             return Err(CoreError::LogCapacityExhausted(
@@ -70,38 +81,74 @@ impl ReadLeaseState {
         Ok(())
     }
 
-    /// Record linearizable `PackStore::head("journal/<applied_log_len>.cbor") == NotFound`.
-    ///
-    /// MUST pass `check_start_cont_ms` sampled **at the start** of the `head` probe, never at completion.
+    /// Record a serialized HEAD using its continuous start time. If the probe and tip change
+    /// share a tick, use [`Self::record_head_not_found_at`] to establish which key was probed.
     pub fn record_head_not_found(&mut self, check_start_cont_ms: u64) -> Result<()> {
+        if self.unconfirmed_since_ms == Some(check_start_cont_ms) {
+            return Err(CoreError::LeaseViolation(
+                "HEAD and tip change share a timestamp, supply the probed cursor and epoch".into(),
+            ));
+        }
+        self.record_head_not_found_at(self.applied_log_len, self.held_epoch, check_start_cont_ms)
+    }
+
+    /// Record linearizable `NotFound` for `journal/<probed_log_len>.cbor`. Capture the cursor,
+    /// epoch and continuous timestamp together at the start of the probe, before storage I/O.
+    pub fn record_head_not_found_at(
+        &mut self,
+        probed_log_len: BoundedSqlInt,
+        probed_epoch: PositiveSqlInt,
+        check_start_cont_ms: u64,
+    ) -> Result<()> {
         if self.halted {
             return Err(CoreError::LeaseViolation(
                 "cannot refresh lease on halted writer".into(),
             ));
         }
-        if check_start_cont_ms > self.last_uncontested_tip_ms {
-            self.last_uncontested_tip_ms = check_start_cont_ms;
+        if probed_log_len != self.applied_log_len
+            || probed_epoch != self.held_epoch
+            || self
+                .unconfirmed_since_ms
+                .is_some_and(|t| check_start_cont_ms < t)
+        {
+            return Err(CoreError::LeaseViolation(
+                "HEAD probe belongs to a different cursor or epoch".into(),
+            ));
         }
+        self.unconfirmed_since_ms = None;
+        self.last_uncontested_tip_ms = self.last_uncontested_tip_ms.max(check_start_cont_ms);
         Ok(())
     }
 
-    /// Advance local tip after committing an own-written frame or catching up passively.
+    /// Advance the local tip after a commit or passive catch-up. Sample `advanced_cont_ms` at
+    /// the cursor change, independently of any storage request or journal clock.
     pub fn record_tip_advanced(
         &mut self,
         new_applied_log_len: BoundedSqlInt,
         new_journal_clock_ms: BoundedSqlInt,
-        check_start_cont_ms: u64,
+        advanced_cont_ms: u64,
     ) -> Result<()> {
         if new_applied_log_len.get() < self.applied_log_len.get() {
             return Err(CoreError::LeaseViolation(
                 "applied_log_len cannot regress".into(),
             ));
         }
-        self.applied_log_len = new_applied_log_len;
-        self.last_journal_clock_ms = new_journal_clock_ms;
-        if check_start_cont_ms > self.last_uncontested_tip_ms {
-            self.last_uncontested_tip_ms = check_start_cont_ms;
+        if new_applied_log_len != self.applied_log_len {
+            self.invalidate_tip(advanced_cont_ms)?;
+            self.applied_log_len = new_applied_log_len;
         }
+        self.last_journal_clock_ms = new_journal_clock_ms;
+        Ok(())
+    }
+
+    fn invalidate_tip(&mut self, now: u64) -> Result<()> {
+        if now < self.last_uncontested_tip_ms || self.unconfirmed_since_ms.is_some_and(|t| now < t)
+        {
+            return Err(CoreError::LeaseViolation(
+                "continuous clock regressed".into(),
+            ));
+        }
+        self.unconfirmed_since_ms = Some(now);
         Ok(())
     }
 
@@ -113,15 +160,20 @@ impl ReadLeaseState {
         new_journal_clock_ms: BoundedSqlInt,
         takeover_cont_ms: u64,
     ) -> Result<()> {
+        if new_applied_log_len < self.applied_log_len {
+            return Err(CoreError::LeaseViolation(
+                "applied_log_len cannot regress".into(),
+            ));
+        }
         if new_epoch.get() <= self.held_epoch.get() {
             return Err(CoreError::LeaseViolation(
                 "takeover epoch must strictly exceed prior held_epoch".into(),
             ));
         }
+        self.invalidate_tip(takeover_cont_ms)?;
         self.applied_log_len = new_applied_log_len;
         self.held_epoch = new_epoch;
         self.last_journal_clock_ms = new_journal_clock_ms;
-        self.last_uncontested_tip_ms = takeover_cont_ms;
         self.takeover_committed_at_ms = Some(takeover_cont_ms);
         self.halted = false;
         Ok(())
@@ -135,10 +187,10 @@ impl ReadLeaseState {
     /// Returns `true` iff the strict `< 10,000 ms` continuous start-of-check read lease is valid.
     #[must_use]
     pub const fn is_ordinary_lease_valid(&self, continuous_now_ms: u64) -> bool {
-        if self.halted || continuous_now_ms < self.last_uncontested_tip_ms {
-            return false;
-        }
-        (continuous_now_ms - self.last_uncontested_tip_ms) < WRITER_READ_LEASE_MS
+        !self.halted
+            && self.unconfirmed_since_ms.is_none()
+            && continuous_now_ms >= self.last_uncontested_tip_ms
+            && continuous_now_ms - self.last_uncontested_tip_ms < WRITER_READ_LEASE_MS
     }
 
     /// Decide whether an incoming read requires an inline `PackStore::head` refresh (`PS-CORE-03`).
@@ -158,14 +210,9 @@ impl ReadLeaseState {
         }
         match freshness {
             ReadFreshness::ReadCut { .. } => Ok(true),
-            ReadFreshness::Ordinary { min_seen_ordinal } => {
-                if let Some(seen) = min_seen_ordinal
-                    && seen >= self.applied_log_len.get()
-                {
-                    return Ok(true);
-                }
-                Ok(!self.is_ordinary_lease_valid(continuous_now_ms))
-            }
+            ReadFreshness::Ordinary { min_seen_ordinal } => Ok(min_seen_ordinal
+                .is_some_and(|seen| seen >= self.applied_log_len.get())
+                || !self.is_ordinary_lease_valid(continuous_now_ms)),
         }
     }
 
@@ -187,9 +234,7 @@ impl ReadLeaseState {
             ReadFreshness::Ordinary { min_seen_ordinal }
             | ReadFreshness::ReadCut { min_seen_ordinal } => min_seen_ordinal,
         };
-        if let Some(seen) = min_seen
-            && self.applied_log_len.get() <= seen
-        {
+        if let Some(seen) = min_seen.filter(|&seen| self.applied_log_len.get() <= seen) {
             return Err(CoreError::protocol(
                 "ERR_MIN_ORDINAL_UNAVAILABLE",
                 format!(

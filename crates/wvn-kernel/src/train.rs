@@ -22,6 +22,9 @@ use wvn_core::merge::clean_auto_restack_3way;
 /// Maximum live heads of one Change (`PS-WIRE-LOG-03`).
 const MAX_CHANGE_HEADS: usize = 16;
 
+/// Maximum items in each repository's CommitLanding window (`PS-WIRE-LOG-05`).
+const MAX_LANDING_WINDOW_ITEMS: usize = 64;
+
 /// `ChangeStatus` wire discriminants (`PS-WIRE-LOG-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -92,7 +95,10 @@ pub fn compute_coland_group_commit(
     if !(2..=16).contains(&member_tags.len()) {
         return Err(CoreError::protocol(
             "ERR_INVALID_COLAND_GROUP",
-            format!("CoLandGroupSpec requires 2..=16 member tags, got {}", member_tags.len()),
+            format!(
+                "CoLandGroupSpec requires 2..=16 member tags, got {}",
+                member_tags.len()
+            ),
         ));
     }
     let mut encoded_tags: Vec<(Vec<u8>, CborValue)> = Vec::with_capacity(member_tags.len());
@@ -409,7 +415,12 @@ impl MergeTrainState {
             .any(|(r, _b, c)| r == repo_id && c == change_id)
     }
 
-    fn recompute_unblocked_status(&self, repo_id: &str, change_id: &str, ch: &ChangeRecord) -> ChangeStatus {
+    fn recompute_unblocked_status(
+        &self,
+        repo_id: &str,
+        change_id: &str,
+        ch: &ChangeRecord,
+    ) -> ChangeStatus {
         if ch.is_head_landed() {
             ChangeStatus::Landed
         } else if ch.status == ChangeStatus::Abandoned {
@@ -449,7 +460,10 @@ impl MergeTrainState {
             .changes
             .get(&(p.repo_id.clone(), p.change_id.clone()))
             .ok_or_else(|| {
-                CoreError::protocol("ERR_CHANGE_NOT_FOUND", format!("missing change {}", p.change_id))
+                CoreError::protocol(
+                    "ERR_CHANGE_NOT_FOUND",
+                    format!("missing change {}", p.change_id),
+                )
             })?;
 
         if ch.is_head_landed() {
@@ -530,9 +544,11 @@ impl MergeTrainState {
                 ));
             }
             let dep_landed = self.is_dep_landed_on_branch(&p.repo_id, &p.branch, dep);
-            let dep_queued = self
-                .queue_entries
-                .contains_key(&(p.repo_id.clone(), p.branch.clone(), dep.clone()));
+            let dep_queued = self.queue_entries.contains_key(&(
+                p.repo_id.clone(),
+                p.branch.clone(),
+                dep.clone(),
+            ));
             if !dep_landed && !dep_queued {
                 return Err(CoreError::protocol(
                     "ERR_DEPENDENCY_NOT_READY",
@@ -695,7 +711,9 @@ impl MergeTrainState {
     /// and removes `(repo_id, *, change_id)` from `queue_entries`, while **NEVER clearing
     /// `constrained_auto_enq_blocked`**!
     ///
-    /// `new_status` is the status claimed on the wire: `Wip` or `Ready`, plus `Divergent` with several heads.
+    /// `prev_heads` must match the complete, ordered pre-state. The publication fold is responsible
+    /// for deriving `new_heads` from the revision and its parents before applying this projection.
+    /// `new_status` is the wire status, either `Wip`, `Ready`, or `Divergent` with several heads.
     pub fn on_publish_revision(
         &mut self,
         repo_id: &str,
@@ -721,11 +739,25 @@ impl MergeTrainState {
             ));
         }
         let ch_key = (repo_id.to_owned(), change_id.to_owned());
+        let current = self.changes.get(&ch_key);
+        let heads = current.map_or(&[][..], |ch| ch.heads.as_slice());
+        if prev_heads != heads {
+            return Err(CoreError::protocol(
+                "ERR_EXPECTED_HEADS_MISMATCH",
+                "PublishRevision expected_heads differ from the current Change heads",
+            ));
+        }
         if is_writer_autonomous {
             if prev_heads.len() != 1 || new_heads.len() != 1 {
                 return Err(CoreError::protocol(
                     "ERR_WRITER_AUTO_HEADS",
                     "WriterAutonomous PublishRevision requires 1-head -> 1-head transition",
+                ));
+            }
+            if current.is_some_and(|ch| ch.is_head_landed() || ch.status == ChangeStatus::Landed) {
+                return Err(CoreError::protocol(
+                    "ERR_CHANGE_ALREADY_LANDED",
+                    "WriterAutonomous PublishRevision requires an unlanded head",
                 ));
             }
             let prev = &prev_heads[0];
@@ -786,7 +818,10 @@ impl MergeTrainState {
     ) -> Result<()> {
         let ch_key = (repo_id.to_owned(), change_id.to_owned());
         let ch = self.changes.get_mut(&ch_key).ok_or_else(|| {
-            CoreError::protocol("ERR_CHANGE_NOT_FOUND", format!("missing change {change_id}"))
+            CoreError::protocol(
+                "ERR_CHANGE_NOT_FOUND",
+                format!("missing change {change_id}"),
+            )
         })?;
         if ch.is_head_landed() || ch.status == ChangeStatus::Abandoned {
             return Err(CoreError::protocol(
@@ -822,7 +857,10 @@ impl MergeTrainState {
     pub fn on_abandon(&mut self, repo_id: &str, change_id: &str) -> Result<()> {
         let ch_key = (repo_id.to_owned(), change_id.to_owned());
         let ch = self.changes.get_mut(&ch_key).ok_or_else(|| {
-            CoreError::protocol("ERR_CHANGE_NOT_FOUND", format!("missing change {change_id}"))
+            CoreError::protocol(
+                "ERR_CHANGE_NOT_FOUND",
+                format!("missing change {change_id}"),
+            )
         })?;
         if ch.is_head_landed() {
             return Err(CoreError::protocol(
@@ -857,6 +895,11 @@ impl MergeTrainState {
         }
         let mut seen_repos: BTreeSet<&str> = BTreeSet::new();
         for w in windows {
+            if !(1..=MAX_LANDING_WINDOW_ITEMS).contains(&w.items.len()) {
+                return Err(CoreError::BoundsViolation(
+                    "each CommitLanding window must contain 1..=64 items",
+                ));
+            }
             if !seen_repos.insert(w.repo_id.as_str()) {
                 return Err(CoreError::protocol(
                     "ERR_DUPLICATE_REPO_IN_LANDING_GROUP",
@@ -910,8 +953,10 @@ impl MergeTrainState {
                             "active QueueEntry.expected_rev does not match landed revision_id",
                         ));
                     }
-                    if let Some(ref cred) = qe.enqueued_by
-                        && !creds.is_enqueued_by_live(&w.repo_id, cred)
+                    if qe
+                        .enqueued_by
+                        .as_ref()
+                        .is_some_and(|cred| !creds.is_enqueued_by_live(&w.repo_id, cred))
                     {
                         return Err(CoreError::protocol(
                             "ERR_QUEUE_CALLER_REVOKED",
@@ -971,7 +1016,10 @@ impl MergeTrainState {
                 if !newly_landed_changes_in_window.insert(item.change_id.as_str()) {
                     return Err(CoreError::protocol(
                         "ERR_DUPLICATE_CHANGE_IN_WINDOW",
-                        format!("Change {:?} appears twice in one landing window", item.change_id),
+                        format!(
+                            "Change {:?} appears twice in one landing window",
+                            item.change_id
+                        ),
                     ));
                 }
             }

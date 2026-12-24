@@ -2,7 +2,9 @@
 
 use std::sync::OnceLock;
 
-use wvn_core::bounds::{FASTCDC_MAX, FASTCDC_MIN, FASTCDC_NORMAL, MAX_MANIFEST_CHUNKS, WHOLE_BLOB_MAX_BYTES};
+use wvn_core::bounds::{
+    FASTCDC_MAX, FASTCDC_MIN, FASTCDC_NORMAL, MAX_MANIFEST_CHUNKS, WHOLE_BLOB_MAX_BYTES,
+};
 use wvn_core::cbor::{CborValue, decode, encode};
 use wvn_core::crypto::{Digest, HashAlg, blake3_xof, digest_bytes, domain_digest, domains};
 use wvn_core::error::{CoreError, Result};
@@ -91,7 +93,10 @@ impl ChunkManifest {
         if cuts.is_empty() || cuts.len() > MAX_MANIFEST_CHUNKS {
             return Err(CoreError::protocol(
                 "ERR_BLOB_TOO_MANY_CHUNKS",
-                format!("chunk count {} outside 1..={MAX_MANIFEST_CHUNKS}", cuts.len()),
+                format!(
+                    "chunk count {} outside 1..={MAX_MANIFEST_CHUNKS}",
+                    cuts.len()
+                ),
             ));
         }
         let whole_blob_id = digest_bytes(alg, raw);
@@ -144,7 +149,9 @@ impl ChunkManifest {
         let val = decode(raw)?;
         let arr = val.as_array()?;
         if arr.len() != 4 || arr[0].as_u64()? != 1 {
-            return Err(CoreError::InvalidPack("ChunkManifest must be 4-field v1 array".into()));
+            return Err(CoreError::InvalidPack(
+                "ChunkManifest must be 4-field v1 array".into(),
+            ));
         }
         let whole_blob_id = Digest::from_cbor(&arr[1])?;
         let total_size_bytes = arr[2].as_u64()?;
@@ -162,18 +169,29 @@ impl ChunkManifest {
         }
         let mut chunks = Vec::with_capacity(chunk_arr.len());
         let mut sum = 0u64;
-        for item in chunk_arr {
+        for (i, item) in chunk_arr.iter().enumerate() {
             let pair = item.as_array()?;
             if pair.len() != 2 {
-                return Err(CoreError::InvalidPack("malformed ChunkManifest chunk pair".into()));
+                return Err(CoreError::InvalidPack(
+                    "malformed ChunkManifest chunk pair".into(),
+                ));
             }
             let cid = Digest::from_cbor(&pair[0])?;
             if cid.alg() != whole_blob_id.alg() {
-                return Err(CoreError::InvalidPack("chunk digest HashAlg mismatch".into()));
+                return Err(CoreError::InvalidPack(
+                    "chunk digest HashAlg mismatch".into(),
+                ));
             }
             let clen_u64 = pair[1].as_u64()?;
-            if !(1..=FASTCDC_MAX as u64).contains(&clen_u64) {
-                return Err(CoreError::InvalidPack("ChunkManifest chunk_len out of bounds".into()));
+            let min = if i + 1 == chunk_arr.len() {
+                1
+            } else {
+                FASTCDC_MIN
+            };
+            if !(min as u64..=FASTCDC_MAX as u64).contains(&clen_u64) {
+                return Err(CoreError::InvalidPack(
+                    "ChunkManifest chunk_len out of bounds".into(),
+                ));
             }
             sum = sum
                 .checked_add(clen_u64)

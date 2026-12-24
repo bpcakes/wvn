@@ -50,7 +50,9 @@ pub fn decode_oracle_reply(payload: &[u8]) -> Result<OracleReply> {
     let val = cbor_decode(payload)?;
     let arr = val.as_array()?;
     if arr.len() < 2 || arr[0].as_u64()? != 1 {
-        return Err(CoreError::InvalidCbor("malformed oracle reply header".into()));
+        return Err(CoreError::InvalidCbor(
+            "malformed oracle reply header".into(),
+        ));
     }
     match arr[1].as_u64()? {
         0 => {

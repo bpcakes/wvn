@@ -96,7 +96,14 @@ pub fn partition_bundle_meta_pages(
         };
 
         while pi + p_cnt < packs.len() && p_cnt < MAX_BUNDLE_META_PAGE_ROWS {
-            let next_sz = total_size(p_cnt + 1, p_bytes + p_lens[pi + p_cnt], r_cnt, r_bytes, t_cnt, t_bytes);
+            let next_sz = total_size(
+                p_cnt + 1,
+                p_bytes + p_lens[pi + p_cnt],
+                r_cnt,
+                r_bytes,
+                t_cnt,
+                t_bytes,
+            );
             if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
                 break;
             }
@@ -104,7 +111,14 @@ pub fn partition_bundle_meta_pages(
             p_cnt += 1;
         }
         while ri + r_cnt < redacted.len() && r_cnt < MAX_BUNDLE_META_PAGE_ROWS {
-            let next_sz = total_size(p_cnt, p_bytes, r_cnt + 1, r_bytes + r_lens[ri + r_cnt], t_cnt, t_bytes);
+            let next_sz = total_size(
+                p_cnt,
+                p_bytes,
+                r_cnt + 1,
+                r_bytes + r_lens[ri + r_cnt],
+                t_cnt,
+                t_bytes,
+            );
             if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
                 break;
             }
@@ -112,7 +126,14 @@ pub fn partition_bundle_meta_pages(
             r_cnt += 1;
         }
         while ti + t_cnt < retired_refs.len() && t_cnt < MAX_BUNDLE_META_PAGE_ROWS {
-            let next_sz = total_size(p_cnt, p_bytes, r_cnt, r_bytes, t_cnt + 1, t_bytes + t_lens[ti + t_cnt]);
+            let next_sz = total_size(
+                p_cnt,
+                p_bytes,
+                r_cnt,
+                r_bytes,
+                t_cnt + 1,
+                t_bytes + t_lens[ti + t_cnt],
+            );
             if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
                 break;
             }
@@ -167,7 +188,9 @@ pub fn parse_portable_bundle_stream(stream: &[u8]) -> Result<ParsedBundleStream>
     let mut pos = 8usize;
     let manifest_len = read_u32_be(stream, &mut pos)? as usize;
     if manifest_len == 0 || manifest_len > MAX_BUNDLE_META_PAGE_BYTES {
-        return Err(CoreError::InvalidBundle("invalid signed_manifest length".into()));
+        return Err(CoreError::InvalidBundle(
+            "invalid signed_manifest length".into(),
+        ));
     }
     let signed_manifest_cbor = read_slice(stream, &mut pos, manifest_len)?.to_vec();
 
@@ -192,7 +215,9 @@ pub fn parse_portable_bundle_stream(stream: &[u8]) -> Result<ParsedBundleStream>
         .map_err(|_| CoreError::InvalidBundle("total_packs exceeds usize".into()))?;
     let page_digests = m_arr[9].as_array()?;
     if page_digests.is_empty() || page_digests.len() > MAX_BUNDLE_META_PAGES {
-        return Err(CoreError::InvalidBundle("meta_page_digests count out of bounds".into()));
+        return Err(CoreError::InvalidBundle(
+            "meta_page_digests count out of bounds".into(),
+        ));
     }
 
     let mut meta_pages_cbor = Vec::with_capacity(page_digests.len());
@@ -200,12 +225,16 @@ pub fn parse_portable_bundle_stream(stream: &[u8]) -> Result<ParsedBundleStream>
         let expected_dig = Digest::from_cbor(expected_dig_val)?;
         let plen = read_u32_be(stream, &mut pos)? as usize;
         if plen == 0 || plen > MAX_BUNDLE_META_PAGE_BYTES {
-            return Err(CoreError::InvalidBundle("BundleMetaPage length out of bounds".into()));
+            return Err(CoreError::InvalidBundle(
+                "BundleMetaPage length out of bounds".into(),
+            ));
         }
         let page_bytes = read_slice(stream, &mut pos, plen)?.to_vec();
         let actual_dig = domain_digest(expected_dig.alg(), domains::BUNDLE_PAGE, &page_bytes);
         if actual_dig != expected_dig {
-            return Err(CoreError::InvalidBundle("BundleMetaPage digest mismatch".into()));
+            return Err(CoreError::InvalidBundle(
+                "BundleMetaPage digest mismatch".into(),
+            ));
         }
         meta_pages_cbor.push(page_bytes);
     }
@@ -214,7 +243,9 @@ pub fn parse_portable_bundle_stream(stream: &[u8]) -> Result<ParsedBundleStream>
     for _ in 0..journal_len {
         let flen = read_u32_be(stream, &mut pos)? as usize;
         if flen == 0 || flen > MAX_JOURNAL_FRAME_BYTES {
-            return Err(CoreError::InvalidBundle("bundle frame exceeds 16 MiB cap".into()));
+            return Err(CoreError::InvalidBundle(
+                "bundle frame exceeds 16 MiB cap".into(),
+            ));
         }
         frames_cbor.push(read_slice(stream, &mut pos, flen)?.to_vec());
     }
@@ -223,7 +254,9 @@ pub fn parse_portable_bundle_stream(stream: &[u8]) -> Result<ParsedBundleStream>
     for _ in 0..total_packs {
         let klen = read_u32_be(stream, &mut pos)? as usize;
         if !(1..=512).contains(&klen) {
-            return Err(CoreError::InvalidBundle("pack key length out of bounds".into()));
+            return Err(CoreError::InvalidBundle(
+                "pack key length out of bounds".into(),
+            ));
         }
         let key_bytes = read_slice(stream, &mut pos, klen)?;
         let key = core::str::from_utf8(key_bytes)

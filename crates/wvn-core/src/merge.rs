@@ -238,7 +238,12 @@ fn patience_myers_matching_budgeted(
                 out.extend((0..len).map(|i| (a + i, b + i)));
                 continue;
             }
-            AlignStep::Partition { a_lo, a_hi, b_lo, b_hi } => (a_lo, a_hi, b_lo, b_hi),
+            AlignStep::Partition {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+            } => (a_lo, a_hi, b_lo, b_hi),
         };
         while a_lo < a_hi && b_lo < b_hi && a[a_lo] == b[b_lo] {
             out.push((a_lo, b_lo));
@@ -286,7 +291,12 @@ fn patience_myers_matching_budgeted(
             a_hi = x;
             b_hi = y;
         }
-        work.push(AlignStep::Partition { a_lo, a_hi, b_lo, b_hi });
+        work.push(AlignStep::Partition {
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+        });
     }
     Some((out, budget))
 }
@@ -472,7 +482,11 @@ pub fn clean_auto_restack_3way_budgeted(
 
 /// Normative `CleanAutoRestack3Way` using the pinned `MAX_MYERS_WORK_UNITS = 262_144` budget.
 #[must_use]
-pub fn clean_auto_restack_3way(base_raw: &[u8], left_raw: &[u8], right_raw: &[u8]) -> Option<Vec<u8>> {
+pub fn clean_auto_restack_3way(
+    base_raw: &[u8],
+    left_raw: &[u8],
+    right_raw: &[u8],
+) -> Option<Vec<u8>> {
     clean_auto_restack_3way_budgeted(base_raw, left_raw, right_raw, Some(MAX_MYERS_WORK_UNITS))
         .map(|(out, _)| out)
 }
@@ -488,14 +502,8 @@ const PROSE_EXCLUDED_SEGMENTS: &[&str] = &[
     "__tests__",
 ];
 
-const PROSE_EXCLUDED_PREFIXES: &[&str] = &[
-    "agents",
-    "claude",
-    "gemini",
-    "skill",
-    "copilot",
-    "cursor",
-];
+const PROSE_EXCLUDED_PREFIXES: &[&str] =
+    &["agents", "claude", "gemini", "skill", "copilot", "cursor"];
 
 /// Normative `ProseGuard` path eligibility check (`PS-MUT-LAND-01`).
 ///
@@ -547,7 +555,9 @@ pub fn extract_markdown_code_fences(md_bytes: &[u8]) -> Vec<Vec<u8>> {
             fence_len = k;
             cur.clear();
             cur.extend_from_slice(line);
-        } else if contains_subslice(line, b"include_str!") || contains_subslice(line, b"include_bytes!") {
+        } else if contains_subslice(line, b"include_str!")
+            || contains_subslice(line, b"include_bytes!")
+        {
             blocks.push(line.to_vec());
         }
     }

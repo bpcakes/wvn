@@ -28,7 +28,6 @@ use wvn_kernel::{
 };
 use wvn_sim::{
     OpenSslPqcKeypair, OpenSslPqcVerifier, OracleReply, decode_oracle_reply, encode_oracle_request,
-    find_openssl_bin,
 };
 
 #[test]
@@ -127,7 +126,8 @@ fn ps_wire_vec_01_fastcdc_300k_boundary_and_chunk_manifest() {
         "7fc66902259a328e5b13f6169f6f941ac3bf090a5f1f410de98c5cbf87fbffd5"
     );
 
-    let (manifest, chunks) = ChunkManifest::from_bytes(HashAlg::Blake3_256, &data).expect("chunk manifest");
+    let (manifest, chunks) =
+        ChunkManifest::from_bytes(HashAlg::Blake3_256, &data).expect("chunk manifest");
     assert_eq!(chunks.len(), 2);
     let manifest_cbor = manifest.to_cbor_bytes().expect("encode manifest");
     assert_eq!(manifest_cbor.len(), 126);
@@ -218,7 +218,11 @@ fn ps_wire_vec_01_pack_footers_trees_intent_revision_policy_and_conflicts() {
         let reencoded = cbor_encode(&decoded).expect(name);
         assert_eq!(raw, reencoded, "canonical CBOR mismatch for {name}");
         let digest = domain_digest(HashAlg::Blake3_256, domain, &reencoded);
-        assert_eq!(digest.to_hex(), expected_digest_hex, "digest mismatch for {name}");
+        assert_eq!(
+            digest.to_hex(),
+            expected_digest_hex,
+            "digest mismatch for {name}"
+        );
     }
 }
 
@@ -250,8 +254,16 @@ fn ps_wire_vec_01_clean_auto_restack_myers_and_patience_swap_vectors() {
     // 2. Patience >128-line swapped-block tie-break vector
     let ps_head: Vec<String> = (0..70).map(|i| format!("head {i}\n")).collect();
     let ps_tail: Vec<String> = (0..70).map(|i| format!("tail {i}\n")).collect();
-    let ps_blk_a = vec!["block A 1\n".to_owned(), "block A 2\n".to_owned(), "block A 3\n".to_owned()];
-    let ps_blk_b = vec!["block B 1\n".to_owned(), "block B 2\n".to_owned(), "block B 3\n".to_owned()];
+    let ps_blk_a = vec![
+        "block A 1\n".to_owned(),
+        "block A 2\n".to_owned(),
+        "block A 3\n".to_owned(),
+    ];
+    let ps_blk_b = vec![
+        "block B 1\n".to_owned(),
+        "block B 2\n".to_owned(),
+        "block B 3\n".to_owned(),
+    ];
 
     let join = |parts: &[&[String]]| -> Vec<u8> {
         let mut s = String::new();
@@ -274,14 +286,22 @@ fn ps_wire_vec_01_clean_auto_restack_myers_and_patience_swap_vectors() {
     ]);
     let swap_edit_a = join(&[
         &ps_head,
-        &["block A 1\n".to_owned(), "block A 2 EDITED\n".to_owned(), "block A 3\n".to_owned()],
+        &[
+            "block A 1\n".to_owned(),
+            "block A 2 EDITED\n".to_owned(),
+            "block A 3\n".to_owned(),
+        ],
         &ps_blk_b,
         &ps_tail,
     ]);
     let swap_edit_b = join(&[
         &ps_head,
         &ps_blk_a,
-        &["block B 1\n".to_owned(), "block B 2 EDITED\n".to_owned(), "block B 3\n".to_owned()],
+        &[
+            "block B 1\n".to_owned(),
+            "block B 2 EDITED\n".to_owned(),
+            "block B 3\n".to_owned(),
+        ],
         &ps_tail,
     ]);
 
@@ -302,7 +322,10 @@ fn ps_wire_vec_01_clean_auto_restack_myers_and_patience_swap_vectors() {
         "b45469d20cff62630f41de40a9b3e526475e930ee9f9c3200c9f97a3452546c4"
     );
 
-    assert_eq!(clean_auto_restack_3way(&swap_base, &swap_left, &swap_edit_a), None);
+    assert_eq!(
+        clean_auto_restack_3way(&swap_base, &swap_left, &swap_edit_a),
+        None
+    );
     let merged_b = clean_auto_restack_3way(&swap_base, &swap_left, &swap_edit_b)
         .expect("stationary block B must merge cleanly");
     assert_eq!(
@@ -311,7 +334,10 @@ fn ps_wire_vec_01_clean_auto_restack_myers_and_patience_swap_vectors() {
     );
 
     // NUL-containing binary blobs and exhausted budgets fail closed.
-    assert_eq!(clean_auto_restack_3way(b"a\x00b", b"a\x00c", b"a\x00d"), None);
+    assert_eq!(
+        clean_auto_restack_3way(b"a\x00b", b"a\x00c", b"a\x00d"),
+        None
+    );
     assert_eq!(
         clean_auto_restack_3way_budgeted(base, approved, target, Some(1)),
         None
@@ -418,14 +444,24 @@ fn ps_wire_vec_02_journal_headers_and_queue_target_settlement() {
 fn unicode17_nfc_simple_casefold_and_identifier_grammars() {
     // Simple 1-to-1 case-folding preserves 'ß' (unlike full folding to "ss")
     assert_eq!(simple_casefold_u17("straße.txt"), "straße.txt");
-    assert_ne!(simple_casefold_u17("straße.txt"), simple_casefold_u17("strasse.txt"));
-    assert_eq!(simple_casefold_u17("README.md"), simple_casefold_u17("readme.md"));
+    assert_ne!(
+        simple_casefold_u17("straße.txt"),
+        simple_casefold_u17("strasse.txt")
+    );
+    assert_eq!(
+        simple_casefold_u17("README.md"),
+        simple_casefold_u17("readme.md")
+    );
 
     // NFC normalization & Unicode 17.0.0 parity across Hangul, multi-CCC, Kelvin, long-s, final sigma
     let u17_cases: [(&str, bool, &str); 12] = [
         ("caf\u{00e9}.txt", true, "caf\u{00e9}.txt"),
         ("cafe\u{0301}.txt", false, "cafe\u{0301}.txt"),
-        ("\u{1100}\u{1161}\u{11a8}", false, "\u{1100}\u{1161}\u{11a8}"),
+        (
+            "\u{1100}\u{1161}\u{11a8}",
+            false,
+            "\u{1100}\u{1161}\u{11a8}",
+        ),
         ("\u{ac01}", true, "\u{ac01}"),
         ("a\u{0323}\u{0302}", false, "a\u{0323}\u{0302}"),
         ("\u{1ead}", true, "\u{1ead}"),
@@ -437,7 +473,11 @@ fn unicode17_nfc_simple_casefold_and_identifier_grammars() {
         ("\u{212a}", false, "k"),
     ];
     for (sample, exp_nfc, exp_fold) in u17_cases {
-        assert_eq!(is_nfc_u17(sample), exp_nfc, "is_nfc_u17 mismatch for {sample:?}");
+        assert_eq!(
+            is_nfc_u17(sample),
+            exp_nfc,
+            "is_nfc_u17 mismatch for {sample:?}"
+        );
         assert_eq!(
             simple_casefold_u17(sample),
             exp_fold,
@@ -513,7 +553,10 @@ fn wvnpack1_build_parse_nibble_bijection_and_bundle_stream() {
 
     // Greedy BundleMetaPage partitioner
     let pages = partition_bundle_meta_pages(
-        &[CborValue::Bytes(vec![1u8; 100]), CborValue::Bytes(vec![2u8; 100])],
+        &[
+            CborValue::Bytes(vec![1u8; 100]),
+            CborValue::Bytes(vec![2u8; 100]),
+        ],
         &[CborValue::Bytes(vec![3u8; 50])],
         &[CborValue::Bytes(vec![4u8; 50])],
         HashAlg::Blake3_256,
@@ -569,13 +612,21 @@ fn wvnpack1_build_parse_nibble_bijection_and_bundle_stream() {
 
 #[test]
 fn openssl_pqc_mldsa87_and_slhdsa256s_sign_verify_and_filtered_bundle_frame() {
-    if find_openssl_bin().is_none() {
-        return;
-    }
-    let verifier = OpenSslPqcVerifier::discover().expect("openssl 3.5+/4.x");
-    let node_kp =
-        OpenSslPqcKeypair::from_seed_label(&verifier, SigAlg::MlDsa87, b"node_primary_mldsa", HashAlg::Blake3_256)
-            .expect("ML-DSA-87 keygen");
+    let verifier = match OpenSslPqcVerifier::discover() {
+        Ok(verifier) => verifier,
+        Err(err) if std::env::var_os("WVN_REQUIRE_PQC").is_none() => {
+            eprintln!("Skipping the optional OpenSSL test ({err})");
+            return;
+        }
+        Err(err) => panic!("WVN_REQUIRE_PQC is set but OpenSSL discovery failed ({err})"),
+    };
+    let node_kp = OpenSslPqcKeypair::from_seed_label(
+        &verifier,
+        SigAlg::MlDsa87,
+        b"node_primary_mldsa",
+        HashAlg::Blake3_256,
+    )
+    .expect("ML-DSA-87 keygen");
     let root_kp = OpenSslPqcKeypair::from_seed_label(
         &verifier,
         SigAlg::SlhDsaShake256s,
@@ -586,19 +637,36 @@ fn openssl_pqc_mldsa87_and_slhdsa256s_sign_verify_and_filtered_bundle_frame() {
 
     // Verify both PQC algorithms sign and verify, and fail closed on message tampering.
     let root_payload = b"test-root-command";
-    let root_sig = root_kp.sign(domains::OP_SIGN, root_payload).expect("slh-dsa sign");
+    let root_sig = root_kp
+        .sign(domains::OP_SIGN, root_payload)
+        .expect("slh-dsa sign");
     verifier
-        .verify(root_kp.verifying_key(), domains::OP_SIGN, root_payload, &root_sig)
+        .verify(
+            root_kp.verifying_key(),
+            domains::OP_SIGN,
+            root_payload,
+            &root_sig,
+        )
         .expect("slh-dsa verify");
     assert!(
         verifier
-            .verify(root_kp.verifying_key(), domains::OP_SIGN, b"tampered", &root_sig)
+            .verify(
+                root_kp.verifying_key(),
+                domains::OP_SIGN,
+                b"tampered",
+                &root_sig
+            )
             .is_err()
     );
     // Algorithm downgrade / cross-key rejection
     assert!(
         verifier
-            .verify(node_kp.verifying_key(), domains::OP_SIGN, root_payload, &root_sig)
+            .verify(
+                node_kp.verifying_key(),
+                domains::OP_SIGN,
+                root_payload,
+                &root_sig
+            )
             .is_err()
     );
 
@@ -614,9 +682,15 @@ fn openssl_pqc_mldsa87_and_slhdsa256s_sign_verify_and_filtered_bundle_frame() {
         CborValue::Uint(9),
         CborValue::Array(vec![
             CborValue::Uint(1),
-            Digest::new(HashAlg::Blake3_256, vec![0xaa; 32]).unwrap().to_cbor(),
-            Digest::new(HashAlg::Blake3_256, vec![0xbb; 32]).unwrap().to_cbor(),
-            Digest::new(HashAlg::Blake3_256, vec![0xcc; 32]).unwrap().to_cbor(),
+            Digest::new(HashAlg::Blake3_256, vec![0xaa; 32])
+                .unwrap()
+                .to_cbor(),
+            Digest::new(HashAlg::Blake3_256, vec![0xbb; 32])
+                .unwrap()
+                .to_cbor(),
+            Digest::new(HashAlg::Blake3_256, vec![0xcc; 32])
+                .unwrap()
+                .to_cbor(),
             CborValue::Uint(2_000),
             CborValue::Array(vec![]),
         ]),
@@ -698,11 +772,38 @@ fn read_lease_clock_chain_and_footprint_disjointness() {
         BoundedSqlInt::new(10_000).unwrap(),
         None,
     );
-    assert!(!lease.requires_inline_refresh(ReadFreshness::Ordinary { min_seen_ordinal: Some(4) }, 19_999).unwrap());
+    assert!(
+        !lease
+            .requires_inline_refresh(
+                ReadFreshness::Ordinary {
+                    min_seen_ordinal: Some(4)
+                },
+                19_999
+            )
+            .unwrap()
+    );
     // min_seen_ordinal == 5 == applied_log_len => MUST refresh inline!
-    assert!(lease.requires_inline_refresh(ReadFreshness::Ordinary { min_seen_ordinal: Some(5) }, 15_000).unwrap());
+    assert!(
+        lease
+            .requires_inline_refresh(
+                ReadFreshness::Ordinary {
+                    min_seen_ordinal: Some(5)
+                },
+                15_000
+            )
+            .unwrap()
+    );
     // Exact 10,000 ms lease expiry => MUST refresh inline!
-    assert!(lease.requires_inline_refresh(ReadFreshness::Ordinary { min_seen_ordinal: None }, 20_000).unwrap());
+    assert!(
+        lease
+            .requires_inline_refresh(
+                ReadFreshness::Ordinary {
+                    min_seen_ordinal: None
+                },
+                20_000
+            )
+            .unwrap()
+    );
     // Post-takeover security-narrowing drain: 11,000 ms blocked, 11,001 ms allowed!
     lease
         .record_takeover(
@@ -813,12 +914,14 @@ fn v033_merge_train_constrained_auto_enqueue_coland_retract_and_evict_conflict()
     let mut train = MergeTrainState::new();
 
     // Seed changes: parent chg_p and child chg_c in repo "acme"
-    train
-        .changes
-        .insert(("acme".into(), "chg_p".into()), ChangeRecord::new_with_head(d(1), ChangeStatus::Approved));
-    train
-        .changes
-        .insert(("acme".into(), "chg_c".into()), ChangeRecord::new_with_head(d(2), ChangeStatus::Approved));
+    train.changes.insert(
+        ("acme".into(), "chg_p".into()),
+        ChangeRecord::new_with_head(d(1), ChangeStatus::Approved),
+    );
+    train.changes.insert(
+        ("acme".into(), "chg_c".into()),
+        ChangeRecord::new_with_head(d(2), ChangeStatus::Approved),
+    );
 
     let cred = EnqueuedBy {
         sponsor_id: "usr_bob".into(),
@@ -864,7 +967,14 @@ fn v033_merge_train_constrained_auto_enqueue_coland_retract_and_evict_conflict()
     // N60 (v0.33): Caller publishes a new revision on chg_c -> pops chg_c from queue,
     // clears auto_enq_blocked, MUST NOT clear constrained_auto_enq_blocked!
     train
-        .on_publish_revision("acme", "chg_c", &[d(2)], vec![d(3)], ChangeStatus::Ready, false)
+        .on_publish_revision(
+            "acme",
+            "chg_c",
+            &[d(2)],
+            vec![d(3)],
+            ChangeStatus::Ready,
+            false,
+        )
         .expect("publish rev on chg_c");
 
     let auto_err = train
@@ -881,7 +991,9 @@ fn v033_merge_train_constrained_auto_enqueue_coland_retract_and_evict_conflict()
             auto_base_chain_landed: true,
             enqueued_by: None,
         })
-        .expect_err("v0.33 N60: WriterAutonomous auto_enqueue MUST be blocked after depends_on_change");
+        .expect_err(
+            "v0.33 N60: WriterAutonomous auto_enqueue MUST be blocked after depends_on_change",
+        );
     assert_eq!(auto_err.code(), Some("ERR_AUTO_ENQUEUE_BLOCKED"));
 
     // Caller unconstrained solo Enqueue clears constrained_auto_enq_blocked
@@ -900,9 +1012,11 @@ fn v033_merge_train_constrained_auto_enqueue_coland_retract_and_evict_conflict()
             enqueued_by: Some(cred.clone()),
         })
         .expect("caller unconstrained enqueue succeeds");
-    assert!(!train
-        .constrained_auto_enq_blocked
-        .contains(&("acme".into(), "main".into(), "chg_c".into())));
+    assert!(!train.constrained_auto_enq_blocked.contains(&(
+        "acme".into(),
+        "main".into(),
+        "chg_c".into()
+    )));
 
     // Revoked enqueued_by sponsor MUST block WriterAutonomous CommitLanding
     let mut live_creds = CredentialStatus::default();
@@ -936,16 +1050,22 @@ fn v033_merge_train_constrained_auto_enqueue_coland_retract_and_evict_conflict()
     let gid = FixedUlid::from_epoch_seq(PositiveSqlInt::new(1).unwrap(), 42).unwrap();
     let nonce_a = [0xaa; 32];
     let nonce_b = [0xbb; 32];
-    let tag_a = compute_coland_member_tag(HashAlg::Blake3_256, &nonce_a, "acme", "main", "chg_pair_a").unwrap();
-    let tag_b = compute_coland_member_tag(HashAlg::Blake3_256, &nonce_b, "web", "main", "chg_pair_b").unwrap();
+    let tag_a =
+        compute_coland_member_tag(HashAlg::Blake3_256, &nonce_a, "acme", "main", "chg_pair_a")
+            .unwrap();
+    let tag_b =
+        compute_coland_member_tag(HashAlg::Blake3_256, &nonce_b, "web", "main", "chg_pair_b")
+            .unwrap();
     let gcommit = compute_coland_group_commit(HashAlg::Blake3_256, &gid, &[tag_a, tag_b]).unwrap();
 
-    train
-        .changes
-        .insert(("acme".into(), "chg_pair_a".into()), ChangeRecord::new_with_head(d(10), ChangeStatus::Approved));
-    train
-        .changes
-        .insert(("web".into(), "chg_pair_b".into()), ChangeRecord::new_with_head(d(20), ChangeStatus::Approved));
+    train.changes.insert(
+        ("acme".into(), "chg_pair_a".into()),
+        ChangeRecord::new_with_head(d(10), ChangeStatus::Approved),
+    );
+    train.changes.insert(
+        ("web".into(), "chg_pair_b".into()),
+        ChangeRecord::new_with_head(d(20), ChangeStatus::Approved),
+    );
     live_creds
         .queue_manage_sponsors
         .insert(("web".into(), "usr_bob".into()));

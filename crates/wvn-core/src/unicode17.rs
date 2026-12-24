@@ -174,7 +174,9 @@ pub fn validate_repo_path(path: &str) -> Result<()> {
         || path.starts_with('/')
         || path.ends_with('/')
     {
-        return Err(CoreError::InvalidIdentifier(format!("invalid RepoPath {path:?}")));
+        return Err(CoreError::InvalidIdentifier(format!(
+            "invalid RepoPath {path:?}"
+        )));
     }
     for seg in path.split('/') {
         let sb = seg.as_bytes();

@@ -29,12 +29,10 @@ impl SegmentId {
 
 pub fn validate_segment_id(s: &str) -> Result<()> {
     let b = s.as_bytes();
-    if !(1..=128).contains(&b.len())
-        || s == "."
-        || s == ".."
-        || !b.iter().all(|&c| is_id_char(c))
-    {
-        return Err(CoreError::InvalidIdentifier(format!("invalid SegmentId {s:?}")));
+    if !(1..=128).contains(&b.len()) || s == "." || s == ".." || !b.iter().all(|&c| is_id_char(c)) {
+        return Err(CoreError::InvalidIdentifier(format!(
+            "invalid SegmentId {s:?}"
+        )));
     }
     Ok(())
 }
@@ -58,7 +56,9 @@ impl SlashId {
 
 pub fn validate_slash_id(s: &str) -> Result<()> {
     if !(1..=128).contains(&s.len()) {
-        return Err(CoreError::InvalidIdentifier(format!("invalid SlashId {s:?}")));
+        return Err(CoreError::InvalidIdentifier(format!(
+            "invalid SlashId {s:?}"
+        )));
     }
     for seg in s.split('/') {
         validate_segment_id(seg).map_err(|_| {
@@ -87,7 +87,9 @@ impl ScopedId {
 
 pub fn validate_scoped_id(s: &str) -> Result<()> {
     if !(1..=128).contains(&s.len()) {
-        return Err(CoreError::InvalidIdentifier(format!("invalid ScopedId {s:?}")));
+        return Err(CoreError::InvalidIdentifier(format!(
+            "invalid ScopedId {s:?}"
+        )));
     }
     let mut parts = s.split(':');
     let first = parts
@@ -100,9 +102,8 @@ pub fn validate_scoped_id(s: &str) -> Result<()> {
                 "invalid ScopedId prefix before ':' in {s:?}"
             )));
         }
-        return validate_slash_id(first).map_err(|_| {
-            CoreError::InvalidIdentifier(format!("invalid ScopedId {s:?}"))
-        });
+        return validate_slash_id(first)
+            .map_err(|_| CoreError::InvalidIdentifier(format!("invalid ScopedId {s:?}")));
     }
     if let Some(second) = parts.next() {
         if parts.next().is_some() {
@@ -149,7 +150,10 @@ impl FixedUlid {
 }
 
 fn crockford_val(c: u8) -> Option<u8> {
-    CROCKFORD_ALPHABET.iter().position(|&ch| ch == c).map(|i| i as u8)
+    CROCKFORD_ALPHABET
+        .iter()
+        .position(|&ch| ch == c)
+        .map(|i| i as u8)
 }
 
 /// Encode `(epoch: 0..i64::MAX, seq: u64)` as 26-char Crockford Base32 (`[0-3]...`, top bit 0).
@@ -172,12 +176,15 @@ pub fn encode_fixed_ulid(epoch: u64, seq: u64) -> Result<String> {
 pub fn decode_fixed_ulid(s: &str) -> Result<(u64, u64)> {
     let b = s.as_bytes();
     if b.len() != 26 || !matches!(b[0], b'0'..=b'3') {
-        return Err(CoreError::InvalidIdentifier(format!("invalid FixedUlid {s:?}")));
+        return Err(CoreError::InvalidIdentifier(format!(
+            "invalid FixedUlid {s:?}"
+        )));
     }
     let mut val: u128 = 0;
     for &ch in b {
-        let d = crockford_val(ch)
-            .ok_or_else(|| CoreError::InvalidIdentifier(format!("invalid FixedUlid char in {s:?}")))?;
+        let d = crockford_val(ch).ok_or_else(|| {
+            CoreError::InvalidIdentifier(format!("invalid FixedUlid char in {s:?}"))
+        })?;
         val = (val << 5) | u128::from(d);
     }
     let epoch = (val >> 64) as u64;

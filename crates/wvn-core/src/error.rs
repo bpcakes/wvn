@@ -28,10 +28,7 @@ pub enum CoreError {
     /// Intra-frame `PS-MUT-00` footprint conflict or co-landing group exclusion violation.
     FootprintConflict(String),
     /// Durable Ring 0 `MergeTrain`, `RetractRecord`, or `EvictToNeedsRepair` invariant failed.
-    ProtocolViolation {
-        code: &'static str,
-        detail: String,
-    },
+    ProtocolViolation { code: &'static str, detail: String },
 }
 
 impl CoreError {

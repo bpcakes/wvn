@@ -113,7 +113,9 @@ pub fn encode(value: &CborValue) -> Result<Vec<u8>> {
 
 fn encode_into(value: &CborValue, depth: usize, out: &mut Vec<u8>) -> Result<()> {
     if depth > MAX_CBOR_DEPTH {
-        return Err(CoreError::InvalidCbor("CBOR nesting depth exceeds 32".into()));
+        return Err(CoreError::InvalidCbor(
+            "CBOR nesting depth exceeds 32".into(),
+        ));
     }
     match value {
         CborValue::Uint(v) => write_uint_header(out, 0, *v),
@@ -124,14 +126,18 @@ fn encode_into(value: &CborValue, depth: usize, out: &mut Vec<u8>) -> Result<()>
         CborValue::Text(s) => {
             let b = s.as_bytes();
             if b.len() > MAX_CBOR_TEXT_BYTES {
-                return Err(CoreError::InvalidCbor("CBOR text string exceeds 65,536 bytes".into()));
+                return Err(CoreError::InvalidCbor(
+                    "CBOR text string exceeds 65,536 bytes".into(),
+                ));
             }
             write_uint_header(out, 3, b.len() as u64);
             out.extend_from_slice(b);
         }
         CborValue::Array(items) => {
             if items.len() > MAX_CBOR_CONTAINER_LEN {
-                return Err(CoreError::InvalidCbor("CBOR array exceeds 65,536 items".into()));
+                return Err(CoreError::InvalidCbor(
+                    "CBOR array exceeds 65,536 items".into(),
+                ));
             }
             write_uint_header(out, 4, items.len() as u64);
             for item in items {
@@ -140,7 +146,9 @@ fn encode_into(value: &CborValue, depth: usize, out: &mut Vec<u8>) -> Result<()>
         }
         CborValue::Map(pairs) => {
             if pairs.len() > MAX_CBOR_CONTAINER_LEN {
-                return Err(CoreError::InvalidCbor("CBOR map exceeds 65,536 entries".into()));
+                return Err(CoreError::InvalidCbor(
+                    "CBOR map exceeds 65,536 entries".into(),
+                ));
             }
             let mut encoded_pairs: Vec<(Vec<u8>, &CborValue)> = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
@@ -190,7 +198,9 @@ fn read_uint_arg(data: &[u8], pos: &mut usize, ai: u8) -> Result<u64> {
         let v = u64::from(data[*pos]);
         *pos += 1;
         if v < 24 {
-            return Err(CoreError::InvalidCbor("non-minimal 1-byte uint encoding".into()));
+            return Err(CoreError::InvalidCbor(
+                "non-minimal 1-byte uint encoding".into(),
+            ));
         }
         Ok(v)
     } else if ai == 25 {
@@ -200,7 +210,9 @@ fn read_uint_arg(data: &[u8], pos: &mut usize, ai: u8) -> Result<u64> {
         let v = u64::from(u16::from_be_bytes([data[*pos], data[*pos + 1]]));
         *pos += 2;
         if v <= u8::MAX as u64 {
-            return Err(CoreError::InvalidCbor("non-minimal 2-byte uint encoding".into()));
+            return Err(CoreError::InvalidCbor(
+                "non-minimal 2-byte uint encoding".into(),
+            ));
         }
         Ok(v)
     } else if ai == 26 {
@@ -215,7 +227,9 @@ fn read_uint_arg(data: &[u8], pos: &mut usize, ai: u8) -> Result<u64> {
         ]));
         *pos += 4;
         if v <= u16::MAX as u64 {
-            return Err(CoreError::InvalidCbor("non-minimal 4-byte uint encoding".into()));
+            return Err(CoreError::InvalidCbor(
+                "non-minimal 4-byte uint encoding".into(),
+            ));
         }
         Ok(v)
     } else if ai == 27 {
@@ -234,7 +248,9 @@ fn read_uint_arg(data: &[u8], pos: &mut usize, ai: u8) -> Result<u64> {
         ]);
         *pos += 8;
         if v <= u32::MAX as u64 {
-            return Err(CoreError::InvalidCbor("non-minimal 8-byte uint encoding".into()));
+            return Err(CoreError::InvalidCbor(
+                "non-minimal 8-byte uint encoding".into(),
+            ));
         }
         Ok(v)
     } else {
@@ -246,10 +262,14 @@ fn read_uint_arg(data: &[u8], pos: &mut usize, ai: u8) -> Result<u64> {
 
 fn decode_item(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue> {
     if depth > MAX_CBOR_DEPTH {
-        return Err(CoreError::InvalidCbor("CBOR nesting depth exceeds 32".into()));
+        return Err(CoreError::InvalidCbor(
+            "CBOR nesting depth exceeds 32".into(),
+        ));
     }
     if *pos >= data.len() {
-        return Err(CoreError::InvalidCbor("unexpected EOF in CBOR stream".into()));
+        return Err(CoreError::InvalidCbor(
+            "unexpected EOF in CBOR stream".into(),
+        ));
     }
     let ib = data[*pos];
     *pos += 1;
@@ -257,7 +277,9 @@ fn decode_item(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue> 
     let ai = ib & 0x1F;
     match major {
         0 => Ok(CborValue::Uint(read_uint_arg(data, pos, ai)?)),
-        1 => Err(CoreError::InvalidCbor("negative integers forbidden in Ring 0 CBOR".into())),
+        1 => Err(CoreError::InvalidCbor(
+            "negative integers forbidden in Ring 0 CBOR".into(),
+        )),
         2 => {
             let n = usize::try_from(read_uint_arg(data, pos, ai)?)
                 .map_err(|_| CoreError::InvalidCbor("byte string length exceeds usize".into()))?;
@@ -275,7 +297,9 @@ fn decode_item(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue> 
             let n = usize::try_from(read_uint_arg(data, pos, ai)?)
                 .map_err(|_| CoreError::InvalidCbor("text string length exceeds usize".into()))?;
             if n > MAX_CBOR_TEXT_BYTES {
-                return Err(CoreError::InvalidCbor("CBOR text string exceeds 65,536 bytes".into()));
+                return Err(CoreError::InvalidCbor(
+                    "CBOR text string exceeds 65,536 bytes".into(),
+                ));
             }
             let end = pos
                 .checked_add(n)
@@ -293,7 +317,9 @@ fn decode_item(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue> 
             let n = usize::try_from(read_uint_arg(data, pos, ai)?)
                 .map_err(|_| CoreError::InvalidCbor("array length exceeds usize".into()))?;
             if n > MAX_CBOR_CONTAINER_LEN {
-                return Err(CoreError::InvalidCbor("CBOR array exceeds 65,536 elements".into()));
+                return Err(CoreError::InvalidCbor(
+                    "CBOR array exceeds 65,536 elements".into(),
+                ));
             }
             let mut items = Vec::with_capacity(n.min(1024));
             for _ in 0..n {
@@ -305,7 +331,9 @@ fn decode_item(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue> 
             let n = usize::try_from(read_uint_arg(data, pos, ai)?)
                 .map_err(|_| CoreError::InvalidCbor("map length exceeds usize".into()))?;
             if n > MAX_CBOR_CONTAINER_LEN {
-                return Err(CoreError::InvalidCbor("CBOR map exceeds 65,536 entries".into()));
+                return Err(CoreError::InvalidCbor(
+                    "CBOR map exceeds 65,536 entries".into(),
+                ));
             }
             let mut pairs = Vec::with_capacity(n.min(1024));
             let mut prev_key_slice: Option<&[u8]> = None;
@@ -316,7 +344,8 @@ fn decode_item(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue> 
                 if let Some(prev) = prev_key_slice {
                     if k_slice <= prev {
                         return Err(CoreError::InvalidCbor(
-                            "CBOR map keys not strictly sorted by encoded bytes or duplicate".into(),
+                            "CBOR map keys not strictly sorted by encoded bytes or duplicate"
+                                .into(),
                         ));
                     }
                 }
@@ -326,7 +355,9 @@ fn decode_item(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue> 
             }
             Ok(CborValue::Map(pairs))
         }
-        6 => Err(CoreError::InvalidCbor("CBOR tags forbidden in Ring 0 CBOR".into())),
+        6 => Err(CoreError::InvalidCbor(
+            "CBOR tags forbidden in Ring 0 CBOR".into(),
+        )),
         7 => match ai {
             20 => Ok(CborValue::Bool(false)),
             21 => Ok(CborValue::Bool(true)),

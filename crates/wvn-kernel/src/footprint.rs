@@ -242,12 +242,9 @@ pub fn delegated_caller_grant_reads(
             role as u8,
         ));
     }
-    let mut resolved_issuer = chain[0]
-        .enrolled_issuer_id
-        .clone()
-        .ok_or_else(|| {
-            CoreError::InvalidSignature("root token T_0 must resolve to an enrolled TokenIssuer".into())
-        })?;
+    let mut resolved_issuer = chain[0].enrolled_issuer_id.clone().ok_or_else(|| {
+        CoreError::InvalidSignature("root token T_0 must resolve to an enrolled TokenIssuer".into())
+    })?;
     for link in chain {
         if let Some(ref own) = link.enrolled_issuer_id {
             resolved_issuer = own.clone();

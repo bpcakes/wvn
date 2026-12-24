@@ -7,6 +7,8 @@ pub mod error;
 pub mod ids;
 pub mod merge;
 pub mod unicode17;
+// Keep the generated Unicode tables in their compact, reproducible layout.
+#[rustfmt::skip]
 mod unicode17_data;
 
 pub use bounds::{BoundedSqlInt, M_SQL_MAX, PositiveSqlInt};

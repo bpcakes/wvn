@@ -94,7 +94,9 @@ impl MemberKind {
             14 => Ok(Self::ScopeManifestPage),
             15 => Ok(Self::FileChangePage),
             16 => Ok(Self::RetiredWidx),
-            _ => Err(CoreError::InvalidPack(format!("unknown pack member kind {v}"))),
+            _ => Err(CoreError::InvalidPack(format!(
+                "unknown pack member kind {v}"
+            ))),
         }
     }
 
@@ -144,7 +146,9 @@ pub struct PackFooter {
 impl PackFooter {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != WVNPACK_FOOTER_LEN {
-            return Err(CoreError::InvalidPack("WVNPACK1 footer must be exactly 64 bytes".into()));
+            return Err(CoreError::InvalidPack(
+                "WVNPACK1 footer must be exactly 64 bytes".into(),
+            ));
         }
         if &bytes[0..8] != WVNPACK_MAGIC {
             return Err(CoreError::InvalidPack("bad WVNPACK1 magic".into()));
@@ -152,11 +156,15 @@ impl PackFooter {
         let pack_kind = PackKind::from_u8(bytes[8])?;
         let version = bytes[9];
         if version != 1 {
-            return Err(CoreError::InvalidPack(format!("unsupported WVNPACK1 version {version}")));
+            return Err(CoreError::InvalidPack(format!(
+                "unsupported WVNPACK1 version {version}"
+            )));
         }
         let hash_alg = HashAlg::from_u8(bytes[10])?;
         if bytes[11] != 0 {
-            return Err(CoreError::InvalidPack("nonzero reserved byte in WVNPACK1 footer".into()));
+            return Err(CoreError::InvalidPack(
+                "nonzero reserved byte in WVNPACK1 footer".into(),
+            ));
         }
         let entry_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         if !(1..=MAX_PACK_ENTRIES as u32).contains(&entry_count) {
@@ -209,6 +217,17 @@ pub struct WidxEntry {
     pub kind: MemberKind,
 }
 
+impl WidxEntry {
+    fn frame<'a>(&self, payload: &'a [u8]) -> Result<&'a [u8]> {
+        let start = usize::try_from(self.offset)
+            .map_err(|_| CoreError::InvalidPack("member offset exceeds usize".into()))?;
+        payload
+            .get(start..)
+            .and_then(|tail| tail.get(..self.compressed_len as usize))
+            .ok_or_else(|| CoreError::InvalidPack("member extends beyond pack payload".into()))
+    }
+}
+
 /// Validate a raw binary `.widx` directory (`PS-WIRE-PACK-02` & `RetiredWidx` `kind = 16`).
 pub fn parse_raw_widx_directory(
     widx: &[u8],
@@ -216,8 +235,20 @@ pub fn parse_raw_widx_directory(
     hash_alg: HashAlg,
     expected_count: Option<u32>,
 ) -> Result<Vec<WidxEntry>> {
+    parse_directory(widx, pack_kind, hash_alg, expected_count).map(|(entries, _)| entries)
+}
+
+// A standalone RetiredWidx has no footer. A live pack must also match the returned extent.
+fn parse_directory(
+    widx: &[u8],
+    pack_kind: PackKind,
+    hash_alg: HashAlg,
+    expected_count: Option<u32>,
+) -> Result<(Vec<WidxEntry>, u64)> {
     if widx.len() < WIDX_FANOUT_BYTES {
-        return Err(CoreError::InvalidPack(".widx shorter than 1024-byte fanout".into()));
+        return Err(CoreError::InvalidPack(
+            ".widx shorter than 1024-byte fanout".into(),
+        ));
     }
     let id_w = hash_alg.width();
     let mut fanout = [0u32; 256];
@@ -318,12 +349,17 @@ pub fn parse_raw_widx_directory(
             ".widx total compressed payload exceeds 128 MiB".into(),
         ));
     }
-    Ok(entries)
+    Ok((entries, cursor))
 }
 
 /// Sans-IO RFC 8878 `zstd` decompression boundary (injected when decoding `0x01`/`0x03` frames).
 pub trait ZstdCodec {
-    fn decompress(&self, frame: &[u8], expected_uncompressed_len: usize, raw_dict: Option<&[u8]>) -> Result<Vec<u8>>;
+    fn decompress(
+        &self,
+        frame: &[u8],
+        expected_uncompressed_len: usize,
+        raw_dict: Option<&[u8]>,
+    ) -> Result<Vec<u8>>;
 }
 
 /// Verify strict RFC 8878 zstd single-frame header (`<= 8 MiB` window, explicit `Frame_Content_Size`).
@@ -375,7 +411,9 @@ pub fn verify_rfc8878_header(zbytes: &[u8], expected_ulen: usize) -> Result<()> 
         }
     };
     if pos + fcs_len > zbytes.len() {
-        return Err(CoreError::InvalidPack("truncated zstd Frame_Content_Size".into()));
+        return Err(CoreError::InvalidPack(
+            "truncated zstd Frame_Content_Size".into(),
+        ));
     }
     let mut fcs_val = 0u64;
     for i in 0..fcs_len {
@@ -405,7 +443,9 @@ pub fn build_raw_pack(
         ));
     }
     if members.is_empty() || members.len() > MAX_PACK_ENTRIES {
-        return Err(CoreError::InvalidPack("pack member count out of bounds".into()));
+        return Err(CoreError::InvalidPack(
+            "pack member count out of bounds".into(),
+        ));
     }
     let mut sorted: Vec<(&Digest, MemberKind, &[u8])> =
         members.iter().map(|(d, k, b)| (d, *k, *b)).collect();
@@ -424,7 +464,9 @@ pub fn build_raw_pack(
             ));
         }
         if raw.len() > kind.max_uncompressed_bytes() as usize {
-            return Err(CoreError::InvalidPack("member exceeds kind max_uncompressed_bytes".into()));
+            return Err(CoreError::InvalidPack(
+                "member exceeds kind max_uncompressed_bytes".into(),
+            ));
         }
         let off = payload.len() as u64;
         payload.push(1); // frame_ver
@@ -435,10 +477,13 @@ pub fn build_raw_pack(
         recs.push((dig.bytes(), off, frame_len, raw.len() as u32, *kind));
     }
     if payload.len() > MAX_PACK_PAYLOAD_BYTES {
-        return Err(CoreError::InvalidPack("pack payload exceeds 128 MiB".into()));
+        return Err(CoreError::InvalidPack(
+            "pack payload exceeds 128 MiB".into(),
+        ));
     }
     let idx_off = payload.len() as u64;
-    let mut widx = Vec::with_capacity(WIDX_FANOUT_BYTES + recs.len() * (hash_alg.width() + WIDX_RECORD_BYTES));
+    let mut widx =
+        Vec::with_capacity(WIDX_FANOUT_BYTES + recs.len() * (hash_alg.width() + WIDX_RECORD_BYTES));
     let mut c = 0u32;
     for b in 0..=255u8 {
         while (c as usize) < recs.len() && recs[c as usize].0[0] <= b {
@@ -558,12 +603,16 @@ pub fn parse_and_verify_pack(
     known_dicts: &BTreeMap<Vec<u8>, Vec<u8>>,
 ) -> Result<VerifiedPack> {
     if raw.len() < WVNPACK_FOOTER_LEN {
-        return Err(CoreError::InvalidPack("pack shorter than 64-byte footer".into()));
+        return Err(CoreError::InvalidPack(
+            "pack shorter than 64-byte footer".into(),
+        ));
     }
     let footer = PackFooter::parse(&raw[raw.len() - WVNPACK_FOOTER_LEN..])?;
     let pre = &raw[..raw.len() - WVNPACK_FOOTER_LEN];
     if blake3_hash(pre) != footer.pack_blake3_32 {
-        return Err(CoreError::InvalidPack("pack BLAKE3-256 footer checksum mismatch".into()));
+        return Err(CoreError::InvalidPack(
+            "pack BLAKE3-256 footer checksum mismatch".into(),
+        ));
     }
     let idx_off = usize::try_from(footer.index_offset)
         .map_err(|_| CoreError::InvalidPack("index_offset exceeds usize".into()))?;
@@ -572,23 +621,29 @@ pub fn parse_and_verify_pack(
     if idx_off > MAX_PACK_PAYLOAD_BYTES || idx_off > pre.len() || pre.len() - idx_off != idx_len {
         return Err(CoreError::InvalidPack("pack index bounds mismatch".into()));
     }
-    let widx_bytes = &pre[idx_off..];
-    let entries = parse_raw_widx_directory(
+    let (payload, widx_bytes) = pre.split_at(idx_off);
+    let (entries, extent) = parse_directory(
         widx_bytes,
         footer.pack_kind,
         footer.hash_alg,
         Some(footer.entry_count),
     )?;
+    if extent != footer.index_offset {
+        return Err(CoreError::InvalidPack(
+            ".widx entries must cover the pack payload exactly".into(),
+        ));
+    }
     let widx_digest = domain_digest(footer.hash_alg, domains::WIDX, widx_bytes);
 
     // First pass: load any inline RawDict0 (`kind = 5`, `flags = 0x00`).
     let mut local_dicts: BTreeMap<Vec<u8>, Vec<u8>> = known_dicts.clone();
     for e in &entries {
         if e.kind == MemberKind::RawDict0 {
-            let off = e.offset as usize;
-            let frame = &pre[off..off + e.compressed_len as usize];
+            let frame = e.frame(payload)?;
             if frame.len() < 3 || frame[0] != 1 || frame[1] != 0x00 || frame[2] != 5 {
-                return Err(CoreError::InvalidPack("RawDict0 must use uncompressed flags=0x00".into()));
+                return Err(CoreError::InvalidPack(
+                    "RawDict0 must use uncompressed flags=0x00".into(),
+                ));
             }
             let body = frame[3..].to_vec();
             verify_member_content(e, footer.hash_alg, &body)?;
@@ -599,10 +654,11 @@ pub fn parse_and_verify_pack(
     let id_w = footer.hash_alg.width();
     let mut out = BTreeMap::new();
     for e in entries {
-        let off = e.offset as usize;
-        let frame = &pre[off..off + e.compressed_len as usize];
+        let frame = e.frame(payload)?;
         if frame.len() < 3 || frame[0] != 1 || frame[2] != e.kind as u8 {
-            return Err(CoreError::InvalidPack("WVNPACK1 frame header version/kind mismatch".into()));
+            return Err(CoreError::InvalidPack(
+                "WVNPACK1 frame header version/kind mismatch".into(),
+            ));
         }
         // Compression is allowed only where it pays: everything after the 3-byte frame header, including
         // a dictionary ID, must be smaller than the member itself. This keeps the encoding canonical.
@@ -627,14 +683,16 @@ pub fn parse_and_verify_pack(
             }
             0x03 => {
                 if frame.len() < 3 + id_w + 6 {
-                    return Err(CoreError::InvalidPack("truncated flags=0x03 dict frame".into()));
+                    return Err(CoreError::InvalidPack(
+                        "truncated flags=0x03 dict frame".into(),
+                    ));
                 }
                 let dict_id = &frame[3..3 + id_w];
                 let zbytes = &frame[3 + id_w..];
                 verify_rfc8878_header(zbytes, e.uncompressed_len as usize)?;
-                let dict_bytes = local_dicts
-                    .get(dict_id)
-                    .ok_or_else(|| CoreError::InvalidPack("missing RawDict0 for flags=0x03 frame".into()))?;
+                let dict_bytes = local_dicts.get(dict_id).ok_or_else(|| {
+                    CoreError::InvalidPack("missing RawDict0 for flags=0x03 frame".into())
+                })?;
                 let c = codec.ok_or_else(|| {
                     CoreError::InvalidPack("ZstdCodec required to decode flags=0x03 frame".into())
                 })?;

@@ -98,7 +98,9 @@ impl BoundedSqlInt {
         if value < M_SQL_MAX {
             Ok(Self(value))
         } else {
-            Err(CoreError::BoundsViolation("BoundedSqlInt requires 0 <= x < i64::MAX"))
+            Err(CoreError::BoundsViolation(
+                "BoundedSqlInt requires 0 <= x < i64::MAX",
+            ))
         }
     }
 
@@ -111,7 +113,9 @@ impl BoundedSqlInt {
         if rhs <= (M_SQL_MAX - 1) - self.0 {
             Ok(Self(self.0 + rhs))
         } else {
-            Err(CoreError::BoundsViolation("BoundedSqlInt addition overflow"))
+            Err(CoreError::BoundsViolation(
+                "BoundedSqlInt addition overflow",
+            ))
         }
     }
 
@@ -123,7 +127,9 @@ impl BoundedSqlInt {
         self.0
             .checked_sub(rhs)
             .map(Self)
-            .ok_or(CoreError::BoundsViolation("BoundedSqlInt subtraction underflow"))
+            .ok_or(CoreError::BoundsViolation(
+                "BoundedSqlInt subtraction underflow",
+            ))
     }
 }
 
@@ -139,7 +145,9 @@ impl PositiveSqlInt {
         if (1..M_SQL_MAX).contains(&value) {
             Ok(Self(value))
         } else {
-            Err(CoreError::BoundsViolation("PositiveSqlInt requires 1 <= x < i64::MAX"))
+            Err(CoreError::BoundsViolation(
+                "PositiveSqlInt requires 1 <= x < i64::MAX",
+            ))
         }
     }
 
@@ -157,7 +165,9 @@ impl PositiveSqlInt {
         if rhs <= (M_SQL_MAX - 1) - self.0 {
             Ok(Self(self.0 + rhs))
         } else {
-            Err(CoreError::BoundsViolation("PositiveSqlInt addition overflow"))
+            Err(CoreError::BoundsViolation(
+                "PositiveSqlInt addition overflow",
+            ))
         }
     }
 
