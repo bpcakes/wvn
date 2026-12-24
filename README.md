@@ -1,0 +1,93 @@
+# `wvn` (*woven*)
+
+**An open-source, agent-native source control and delivery system in Rust—built for high-concurrency coding-agent swarms and designed to remain offline-verifiable for decades.**
+
+> **Status:** Early active development. The **Ring 0 Permanent Core** specification is formally verified (`21/21` Ring 0 specification groups closed with zero conflicts), and Stage 2 implementation of the zero-dependency Rust Ring 0 crates (`wvn-core`, `wvn-cas`, `wvn-kernel`, `wvn-sim`) is underway. Server and CLI binaries (`wvnd`, `wvn`, `wvn-host`, `wvn-runner`) are not yet built.
+
+---
+
+## Project Goals
+
+Traditional Git workflows and commit-addressed CI break down when dozens of coding agents work concurrently on the same repositories:
+
+- **Branch sprawl and fragile history rewrites:** Agents work on stable **`ChangeId`s** with first-class algebraic **`Conflict`** nodes rather than disposable global Git branches.
+- **Serial CI ceilings:** Verification is bound to exact content scopes (**`ScopeManifest`** and signed **`Receipt`s**) rather than opaque commit hashes, enabling scope-qualified parallel **`MergeTrain`** lanes, speculative pipelining, and repeatable **`SignedApproval`** carry-forward.
+- **Lost engineering intent:** Every **`Revision`** carries a mandatory **`IntentRecord`** capturing the goal, acceptance criteria, decisions, and optional trace reference alongside the code delta.
+- **Split-brain storage and cryptographic lock-in:** A single post-quantum-signed (`ML-DSA-87` / `SLH-DSA-SHAKE-256s`, zero classical ECC), Merkle-indexed **Authority journal** over immutable content-addressed **`WVNPACK1`** packs is the sole durable source of truth. Local SQLite is a 100% disposable materialized view, and **`RedactContent`** supports secret/PII erasure without breaking historical Merkle verification.
+- **The 2050 Stranger Test:** If all `wvn` source code disappeared in 2050 and only the **Pack store** bytes (or a streamed single-repository `WVNBNDL1` **`PortableBundle`**), an out-of-band genesis digest, and [docs/protocol-spec.md](docs/protocol-spec.md) survived, an independent clean-room reader—with no live server, no SQLite database, and no syntax parser—can deterministically fold the log and cryptographically verify the entire history offline.
+
+### Two-Ring Architecture
+
+To let the core stay small and permanent for 20–30 years while execution and delivery tooling evolves freely, `wvn` splits strictly into two rings:
+
+1. **Ring 0 — The Permanent 2050 Core:** Deterministic canonical CBOR wire formats, algorithm-tagged hashes (`BLAKE3-256`, `SHA-384`, `SHA-512`), pure post-quantum signatures, single-log `SignedJournalFrame` fold, immutable `WVNPACK1` packs with `1 MiB` normalized FastCDC, Bonsai `FileChange` revisions, tree-bound `.wvn/policy.cbor`, cryptographic `CheckSatisfied` receipts, repeatable parser-free 3-way `CleanAutoRestack3Way` + `ProseGuard`, minimal durable `MergeTrain` admission/co-landing, and offline `WVNBNDL1` bundle verification.
+2. **Ring 1 — Replaceable Protocol & Companion Modules:** Git Smart-HTTP v2 frontend and mirror exporter (`wvn-git`), per-host CoW workspace slots and shared build cache (`wvn-host`), replaceable parallel/pipelined `MergeTrain` scheduler, task tracking, envelope vault, and deployment orchestration—persisting structural events into Ring 0's single log via `ModuleEvent`.
+
+---
+
+## How `wvn` Is Being Made
+
+`wvn` is being built **specification-first and verification-driven**, using formal methods and adversarial review before writing product code:
+
+1. **Stage 1 — Formal Specification, Reference Verifier & Proof Suite (Completed for Ring 0):**
+   - Normative architecture, domain glossary, and byte-level wire/state-machine companion ([docs/architecture-rfc.md](docs/architecture-rfc.md), [GLOSSARY.md](GLOSSARY.md), [docs/protocol-spec.md](docs/protocol-spec.md)).
+   - Zero-dependency Python + OpenSSL 3.5+/4.x reference vector generator and standalone 2050 CLI verifier ([docs/vectors/verify_ring0_vectors.py](docs/vectors/verify_ring0_vectors.py)).
+   - Mechanized formal verification suite in [formal/](formal/README.md): **375 Lean 4 modules** (3,100+ audited declarations and a compiled native `wvn-spec-oracle`), **8 TLA+/TLC bounded state-machine models** checked under dual independent traversals, SQLite regression checks, and signed-history interoperability tests—iterated through multi-round adversarial review until all `21/21` Ring 0 specification obligation groups reached `Closed` with `0` conflicts.
+2. **Stage 2 — `#![forbid(unsafe_code)]`, Zero-Dependency Sans-IO Rust Core (In Progress):**
+   - Ring 0 Rust crates (`wvn-core`, `wvn-cas`, `wvn-kernel`) are written in safe Rust 2024 with **zero external crate dependencies**, isolating I/O, PQC libraries, and compression behind Sans-IO traits.
+   - Every primitive and state transition is differentially verified against the frozen byte vectors, the Python/OpenSSL 2050 verifier, and the compiled Lean 4 `wvn-spec-oracle` inside `wvn-sim` before moving on to the full two-pass `apply_frame` fold, `wvnd`, `wvn`, and Ring 1 modules.
+
+---
+
+## Repository Layout
+
+```text
+docs/
+  architecture-rfc.md            # Two-Ring architecture and design RFC
+  protocol-spec.md               # Sole normative Ring 0 wire, fold & projection spec (PS-*)
+  vectors/verify_ring0_vectors.py# Reproducible PQC vector generator & 2050 CLI verifier
+GLOSSARY.md                      # Canonical domain terminology
+formal/
+  README.md                      # Formal verification guide and reproduction commands
+  COVERAGE.md                    # Complete obligation register (Ring 0 & Ring 1)
+  RESULTS.txt                    # Recorded dual-traversal verification results
+  specs/                         # Lean 4 proofs, TLA+ models, and native wvn-spec-oracle
+crates/
+  wvn-core/                      # Canonical CBOR, BLAKE3/SHA-384/512, PQC traits, Unicode 17, 3-way merge & ProseGuard
+  wvn-cas/                       # 1 MiB FastCDC 2020, WVNPACK1/.widx (kinds 1..16), WVNBNDL1 framing
+  wvn-kernel/                    # Sans-IO journal frame verifier, ReadLease, PS-MUT-00 footprints, Ring 0 MergeTrain
+  wvn-sim/                       # OpenSSL PQC test adapter, Lean oracle client & conformance suites
+```
+
+---
+
+## Verifying Locally
+
+```sh
+# Run the Rust Ring 0 workspace tests and strict lints (offline, zero external crates)
+cargo test --offline --workspace
+cargo clippy --offline --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+
+# Require OpenSSL 3.5+/4.x FIPS 204/205 PQC signature checks in Rust tests
+WVN_REQUIRE_PQC=1 cargo test --offline --workspace
+
+# Check the formal verification record and obligation register status (Python 3.11+)
+python3 formal/check.py --status
+
+# Run the standalone Python/OpenSSL 2050 vector generator and verifier
+python3 docs/vectors/verify_ring0_vectors.py
+```
+
+See [formal/README.md](formal/README.md) for building the compiled Lean 4 `wvn-spec-oracle` and running live differential checks (`crates/wvn-sim/tests/native_oracle.rs`).
+
+---
+
+## License
+
+Dual-licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
