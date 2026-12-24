@@ -605,33 +605,100 @@ fn b3_parent_output(left: &[u32; 8], right: &[u32; 8]) -> B3Output {
     }
 }
 
-/// Compute arbitrary-length BLAKE3 XOF output.
-#[must_use]
-pub fn blake3_xof(data: &[u8], out_len: usize) -> Vec<u8> {
-    if data.len() <= 1024 {
-        return b3_chunk_output(data, 0).root_xof(out_len);
+/// Incremental, constant-memory (`< 3 KiB`) streaming BLAKE3-256 / XOF hasher.
+#[derive(Clone)]
+pub struct Blake3Hasher {
+    chunk_buf: [u8; 1024],
+    chunk_len: usize,
+    chunk_counter: u64,
+    cv_stack: [[u32; 8]; 54],
+    cv_stack_len: usize,
+}
+
+impl core::fmt::Debug for Blake3Hasher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Blake3Hasher")
+            .field("chunk_len", &self.chunk_len)
+            .field("chunk_counter", &self.chunk_counter)
+            .field("cv_stack_len", &self.cv_stack_len)
+            .finish()
     }
-    let mut stack: Vec<[u32; 8]> = Vec::new();
-    let total_chunks = data.len().div_ceil(1024);
-    for (idx, chunk) in data.chunks(1024).enumerate() {
-        let out = b3_chunk_output(chunk, idx as u64);
-        if idx + 1 == total_chunks {
-            let mut cur = out;
-            while let Some(left) = stack.pop() {
-                cur = b3_parent_output(&left, &cur.chaining_value());
-            }
-            return cur.root_xof(out_len);
+}
+
+impl Default for Blake3Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Blake3Hasher {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            chunk_buf: [0u8; 1024],
+            chunk_len: 0,
+            chunk_counter: 0,
+            cv_stack: [[0u32; 8]; 54],
+            cv_stack_len: 0,
         }
-        let mut new_cv = out.chaining_value();
-        let mut total = (idx + 1) as u64;
+    }
+
+    fn flush_full_chunk(&mut self) {
+        let mut new_cv = b3_chunk_output(&self.chunk_buf, self.chunk_counter).chaining_value();
+        self.chunk_counter += 1;
+        let mut total = self.chunk_counter;
         while total & 1 == 0 {
-            let left = stack.pop().expect("balanced BLAKE3 subtree stack");
+            self.cv_stack_len -= 1;
+            let left = self.cv_stack[self.cv_stack_len];
             new_cv = b3_parent_output(&left, &new_cv).chaining_value();
             total >>= 1;
         }
-        stack.push(new_cv);
+        self.cv_stack[self.cv_stack_len] = new_cv;
+        self.cv_stack_len += 1;
+        self.chunk_len = 0;
     }
-    unreachable!()
+
+    /// Absorb arbitrary bytes into the streaming BLAKE3 tree.
+    pub fn update(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if self.chunk_len == 1024 {
+                self.flush_full_chunk();
+            }
+            let take = (1024 - self.chunk_len).min(input.len());
+            self.chunk_buf[self.chunk_len..self.chunk_len + take].copy_from_slice(&input[..take]);
+            self.chunk_len += take;
+            input = &input[take..];
+        }
+    }
+
+    /// Finalize arbitrary-length BLAKE3 XOF output without consuming the hasher state.
+    #[must_use]
+    pub fn finalize_xof(&self, out_len: usize) -> Vec<u8> {
+        let mut cur = b3_chunk_output(&self.chunk_buf[..self.chunk_len], self.chunk_counter);
+        let mut idx = self.cv_stack_len;
+        while idx > 0 {
+            idx -= 1;
+            cur = b3_parent_output(&self.cv_stack[idx], &cur.chaining_value());
+        }
+        cur.root_xof(out_len)
+    }
+
+    /// Finalize 32-byte BLAKE3-256 digest without consuming the hasher state.
+    #[must_use]
+    pub fn finalize(&self) -> [u8; 32] {
+        let v = self.finalize_xof(32);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&v);
+        out
+    }
+}
+
+/// Compute arbitrary-length BLAKE3 XOF output.
+#[must_use]
+pub fn blake3_xof(data: &[u8], out_len: usize) -> Vec<u8> {
+    let mut h = Blake3Hasher::new();
+    h.update(data);
+    h.finalize_xof(out_len)
 }
 
 /// Compute 32-byte BLAKE3-256 hash.

@@ -16,6 +16,9 @@ pub const WVNPACK_FOOTER_LEN: usize = 64;
 pub const WIDX_FANOUT_BYTES: usize = 1024;
 pub const WIDX_RECORD_BYTES: usize = 17;
 
+/// Maximum legal total `WVNPACK1` byte length (`128 MiB payload + 21,234,688 B .widx + 64 B footer`, `CorePack.total`).
+pub const MAX_PACK_TOTAL_BYTES: u64 = 155_452_480;
+
 /// Members up to this uncompressed size must be stored raw (`PS-WIRE-PACK-01`).
 const RAW_ONLY_MAX_BYTES: u32 = 64;
 
@@ -822,6 +825,50 @@ pub fn parse_pack_physical_key(
         )));
     }
     Ok((ulid.to_owned(), ep, seq))
+}
+
+/// Validate a canonical pack physical key without a known `pack_blake3_32` (for `RetiredPackRef`).
+///
+/// Extracts `(pack_blake3_32, ulid, writer_epoch, per_epoch_pack_seq)`.
+pub fn parse_pack_physical_key_any_digest(
+    pkey: &str,
+    repo_id: &str,
+    pack_kind: PackKind,
+) -> Result<([u8; 32], String, u64, u64)> {
+    let prefix = format!("packs/{}/{}/", repo_id, pack_kind.subdir());
+    let ext = pack_kind.extension();
+    if !(pkey.starts_with(&prefix) && pkey.ends_with(ext)) {
+        return Err(CoreError::InvalidPack(format!(
+            "canonical physical pack key mismatch: {pkey:?}"
+        )));
+    }
+    let stem = &pkey[prefix.len()..pkey.len() - ext.len()];
+    // `<64 lower-hex chars>-<26 Crockford ULID>`
+    if stem.len() != 64 + 1 + 26 || stem.as_bytes()[64] != b'-' {
+        return Err(CoreError::InvalidPack(format!(
+            "malformed pack key stem: {pkey:?}"
+        )));
+    }
+    let hex_part = &stem[..64];
+    if !hex_part
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(CoreError::InvalidPack(format!(
+            "pack key digest must be lowercase hex: {pkey:?}"
+        )));
+    }
+    let raw = wvn_core::crypto::hex_decode(hex_part)?;
+    let mut b3 = [0u8; 32];
+    b3.copy_from_slice(&raw);
+    let ulid = &stem[65..];
+    let (ep, seq) = decode_fixed_ulid(ulid)?;
+    if PositiveSqlInt::new(ep).is_err() || seq < 1 {
+        return Err(CoreError::InvalidPack(format!(
+            "pack incarnation_ulid must encode (1 <= epoch < i64::MAX, seq >= 1), got ({ep}, {seq})"
+        )));
+    }
+    Ok((b3, ulid.to_owned(), ep, seq))
 }
 
 /// Bijective `LocalPackStore` `a-p` nibble encoding (`PS-WIRE-DEL-01`, `LocalNames.localName`).

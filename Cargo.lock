@@ -17,6 +17,7 @@ version = "0.1.0"
 name = "wvn-kernel"
 version = "0.1.0"
 dependencies = [
+ "wvn-cas",
  "wvn-core",
 ]
 

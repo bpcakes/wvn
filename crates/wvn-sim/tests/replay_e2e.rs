@@ -1,0 +1,651 @@
+//! End-to-end atomic two-pass journal replay (`apply_frame`) and bounded-memory streaming
+//! `WVNBNDL1` bundle verification tests (both self-contained Rust PQC histories and live
+//! cross-verification against the signed 16-frame reference store and 4 reference bundles).
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Cursor};
+use std::path::Path;
+use std::process::Command;
+
+use wvn_cas::{
+    CatalogedPackMeta, MemberKind, PackKind, build_raw_pack, partition_bundle_meta_pages,
+};
+use wvn_core::{
+    BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, PositiveSqlInt, SegmentId,
+    SigAlg, blake3_xof, cbor_encode, digest_bytes, domain_digest, domains, hex_decode,
+};
+use wvn_kernel::{
+    FrameHeader, JournalReplayState, compute_disclosed_entry_commitments, compute_entries_root,
+    compute_logged_request_hash, verify_portable_bundle_reader,
+};
+use wvn_sim::{OpenSslPqcKeypair, OpenSslPqcVerifier};
+
+const B3: HashAlg = HashAlg::Blake3_256;
+
+fn pqc_verifier_or_skip() -> Option<OpenSslPqcVerifier> {
+    match OpenSslPqcVerifier::discover() {
+        Ok(v) => Some(v),
+        Err(err) if std::env::var_os("WVN_REQUIRE_PQC").is_none() => {
+            eprintln!("Skipping PQC replay test ({err})");
+            None
+        }
+        Err(err) => panic!("WVN_REQUIRE_PQC=1 set, but OpenSSL PQC unavailable: {err}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_admin_cmd(
+    kp: &OpenSslPqcKeypair,
+    epoch: u64,
+    sponsor: &str,
+    idem: &str,
+    iat: u64,
+    exp: u64,
+    ctag: u64,
+    cbody: CborValue,
+) -> CborValue {
+    let cmd_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Uint(epoch),
+        CborValue::Text(sponsor.to_owned()),
+        CborValue::Text(idem.to_owned()),
+        CborValue::Uint(iat),
+        CborValue::Uint(exp),
+        CborValue::Array(vec![CborValue::Uint(ctag), cbody]),
+    ]))
+    .unwrap();
+    let sig = kp.sign(domains::OP_SIGN, &cmd_cbor).unwrap();
+    CborValue::Array(vec![
+        CborValue::Bytes(cmd_cbor),
+        kp.key_id().to_cbor(),
+        sig.to_cbor(),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_frame_raw_and_projected(
+    ordinal: u64,
+    prev: Option<&Digest>,
+    epoch: u64,
+    node_id: &str,
+    clock_ms: u64,
+    entries: &[CborValue],
+    kp: &OpenSslPqcKeypair,
+    repo_seeds: &BTreeMap<String, [u8; 32]>,
+    filter_repo: Option<&str>,
+) -> (Vec<u8>, Vec<u8>, Digest) {
+    let mut leaves = Vec::with_capacity(entries.len());
+    let mut proj_slots = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let (stag, bdig, leaf) =
+            compute_disclosed_entry_commitments(B3, ordinal, i as u16, entry, repo_seeds).unwrap();
+        leaves.push(leaf);
+        let scope = entry.as_array().unwrap()[0].as_text().ok();
+        let disclose = match (filter_repo, scope) {
+            (None, _) | (_, None) => true,
+            (Some(target), Some(sr)) => target == sr,
+        };
+        if disclose {
+            proj_slots.push(CborValue::Array(vec![CborValue::Uint(0), entry.clone()]));
+        } else {
+            proj_slots.push(CborValue::Array(vec![
+                CborValue::Uint(1),
+                CborValue::Array(vec![stag.to_cbor(), bdig.to_cbor()]),
+            ]));
+        }
+    }
+    let root = compute_entries_root(B3, &leaves).unwrap();
+    let hdr = FrameHeader {
+        ordinal: BoundedSqlInt::new(ordinal).unwrap(),
+        prev_frame_digest: prev.cloned(),
+        writer_epoch: PositiveSqlInt::new(epoch).unwrap(),
+        writer_node_id: SegmentId::parse(node_id).unwrap(),
+        journal_clock_ms: BoundedSqlInt::new(clock_ms).unwrap(),
+        entry_count: entries.len() as u16,
+        entries_root: root,
+    };
+    let hdr_cbor = hdr.encode_canonical().unwrap();
+    let fdig = hdr.frame_digest().unwrap();
+    let sig = kp.sign(domains::JFRAME_SIG, &hdr_cbor).unwrap();
+    let raw_on_disk = cbor_encode(&CborValue::Array(vec![
+        CborValue::Bytes(hdr_cbor.clone()),
+        kp.key_id().to_cbor(),
+        sig.to_cbor(),
+        CborValue::Array(entries.to_vec()),
+    ]))
+    .unwrap();
+    let raw_bundle = cbor_encode(&CborValue::Array(vec![
+        CborValue::Bytes(hdr_cbor),
+        kp.key_id().to_cbor(),
+        sig.to_cbor(),
+        CborValue::Array(proj_slots),
+    ]))
+    .unwrap();
+    (raw_on_disk, raw_bundle, fdig)
+}
+
+#[test]
+fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
+    let Some(verifier) = pqc_verifier_or_skip() else {
+        return;
+    };
+
+    let alice =
+        OpenSslPqcKeypair::from_seed_label(&verifier, SigAlg::SlhDsaShake256s, b"e2e_alice", B3)
+            .unwrap();
+    let issuer =
+        OpenSslPqcKeypair::from_seed_label(&verifier, SigAlg::MlDsa87, b"e2e_issuer", B3).unwrap();
+    let node1 =
+        OpenSslPqcKeypair::from_seed_label(&verifier, SigAlg::MlDsa87, b"e2e_node1", B3).unwrap();
+    let node2 =
+        OpenSslPqcKeypair::from_seed_label(&verifier, SigAlg::MlDsa87, b"e2e_node2", B3).unwrap();
+    let bob =
+        OpenSslPqcKeypair::from_seed_label(&verifier, SigAlg::MlDsa87, b"e2e_bob", B3).unwrap();
+
+    let mut seeds = BTreeMap::new();
+    let seed_acme: [u8; 32] = blake3_xof(b"seed-acme", 32).try_into().unwrap();
+    let seed_pay: [u8; 32] = blake3_xof(b"seed-payroll", 32).try_into().unwrap();
+    seeds.insert("acme".into(), seed_acme);
+    seeds.insert("payroll".into(), seed_pay);
+
+    // Frame 0: GenesisBootstrap
+    let f0_entries = vec![CborValue::Array(vec![
+        CborValue::Null,
+        CborValue::Uint(0),
+        CborValue::Array(vec![
+            CborValue::Text("usr_alice".into()),
+            CborValue::Uint(0),
+            alice.key_id().to_cbor(),
+            alice.verifying_key().to_cbor(),
+            CborValue::Text("iss_main".into()),
+            issuer.key_id().to_cbor(),
+            issuer.verifying_key().to_cbor(),
+            CborValue::Text("node_primary".into()),
+            node1.key_id().to_cbor(),
+            node1.verifying_key().to_cbor(),
+        ]),
+    ])];
+
+    // Frame 1: CreateRepository(acme, payroll) + EnrollPrincipal(bob) + EnrollWriterNode(node_standby)
+    let f1_entries = vec![
+        CborValue::Array(vec![
+            CborValue::Text("acme".into()),
+            CborValue::Uint(2),
+            CborValue::Array(vec![sign_admin_cmd(
+                &alice,
+                1,
+                "usr_alice",
+                "idem_r_acme",
+                1_000,
+                5_000,
+                2,
+                CborValue::Array(vec![
+                    CborValue::Text("acme".into()),
+                    CborValue::Uint(1),
+                    CborValue::Bytes(seed_acme.to_vec()),
+                ]),
+            )]),
+        ]),
+        CborValue::Array(vec![
+            CborValue::Text("payroll".into()),
+            CborValue::Uint(2),
+            CborValue::Array(vec![sign_admin_cmd(
+                &alice,
+                1,
+                "usr_alice",
+                "idem_r_pay",
+                1_000,
+                5_000,
+                2,
+                CborValue::Array(vec![
+                    CborValue::Text("payroll".into()),
+                    CborValue::Uint(1),
+                    CborValue::Bytes(seed_pay.to_vec()),
+                ]),
+            )]),
+        ]),
+        CborValue::Array(vec![
+            CborValue::Null,
+            CborValue::Uint(3),
+            CborValue::Array(vec![sign_admin_cmd(
+                &alice,
+                1,
+                "usr_alice",
+                "idem_p_bob",
+                1_000,
+                5_000,
+                3,
+                CborValue::Array(vec![
+                    CborValue::Text("usr_bob".into()),
+                    CborValue::Uint(0),
+                    CborValue::Text("usr_bob".into()),
+                    CborValue::Array(vec![bob.key_id().to_cbor(), bob.verifying_key().to_cbor()]),
+                ]),
+            )]),
+        ]),
+        CborValue::Array(vec![
+            CborValue::Null,
+            CborValue::Uint(5),
+            CborValue::Array(vec![sign_admin_cmd(
+                &alice,
+                1,
+                "usr_alice",
+                "idem_n2",
+                1_000,
+                5_000,
+                5,
+                CborValue::Array(vec![
+                    CborValue::Uint(1),
+                    CborValue::Array(vec![
+                        CborValue::Text("node_standby".into()),
+                        node2.key_id().to_cbor(),
+                        node2.verifying_key().to_cbor(),
+                    ]),
+                ]),
+            )]),
+        ]),
+    ];
+
+    // Frame 2: Grant bob Lead on acme
+    let f2_entries = vec![CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(7),
+        CborValue::Array(vec![sign_admin_cmd(
+            &alice,
+            1,
+            "usr_alice",
+            "idem_role_bob",
+            1_010,
+            5_000,
+            7,
+            CborValue::Array(vec![
+                CborValue::Uint(0),
+                CborValue::Array(vec![
+                    CborValue::Bool(true),
+                    CborValue::Text("acme".into()),
+                    CborValue::Text("usr_bob".into()),
+                    CborValue::Uint(2),
+                ]),
+            ]),
+        )]),
+    ])];
+
+    // Build one real DataPack (> 64 KiB payload to exercise multi-chunk streaming Blake3Hasher!)
+    let acme_seg = SegmentId::parse("acme").unwrap();
+    let ulid_p1 = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 1).unwrap();
+    let blob_body = vec![0x5Au8; 100_000];
+    let blob_id = digest_bytes(B3, &blob_body);
+    let (pack_bytes, pack_footer, pack_key, widx_dig) = build_raw_pack(
+        &acme_seg,
+        PackKind::DataPack,
+        B3,
+        &ulid_p1,
+        &[(blob_id.clone(), MemberKind::WholeBlob, &blob_body)],
+    )
+    .unwrap();
+    let pack_meta = CatalogedPackMeta {
+        physical_key: pack_key.clone(),
+        repo_id: acme_seg,
+        pack_digest: Digest::new(B3, pack_footer.pack_blake3_32.to_vec()).unwrap(),
+        widx_digest: widx_dig,
+        pack_kind: PackKind::DataPack,
+        hash_alg: B3,
+        pack_size_bytes: pack_bytes.len() as u64,
+        entry_count: pack_footer.entry_count,
+        index_offset: pack_footer.index_offset,
+        index_len: pack_footer.index_len,
+    };
+
+    // Frame 3: PublishRevision in acme attaching pack_meta + IssueSequence in payroll
+    let rev1 = domain_digest(B3, domains::REV, b"rev1");
+    let tree1 = domain_digest(B3, domains::TREE, b"tree1");
+    let intent1 = domain_digest(B3, domains::INTENT, b"intent1");
+    let mut pub_body = vec![
+        CborValue::Text("chg_1".into()),
+        rev1.to_cbor(),
+        tree1.to_cbor(),
+        intent1.to_cbor(),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![rev1.to_cbor()]),
+        CborValue::Uint(1),
+        CborValue::Array(vec![pack_meta.to_cbor()]),
+        CborValue::Text("usr_bob".into()),
+        CborValue::Text("usr_bob".into()),
+        CborValue::Text("idem_pub_1".into()),
+        CborValue::Null,
+        CborValue::Null,
+    ];
+    let rh_pub = compute_logged_request_hash(B3, Some("acme"), 10, &pub_body).unwrap();
+    let ca_pub_pre = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Text("acme".into()),
+        CborValue::Uint(10),
+        CborValue::Text("usr_bob".into()),
+        CborValue::Text("usr_bob".into()),
+        CborValue::Text("idem_pub_1".into()),
+        rh_pub.to_cbor(),
+    ]))
+    .unwrap();
+    pub_body[11] = rh_pub.to_cbor();
+    pub_body[12] = CborValue::Array(vec![
+        CborValue::Uint(0),
+        CborValue::Array(vec![
+            bob.key_id().to_cbor(),
+            bob.sign(domains::CALLER_AUTH, &ca_pub_pre)
+                .unwrap()
+                .to_cbor(),
+        ]),
+    ]);
+
+    let mut seq_inner = vec![
+        CborValue::Text("release/build".into()),
+        CborValue::Uint(1),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("idem_seq_1".into()),
+        CborValue::Null,
+        CborValue::Null,
+    ];
+    let seq_body_tmp = vec![CborValue::Uint(0), CborValue::Array(seq_inner.clone())];
+    let rh_seq = compute_logged_request_hash(B3, Some("payroll"), 19, &seq_body_tmp).unwrap();
+    let ca_seq_pre = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Text("payroll".into()),
+        CborValue::Uint(19),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("idem_seq_1".into()),
+        rh_seq.to_cbor(),
+    ]))
+    .unwrap();
+    seq_inner[5] = rh_seq.to_cbor();
+    seq_inner[6] = CborValue::Array(vec![
+        CborValue::Uint(0),
+        CborValue::Array(vec![
+            alice.key_id().to_cbor(),
+            alice
+                .sign(domains::CALLER_AUTH, &ca_seq_pre)
+                .unwrap()
+                .to_cbor(),
+        ]),
+    ]);
+
+    let f3_entries = vec![
+        CborValue::Array(vec![
+            CborValue::Text("acme".into()),
+            CborValue::Uint(10),
+            CborValue::Array(pub_body),
+        ]),
+        CborValue::Array(vec![
+            CborValue::Text("payroll".into()),
+            CborValue::Uint(19),
+            CborValue::Array(vec![CborValue::Uint(0), CborValue::Array(seq_inner)]),
+        ]),
+    ];
+
+    // Frame 4: ClaimWriterEpoch to epoch 2 (node_standby, +10s lease fence)
+    let f4_entries = vec![CborValue::Array(vec![
+        CborValue::Null,
+        CborValue::Uint(1),
+        CborValue::Array(vec![
+            CborValue::Uint(2),
+            CborValue::Text("node_standby".into()),
+            CborValue::Text("rolling_upgrade".into()),
+        ]),
+    ])];
+
+    let spec_frames: Vec<(u64, &str, &OpenSslPqcKeypair, u64, Vec<CborValue>)> = vec![
+        (1, "node_primary", &node1, 1_000, f0_entries),
+        (1, "node_primary", &node1, 1_010, f1_entries),
+        (1, "node_primary", &node1, 1_020, f2_entries),
+        (1, "node_primary", &node1, 1_030, f3_entries),
+        (2, "node_standby", &node2, 12_000, f4_entries),
+    ];
+
+    // Replay raw on-disk frames atomically and verify rollback on an adversarial frame.
+    let mut on_disk_frames = Vec::new();
+    let mut prev_dig: Option<Digest> = None;
+    for (ord, (ep, node, kp, clk, ents)) in spec_frames.iter().enumerate() {
+        let (raw, _, fdig) = sign_frame_raw_and_projected(
+            ord as u64,
+            prev_dig.as_ref(),
+            *ep,
+            node,
+            *clk,
+            ents,
+            kp,
+            &seeds,
+            None,
+        );
+        on_disk_frames.push((raw, fdig.clone()));
+        prev_dig = Some(fdig);
+    }
+
+    let genesis_anchor = on_disk_frames[0].1.clone();
+    let tip_anchor = on_disk_frames.last().unwrap().1.clone();
+
+    let mut replay = JournalReplayState::new(Some(genesis_anchor.clone()));
+    for (raw, expected_dig) in &on_disk_frames {
+        let got = replay.apply_on_disk_frame(raw, &verifier).unwrap();
+        assert_eq!(&got, expected_dig);
+    }
+    assert_eq!(replay.cur_epoch, 2);
+    assert_eq!(
+        replay.epoch_owner.get(&2).map(String::as_str),
+        Some("node_standby")
+    );
+    assert_eq!(replay.active_pack_metas(None), vec![pack_meta.clone()]);
+    assert_eq!(
+        replay
+            .sequences
+            .get(&("payroll".into(), "release/build".into())),
+        Some(&1)
+    );
+
+    // Atomicity check: an invalid frame (bad ordinal / tampered bytes) leaves state unchanged.
+    let snap = replay.clone();
+    assert!(
+        replay
+            .apply_on_disk_frame(&on_disk_frames[4].0, &verifier)
+            .is_err()
+    );
+    assert_eq!(replay, snap);
+
+    // Build and stream-verify full, acme-filtered, and payroll-filtered WVNBNDL1 bundles!
+    for (filter_repo, expected_packs) in [
+        (None, vec![(pack_meta.clone(), pack_bytes.clone())]),
+        (Some("acme"), vec![(pack_meta.clone(), pack_bytes.clone())]),
+        (Some("payroll"), vec![]),
+    ] {
+        let mut proj_frames = Vec::new();
+        let mut p_prev: Option<Digest> = None;
+        for (ord, (ep, node, kp, clk, ents)) in spec_frames.iter().enumerate() {
+            let (_, proj, fdig) = sign_frame_raw_and_projected(
+                ord as u64,
+                p_prev.as_ref(),
+                *ep,
+                node,
+                *clk,
+                ents,
+                kp,
+                &seeds,
+                filter_repo,
+            );
+            proj_frames.push(proj);
+            p_prev = Some(fdig);
+        }
+        let pack_cbors: Vec<CborValue> = expected_packs.iter().map(|(m, _)| m.to_cbor()).collect();
+        let pages = partition_bundle_meta_pages(&pack_cbors, &[], &[], B3).unwrap();
+        let page_digs: Vec<CborValue> = pages.iter().map(|(_, d)| d.to_cbor()).collect();
+        let bid = FixedUlid::from_epoch_seq(PositiveSqlInt::new(2).unwrap(), 77).unwrap();
+        let man_cbor = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Text(bid.as_str().to_owned()),
+            filter_repo.map_or(CborValue::Null, |r| CborValue::Text(r.to_owned())),
+            CborValue::Uint(12_000),
+            CborValue::Uint(spec_frames.len() as u64),
+            tip_anchor.to_cbor(),
+            CborValue::Uint(expected_packs.len() as u64),
+            CborValue::Uint(0),
+            CborValue::Uint(0),
+            CborValue::Array(page_digs),
+        ]))
+        .unwrap();
+        let man_sig = alice.sign(domains::BUNDLE, &man_cbor).unwrap();
+        let sm_cbor = cbor_encode(&CborValue::Array(vec![
+            CborValue::Bytes(man_cbor),
+            alice.key_id().to_cbor(),
+            man_sig.to_cbor(),
+        ]))
+        .unwrap();
+
+        let mut bundle = Vec::new();
+        bundle.extend_from_slice(b"WVNBNDL1");
+        bundle.extend_from_slice(&(sm_cbor.len() as u32).to_be_bytes());
+        bundle.extend_from_slice(&sm_cbor);
+        for (pg_cbor, _) in &pages {
+            bundle.extend_from_slice(&(pg_cbor.len() as u32).to_be_bytes());
+            bundle.extend_from_slice(pg_cbor);
+        }
+        for pf in &proj_frames {
+            bundle.extend_from_slice(&(pf.len() as u32).to_be_bytes());
+            bundle.extend_from_slice(pf);
+        }
+        for (pm, pb) in &expected_packs {
+            bundle.extend_from_slice(&(pm.physical_key.len() as u32).to_be_bytes());
+            bundle.extend_from_slice(pm.physical_key.as_bytes());
+            bundle.extend_from_slice(&(pb.len() as u64).to_be_bytes());
+            bundle.extend_from_slice(pb);
+        }
+
+        let report = verify_portable_bundle_reader(
+            Cursor::new(&bundle),
+            &genesis_anchor,
+            Some(&tip_anchor),
+            &verifier,
+        )
+        .unwrap();
+        assert_eq!(report.manifest_signer, "usr_alice");
+        assert_eq!(report.journal_len, 5);
+        assert_eq!(report.tip_frame_digest, tip_anchor);
+        assert_eq!(report.verified_packs, expected_packs.len());
+        assert_eq!(report.state.cur_epoch, 2);
+
+        // Wrong genesis anchor must fail closed.
+        let bad_anchor = Digest::new(B3, vec![0xFF; 32]).unwrap();
+        assert!(matches!(
+            verify_portable_bundle_reader(
+                Cursor::new(&bundle),
+                &bad_anchor,
+                Some(&tip_anchor),
+                &verifier,
+            ),
+            Err(CoreError::InvalidFrame(_))
+        ));
+    }
+}
+
+/// Live end-to-end cross-verification of Rust's atomic `apply_frame` and bounded-memory streaming
+/// `verify_portable_bundle_reader` against the real signed 16-frame reference history and all four
+/// `WVNBNDL1` bundles (`full`, `acme`, `payroll`, `web`) exported by `verify_ring0_vectors.py`.
+#[test]
+#[ignore = "exports the full 16-frame signed reference dataset via Python + OpenSSL (~45s)"]
+fn rust_replays_reference_16_frame_store_and_4_bundles() {
+    let verifier = OpenSslPqcVerifier::discover().expect("OpenSSL PQC verifier required");
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let export_dir = std::env::temp_dir().join(format!("wvn-e2e-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&export_dir);
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let json_path = export_dir.join("summary.json");
+
+    let output = Command::new("python3")
+        .current_dir(&repo_root)
+        .args([
+            "-B",
+            "docs/vectors/verify_ring0_vectors.py",
+            "--dump-json",
+            json_path.to_str().unwrap(),
+            "--export-sample",
+            export_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verify_ring0_vectors.py --export-sample");
+    assert!(
+        output.status.success(),
+        "generator failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Extract genesis_frame_0_digest and frame15 frame_digest from summary.json without serde.
+    let summary_text = std::fs::read_to_string(&json_path).unwrap();
+    let extract_hex = |needle: &str| -> Digest {
+        let idx = summary_text
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle} in summary.json"));
+        let rest = &summary_text[idx + needle.len()..];
+        let q1 = rest.find('"').unwrap();
+        let after = &rest[q1 + 1..];
+        let q2 = after.find('"').unwrap();
+        Digest::new(B3, hex_decode(&after[..q2]).unwrap()).unwrap()
+    };
+    let genesis_anchor = extract_hex("\"genesis_frame_0_digest\": ");
+
+    // 1. Replay all 16 raw on-disk frames `store/journal/0.cbor..15.cbor` atomically in Rust!
+    let mut store_state = JournalReplayState::new(Some(genesis_anchor.clone()));
+    for ord in 0..16u64 {
+        let frame_path = export_dir.join(format!("store/journal/{ord}.cbor"));
+        let raw = std::fs::read(&frame_path).unwrap();
+        store_state
+            .apply_on_disk_frame(&raw, &verifier)
+            .unwrap_or_else(|e| panic!("failed replaying raw store frame {ord}: {e}"));
+    }
+    assert_eq!(store_state.journal_len(), 16);
+    assert_eq!(store_state.cur_epoch, 2);
+    assert_eq!(store_state.repos.len(), 3);
+    assert_eq!(store_state.active_pack_metas(None).len(), 10);
+    assert_eq!(store_state.retired_pack_refs(None).len(), 1);
+    assert_eq!(store_state.redacted_entries(None).len(), 1);
+    assert_eq!(
+        store_state
+            .releases
+            .values()
+            .next()
+            .expect("1 release")
+            .status,
+        1
+    );
+    let tip = store_state.tip_frame_digest().unwrap().clone();
+
+    // 2. Stream-verify all 4 WVNBNDL1 bundles directly from disk via BufReader<File>!
+    for (fname, expected_packs, expected_rrefs, expected_reds) in [
+        ("full.wvnbndl", 10usize, 1usize, 1usize),
+        ("acme.wvnbndl", 8, 1, 1),
+        ("payroll.wvnbndl", 2, 0, 0),
+        ("web.wvnbndl", 0, 0, 0),
+    ] {
+        let bpath = export_dir.join(fname);
+        let file = File::open(&bpath).unwrap();
+        let report = verify_portable_bundle_reader(
+            BufReader::new(file),
+            &genesis_anchor,
+            Some(&tip),
+            &verifier,
+        )
+        .unwrap_or_else(|e| panic!("failed streaming verification of {fname}: {e}"));
+        assert_eq!(report.manifest_signer, "usr_alice", "{fname}");
+        assert_eq!(report.journal_len, 16, "{fname}");
+        assert_eq!(report.tip_frame_digest, tip, "{fname}");
+        assert_eq!(report.verified_packs, expected_packs, "{fname}");
+        assert_eq!(report.verified_retired_widx, expected_rrefs, "{fname}");
+        assert_eq!(
+            report.state.redacted_entries(None).len(),
+            expected_reds,
+            "{fname}"
+        );
+        assert_eq!(report.state.cur_epoch, 2, "{fname}");
+    }
+
+    let _ = std::fs::remove_dir_all(&export_dir);
+}

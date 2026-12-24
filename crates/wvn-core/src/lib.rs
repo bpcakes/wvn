@@ -14,9 +14,9 @@ mod unicode17_data;
 pub use bounds::{BoundedSqlInt, M_SQL_MAX, PositiveSqlInt};
 pub use cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
 pub use crypto::{
-    Digest, HashAlg, PqcVerifier, SigAlg, Signature, VerifyingKey, blake3_hash, blake3_xof,
-    digest_bytes, domain_digest, domain_digest_parts, domains, hex_decode, hex_encode, sha384,
-    sha512,
+    Blake3Hasher, Digest, HashAlg, PqcVerifier, SigAlg, Signature, VerifyingKey, blake3_hash,
+    blake3_xof, digest_bytes, domain_digest, domain_digest_parts, domains, hex_decode, hex_encode,
+    sha384, sha512,
 };
 pub use error::{CoreError, Result};
 pub use ids::{

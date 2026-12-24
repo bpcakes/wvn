@@ -3,15 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use wvn_cas::{
-    ChunkManifest, MemberKind, PackFooter, PackKind, WVNPACK_FOOTER_LEN, ZSTD_MAX_WINDOW_BYTES,
-    ZstdCodec, build_raw_pack, decode_local_nibble_segment, encode_local_nibble_segment,
-    parse_and_verify_pack, parse_pack_frame_envelope, parse_pack_physical_key,
+    BundleStreamReader, CatalogedPackMeta, ChunkManifest, MemberKind, PackFooter, PackKind,
+    WVNPACK_FOOTER_LEN, ZSTD_MAX_WINDOW_BYTES, ZstdCodec, build_raw_pack,
+    decode_local_nibble_segment, encode_local_nibble_segment, parse_and_verify_pack,
+    parse_pack_frame_envelope, parse_pack_physical_key, partition_bundle_meta_pages,
     verify_rfc8878_header,
 };
 use wvn_core::{
-    BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, M_SQL_MAX, PositiveSqlInt,
-    QueueAdmissionId, SegmentId, blake3_hash, cbor_encode, clean_auto_restack_3way, digest_bytes,
-    domain_digest, domains, extract_markdown_code_fences, is_prose_guard_path,
+    Blake3Hasher, BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, M_SQL_MAX,
+    PositiveSqlInt, QueueAdmissionId, SegmentId, blake3_hash, cbor_encode, clean_auto_restack_3way,
+    digest_bytes, domain_digest, domains, extract_markdown_code_fences, is_prose_guard_path,
 };
 use wvn_kernel::{
     ChangeRecord, ChangeStatus, CoLandGroupSpec, CommitLandingItem, CredentialStatus,
@@ -1281,4 +1282,138 @@ fn canonical_cbor_enforces_u17_nfc_and_exact_depth_32_limit() {
     let mut depth_32 = vec![0x81u8; 32];
     depth_32.push(0x01);
     assert!(wvn_core::cbor_decode(&depth_32).is_err());
+}
+
+#[test]
+fn streaming_blake3_hasher_matches_one_shot_across_chunk_boundaries() {
+    for len in [
+        0usize, 1, 63, 64, 65, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 4096, 10_000, 131_073,
+    ] {
+        let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+        let expected = blake3_hash(&data);
+        for step in [1usize, 7, 64, 500, 1024, 4096] {
+            let mut h = Blake3Hasher::new();
+            for chunk in data.chunks(step) {
+                h.update(chunk);
+            }
+            assert_eq!(h.finalize(), expected, "len={len} step={step}");
+        }
+    }
+}
+
+#[test]
+fn streaming_bundle_reader_verifies_packs_incrementally_and_rejects_violations() {
+    use std::io::Cursor;
+
+    let repo = SegmentId::parse("acme").unwrap();
+    let ulid = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 1).unwrap();
+    // > 64 KiB payload exercises multiple 64 KiB streaming hash chunks.
+    let body = vec![0x42u8; 150_000];
+    let bid = digest_bytes(B3, &body);
+    let (pack_bytes, footer, pkey, widx_dig) = build_raw_pack(
+        &repo,
+        PackKind::DataPack,
+        B3,
+        &ulid,
+        &[(bid, MemberKind::WholeBlob, &body)],
+    )
+    .unwrap();
+    let meta = CatalogedPackMeta {
+        physical_key: pkey.clone(),
+        repo_id: repo,
+        pack_digest: Digest::new(B3, footer.pack_blake3_32.to_vec()).unwrap(),
+        widx_digest: widx_dig,
+        pack_kind: PackKind::DataPack,
+        hash_alg: B3,
+        pack_size_bytes: pack_bytes.len() as u64,
+        entry_count: footer.entry_count,
+        index_offset: footer.index_offset,
+        index_len: footer.index_len,
+    };
+    let pages = partition_bundle_meta_pages(&[meta.to_cbor()], &[], &[], B3).unwrap();
+    let (page0_cbor, page0_dig) = pages[0].clone();
+
+    let bundle_id = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 99).unwrap();
+    let make_stream = |filter_repo: Option<&str>, trailing: &[u8]| {
+        let inner = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Text(bundle_id.as_str().to_owned()),
+            filter_repo.map_or(CborValue::Null, |r| CborValue::Text(r.to_owned())),
+            CborValue::Uint(10_000),
+            CborValue::Uint(1),
+            d(5).to_cbor(),
+            CborValue::Uint(1),
+            CborValue::Uint(0),
+            CborValue::Uint(0),
+            CborValue::Array(vec![page0_dig.to_cbor()]),
+        ]))
+        .unwrap();
+        let sm = cbor_encode(&CborValue::Array(vec![
+            CborValue::Bytes(inner),
+            d(6).to_cbor(),
+            CborValue::Array(vec![CborValue::Uint(1), CborValue::Bytes(vec![0u8; 4_627])]),
+        ]))
+        .unwrap();
+        let frame0 = cbor_encode(&CborValue::Array(vec![CborValue::Uint(0)])).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"WVNBNDL1");
+        out.extend_from_slice(&(sm.len() as u32).to_be_bytes());
+        out.extend_from_slice(&sm);
+        out.extend_from_slice(&(page0_cbor.len() as u32).to_be_bytes());
+        out.extend_from_slice(&page0_cbor);
+        out.extend_from_slice(&(frame0.len() as u32).to_be_bytes());
+        out.extend_from_slice(&frame0);
+        out.extend_from_slice(&(pkey.len() as u32).to_be_bytes());
+        out.extend_from_slice(pkey.as_bytes());
+        out.extend_from_slice(&(pack_bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(&pack_bytes);
+        out.extend_from_slice(trailing);
+        out
+    };
+
+    // Valid full stream: verify page, frame, and pack incrementally without buffering the pack payload.
+    let valid = make_stream(None, b"");
+    let mut reader = BundleStreamReader::open(Cursor::new(&valid)).unwrap();
+    // Phase order enforced: frames cannot be read before pages are consumed.
+    assert!(reader.next_frame().is_err());
+    let (page, _) = reader.next_meta_page().unwrap().unwrap();
+    assert_eq!(page.packs, vec![meta.clone()]);
+    assert!(reader.next_meta_page().unwrap().is_none());
+    let frame = reader.next_frame().unwrap().unwrap();
+    assert!(!frame.is_empty());
+    assert!(reader.next_frame().unwrap().is_none());
+    let (got_key, got_footer, got_widx) = reader.stream_verify_next_pack(&meta).unwrap().unwrap();
+    assert_eq!(got_key, pkey);
+    assert_eq!(got_footer, footer);
+    assert_eq!(got_widx.len(), footer.index_len as usize);
+    assert!(reader.stream_verify_next_pack(&meta).unwrap().is_none());
+    reader.finish().unwrap();
+
+    // Foreign-repo disclosure inside a filtered bundle fails closed on page decode.
+    let foreign = make_stream(Some("payroll"), b"");
+    let mut freader = BundleStreamReader::open(Cursor::new(&foreign)).unwrap();
+    assert!(matches!(
+        freader.next_meta_page(),
+        Err(CoreError::InvalidBundle(_))
+    ));
+
+    // Trailing byte after stream EOF fails closed in finish().
+    let extra = make_stream(None, b"\x00");
+    let mut ereader = BundleStreamReader::open(Cursor::new(&extra)).unwrap();
+    assert!(ereader.next_meta_page().unwrap().is_some());
+    assert!(ereader.next_frame().unwrap().is_some());
+    assert!(ereader.stream_verify_next_pack(&meta).unwrap().is_some());
+    assert!(matches!(ereader.finish(), Err(CoreError::InvalidBundle(_))));
+
+    // Single-bit corruption inside the streamed >64 KiB pack payload fails BLAKE3 verification.
+    let mut corrupt = make_stream(None, b"");
+    let payload_byte = corrupt.len() - pack_bytes.len() + 100_000;
+    corrupt[payload_byte] ^= 0x01;
+    let mut creader = BundleStreamReader::open(Cursor::new(&corrupt)).unwrap();
+    assert!(creader.next_meta_page().unwrap().is_some());
+    assert!(creader.next_frame().unwrap().is_some());
+    assert!(matches!(
+        creader.stream_verify_next_pack(&meta),
+        Err(CoreError::InvalidPack(_))
+    ));
 }
