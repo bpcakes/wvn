@@ -1,0 +1,183 @@
+title = "Merkle closure, Pack layout and byte recognition"
+
+[lean.Closure]
+namespace = "Wvn.Graph"
+audit = ["trans", "closed", "pruned", "partition", "omission", "chunk"]
+
+[lean.Dictionary]
+namespace = "Wvn.Dictionary"
+audit = ["depthZero", "acyclic", "fromPublished", "lengthAlone"]
+
+[lean.IndexBounds]
+namespace = "Wvn.IndexBounds"
+audit = [
+    "widths", "uniqueCount", "sizeOnly", "exactRead", "boundedRead",
+    "safeSum", "readSize", "indexes",
+]
+
+[lean.Merkle]
+namespace = "Wvn.Merkle"
+audit = ["conflictMember", "dataChain", "exactFlag", "readableDictionary"]
+
+[lean.PackBytes]
+namespace = "Wvn.PackBytes"
+audit = [
+    "putLength", "readBound", "roundTrip", "canonical", "splitExact",
+    "truncated", "parsesIff", "footerSize", "validHeader", "uniqueNumeric",
+    "uniqueFooter", "rowRead",
+]
+
+[lean.PackCatalog]
+namespace = "Wvn.PackCatalog"
+audit = [
+    "idExact", "uniqueEntry", "column", "byOffset", "locate",
+    "unambiguous", "published",
+]
+
+[lean.PackDirectory]
+namespace = "Wvn.PackDirectory"
+audit = [
+    "ordered", "noSelf", "unique", "prefixRange", "monotone",
+    "total", "inBucket", "wrongBucket", "dense", "fanoutSize",
+    "indexSize", "word",
+]
+
+[lean.PackFormat]
+namespace = "Wvn.PackFormat"
+audit = [
+    "limits", "capped", "rejectOverlap", "chunkCap", "lane",
+    "omittedHeader", "noRevision", "lengths", "catalogRead", "inspect",
+    "safeFrame", "directoryChecks", "largeIndex",
+]
+
+[lean.PackLayout]
+namespace = "Wvn.Range"
+audit = [
+    "exactFrame", "rowSound", "rowTotal", "roundTrip", "coalescing",
+    "reconstruct", "projection",
+]
+
+[lean.PackRecognition]
+namespace = "Wvn.PackRecognition"
+audit = [
+    "fixedRound", "numberRound", "kindRound", "fromParsed", "recordRound",
+    "entries", "vectorRound", "columnsRound", "candidateRound", "withinLength",
+    "exactInput", "failClosed", "short", "badFooter", "disallowed",
+    "inhabited", "clipped", "assembly", "oneGeneration", "catalog",
+]
+
+[lean.PackUnique]
+namespace = "Wvn.PackUnique"
+audit = ["fixed", "indexUnique", "unambiguous", "inhabitedFormat"]
+
+[lean.PackDecision]
+namespace = "Wvn.PackDecision"
+audit = [
+    "footerIff", "rowIff", "interval", "fanoutIff", "bucket",
+    "packIff", "clipped",
+]
+
+[lean.WireCbor]
+namespace = "Wvn.WireCbor"
+audit = [
+    "roundtrip", "allPairs", "increasingExact", "mapExact", "distinct",
+    "canonical", "unique", "topMap", "fieldSome", "fieldNone",
+    "nonnullable", "sumExact", "exhaustive", "distinctDomains", "prefixSizes",
+    "separated",
+]
+
+[lean.DependencyWalk]
+namespace = "Wvn.DependencyWalk"
+audit = [
+    "reach", "located", "raw", "rootKind", "nextKind",
+    "dictionaryLeaf", "twoHops", "closed", "pinned",
+]
+
+[lean.ProtocolCbor]
+namespace = "Wvn.ProtocolCbor"
+audit = [
+    "exact", "uniqueBytes", "noNegative", "arrayLimit", "orderedMap",
+    "excludesTrailing",
+]
+
+[lean.WireFields]
+namespace = "Wvn.WireFields"
+audit = [
+    "idExact", "fixedShape", "slashShape", "segmentOnly", "samples",
+    "noColon", "shardRejected", "sealImpossible", "controlAlone", "splitNamespace",
+    "consumerUnique", "scopedExact", "namespacePosition", "policyExamples", "ambiguousRewrite",
+    "roleNames", "roleBijection", "literalRoles", "ambiguousHold", "sqlExact",
+    "posExact", "sortedExact",
+]
+
+[lean.PackWire]
+namespace = "Wvn.PackWire"
+audit = ["binds", "boundedLayout", "metaDigest", "strictAge", "sameAttempt"]
+
+[lean.PayloadWire]
+namespace = "Wvn.PayloadWire"
+audit = [
+    "allBytes", "consumed", "exactInput", "noGap", "uniqueOwner",
+    "header", "rawDict", "manifestDictionary", "bodyLength", "zstdBound",
+]
+
+[lean.ChunkWire]
+namespace = "Wvn.ChunkWire"
+audit = [
+    "each", "roundtrip", "partsInverse", "inverse", "accepts",
+    "budget", "capped", "sizes", "complete",
+]
+
+[lean.LocalNames]
+namespace = "Wvn.LocalNames"
+audit = [
+    "alias", "recover", "component", "legal", "asBytes",
+    "injective", "noAlias", "width",
+]
+
+[lean.RawInventory]
+namespace = "Wvn.RawInventory"
+audit = ["decoded", "physical", "committed", "enumerated", "signedRequired", "noneSigned"]
+
+[lean.ZstdHeader]
+namespace = "Wvn.ZstdHeader"
+audit = [
+    "twoBytes", "range", "absent", "present", "impossible",
+    "classified", "decoded", "literal", "tooBig", "bounded",
+]
+
+[lean.FastCDC]
+namespace = "Wvn.FastCDC"
+audit = [
+    "primitive", "start", "nextCut", "advance", "compositional",
+    "consumed", "add", "rev", "countBytes", "allPieces",
+    "splitInvariant", "manifest", "exhaustion",
+]
+
+[lean.Reachability]
+namespace = "Wvn.Reachability"
+audit = [
+    "mem", "one", "sound", "included", "allPaths",
+    "exact", "unique", "keep", "started", "declines",
+    "saturate", "iffExact",
+]
+
+[lean.EvidenceCut]
+namespace = "Wvn.EvidenceCut"
+audit = ["present", "covered", "selected", "stored", "entire", "header", "signatureBytes"]
+
+[lean.PackedView]
+namespace = "Wvn.PackedView"
+audit = ["mapped", "atPack", "listed", "rowRead", "found", "differentRoles"]
+
+[lean.MemberDecode]
+namespace = "Wvn.MemberDecode"
+audit = ["leaf", "bounded", "bound", "companion", "origin", "provenance"]
+
+[lean.CatalogClosure]
+namespace = "Wvn.CatalogClosure"
+audit = ["content", "small", "mapped", "gathered", "large", "member", "custody"]
+
+[lean.CatalogTree]
+namespace = "Wvn.CatalogTree"
+audit = ["eachSide", "baseSide", "coverage", "header"]

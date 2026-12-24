@@ -1,0 +1,357 @@
+title = "Releases, Environments, Secrets and Deployments"
+
+[lean.Regression]
+namespace = "Wvn.Regression"
+audit = [
+    "twoLevels", "determinate", "skip", "ambiguous", "noAutomaticBoundary",
+    "expandBlock", "uncertainRange", "adjacentOnly", "indeterminateReport", "preserves",
+    "originalInterval", "actualBoundary", "skippedInterior", "exactInterior", "compressionKey",
+    "expandedBoundary",
+]
+
+[lean.StateLedger]
+namespace = "Wvn.StateLedger"
+audit = [
+    "main", "protectedKey", "noRemoval", "deltaApproval", "retained",
+    "unmodified",
+]
+
+[lean.Deployment]
+namespace = "Wvn.Deployment"
+audit = [
+    "sticky", "rollbackBlocked", "forwardOnly", "noRegistryRollback", "protectedIntent",
+    "dispatched", "exactOperation", "unresolved", "cannotAdvance", "halts",
+    "hold", "authenticated", "smoke", "startsPhased", "active",
+    "fullRollout", "rollback", "externalAmbiguity", "afterRestore",
+]
+
+[lean.ReleaseIdentity]
+namespace = "Wvn.ReleaseIdentity"
+audit = ["singleName", "separate"]
+
+[lean.Environment]
+namespace = "Wvn.Environment"
+audit = [
+    "trackChecks", "omittedCheck", "sameRelease", "noEarlyPromotion", "missingRole",
+    "unique", "retained", "retired", "permanent", "newVersion",
+    "oneAtATime", "noFixture",
+]
+
+[lean.DeploymentTrace]
+namespace = "Wvn.DeploymentTrace"
+audit = [
+    "distinctTargets", "recordsOrigin", "boundOperation", "recordedPrior", "exactRollback",
+    "wrongPrevious", "rollbackCut", "outside", "replay", "backup",
+    "retained", "latest", "provenance", "carries", "verified",
+    "stoppedTarget", "haltedHistory", "activation", "approvedRelease", "activeHistory",
+    "blockedAfterRestore",
+]
+
+[lean.Release]
+namespace = "Wvn.Release"
+audit = [
+    "immutable", "monotonic", "dependencies", "bound", "buildSettlement",
+    "noFailure", "sameBuild", "countedDependencies", "checked", "unverified",
+    "packDelta", "missingLocation", "releasePin", "replayClosure", "orderedArtifact",
+]
+
+[lean.SecretScope]
+namespace = "Wvn.SecretScope"
+audit = [
+    "transitive", "noPlaintext", "highTrust", "noCheck", "nonAdversarial",
+    "keychain", "oidcBound", "auditOnly", "auditGap", "protectedJob",
+    "signedBuild", "missingAudit", "retained", "rotated", "auditCannotRestore",
+    "postBackup", "missingKek", "missingEnvelope", "missingExternal",
+]
+
+[lean.TargetRecovery]
+namespace = "Wvn.TargetRecovery"
+audit = [
+    "definitive", "consistent", "inconclusive", "alreadyApplied", "excluded",
+    "noExit", "authorizedRetry", "applied", "unresolved", "pending",
+    "absenceOnly", "atMostOnce", "stableOperation", "noReplacement", "rebound",
+    "serial", "repeated",
+]
+
+[lean.SearchDecision]
+namespace = "Wvn.SearchDecision"
+audit = [
+    "boundary", "late", "eviction", "endpoints", "actual",
+    "onlyAdjacent", "noAuto",
+]
+
+[lean.EffectDecision]
+namespace = "Wvn.EffectDecision"
+audit = [
+    "confirmed", "exact", "afterUnknown", "superseded", "final",
+    "authoritative", "allowedRetry", "blocked", "absence",
+]
+
+[lean.EffectRecord]
+namespace = "Wvn.EffectRecord"
+audit = [
+    "singleUse", "consumed", "recorded", "blocked", "finalApplied",
+    "bad", "other", "ordinary", "physical",
+]
+
+[lean.RegressionWire]
+namespace = "Wvn.RegressionWire"
+audit = ["input", "determinateEnds", "guarded", "ambiguous", "sliceLength", "exactName"]
+
+[lean.AsyncDispatch]
+namespace = "Wvn.AsyncDispatch"
+audit = ["preceding", "excludes", "stuck", "literal", "ordinary", "mandatory", "repair"]
+
+[lean.RetentionGraph]
+namespace = "Wvn.RetentionGraph"
+audit = ["roundtrip", "amendedRetains", "specified", "onState"]
+
+[lean.PromotionFootprint]
+namespace = "Wvn.PromotionFootprint"
+audit = [
+    "declaredPair", "dependsOnFirst", "orderMatters", "sameTrack", "protectsPriorSigner",
+    "protectsTrack", "protectsBundle", "protectsGeneration", "protectsQualification", "protectsJob",
+]
+
+[lean.PromotionGraph]
+namespace = "Wvn.PromotionGraph"
+audit = ["roundtrip", "orders", "onState"]
+
+[lean.ProbePath]
+namespace = "Wvn.ProbePath"
+audit = [
+    "interior", "distinct", "measured", "finishes", "determined",
+    "logarithmic", "outerInfo", "lastTip", "coverage", "limit",
+]
+
+[lean.RegressionHistory]
+namespace = "Wvn.RegressionHistory"
+audit = ["drift", "unchanged", "aligned", "adjacent", "source", "auto", "uncertainty"]
+
+[lean.BisectGraph]
+namespace = "Wvn.BisectGraph"
+audit = ["roundtrip", "changedBlocks", "onState"]
+
+[lean.BuildClosure]
+namespace = "Wvn.BuildClosure"
+audit = ["internal", "checkedJob", "settlement", "publication", "ordered"]
+
+[lean.PromotionClock]
+namespace = "Wvn.PromotionClock"
+audit = [
+    "evidence", "single", "every", "ever", "resume",
+    "oneTick", "resampled", "historical", "contiguous",
+]
+
+[lean.DeployIdentity]
+namespace = "Wvn.DeployIdentity"
+audit = ["canonical", "fields", "retry", "admitted", "disagreement", "unique"]
+
+[lean.ReleaseAllocation]
+namespace = "Wvn.ReleaseAllocation"
+audit = [
+    "member", "distinctOffers", "pending", "disjoint", "projected",
+    "composed", "empty", "concat", "carry", "reserveBeforeOffer",
+]
+
+[lean.AllocationGraph]
+namespace = "Wvn.AllocationGraph"
+audit = ["roundtrip", "fresh", "onState"]
+
+[tlc.ReleaseChecks]
+scope = "Publication of an internal or external deliverable, asynchronous release_checks, digest and source binding, a new attempt to publish, restart and promotion."
+states = 102
+progress = ["Settles"]
+witnesses = ["NoPublished", "NoVerified", "NoRefusal", "NoRegression", "NoAsync", "NoRecovered"]
+invariants = ["Exact", "Identity"]
+[tlc.ReleaseChecks.controls]
+Rebuild = "Identity"
+Amend = "Immutable"
+SkipChecks = "Verified"
+TagOnly = "Digest"
+BadSource = "Exact"
+DropPin = "Custody"
+IgnoreJob = "Booked"
+
+[tlc.ReleaseBisect]
+scope = "Two batches of two Revisions. All combinations of interior pass, fail or Indeterminate with known endpoints, auto_revert on or off, fixed or changed CheckIdentity and exact midpoint count. Reports retain the original Revision interval."
+states = 396
+progress = ["Ends"]
+witnesses = ["NoPolicyChange", "NoFirst", "NoSecond", "NoLater", "NoAmbiguous", "NoBadTip", "NoRevert", "NoInsideSkip", "NoTipSkip"]
+invariants = ["Sound", "Qualified", "Endpoints"]
+projection = { edges = 288, compared = 288, cases = 2054, sha256 = "a1d990995d3f39841210644af470587ded226d4b6470b1a6ab525642d84a3e0b" }
+[tlc.ReleaseBisect.controls]
+IgnorePolicy = "Stable"
+ForgetProbe = "Counted"
+SkipUnknown = "Sound"
+BatchTipOnly = "Adjacent"
+LandingGreen = "ReleaseEvidence"
+GuessCause = "Qualified"
+SilentAmbiguity = "Emitted"
+OmitCandidate = "Range"
+
+[tlc.Promotion]
+scope = "Three residency modes, one earlier version, a Release with source and smoke prerequisites, a bound fixture and two Deployment contenders."
+states = 110
+progress = ["Resolves"]
+witnesses = ["NoPair", "NoRoll", "NoYank", "NoSingle", "NoDrain", "NoRefused"]
+invariants = ["Drained", "Exclusive"]
+[tlc.Promotion.controls]
+OtherRelease = "Prerequisites"
+ShortSoak = "Soaked"
+IgnoreRole = "Reviewed"
+IgnoreBranch = "Source"
+ManualAuto = "Requested"
+Undrained = "Drained"
+Overlap = "Exclusive"
+Overwrite = "Permanent"
+DropTrack = "Multi"
+NoSupersede = "Single"
+
+[tlc.Rollout]
+scope = "One journaled Deployment, synchronous or external approval, verification, phased traffic, halt and recovery against an intervening irreversible fact."
+states = 296
+progress = ["Resolves"]
+witnesses = ["NoHalt", "NoAsync", "NoDirect", "NoRollback", "NoRefused", "NoFailure", "NoRecovered"]
+invariants = ["Monotone", "Protected"]
+[tlc.Rollout.controls]
+Untrusted = "Authenticated"
+SkipSmoke = "Verified"
+LoseState = "Monotone"
+IgnoreState = "Compatible"
+WrongMode = "Recoverable"
+LeaseFirst = "Protected"
+PhaseJump = "Full"
+SkipJournal = "Durable"
+
+[tlc.EffectRecovery]
+scope = "A DeployStep, one lost response, delayed and already applied requests, native deduplication, prior activation, operator resolution and one retry followed by reopen."
+states = 800
+progress = ["Resolves"]
+witnesses = ["NoRecovered", "NoRetried", "NoBlocked", "NoUnknown", "NoGuard", "NoNever", "NoPending", "NoDeduplicated", "NoOperator"]
+invariants = ["Once", "Settled", "NoRepeat"]
+[tlc.EffectRecovery.controls]
+CleanupRetry = "Once"
+NoProof = "Settled"
+WrongIdentity = "Exact"
+RestoreForgets = "Guard"
+AbsenceOnly = "Once"
+Early = "Stopped"
+NoAuthority = "Authorized"
+Unrecorded = "Held"
+NoDispatch = "Identity"
+ChangedOp = "Identity"
+SameAttempt = "Fresh"
+LateIntent = "Protected"
+NoDedup = "Once"
+OtherRelease = "PriorBound"
+OtherActivation = "PriorBound"
+
+[tlc.Vault]
+scope = "Versioned Secret, one post-backup rotation and a KEK audit. Exact Repository and scope, native and external availability, protected and development workloads and SigningKeychain cleanup."
+states = 420
+progress = ["Settled"]
+witnesses = ["NoSigner", "NoDev", "NoRefusal", "NoRetained", "NoOidc", "NoRotated", "NoExternal", "NoUnavailable", "NoOld"]
+invariants = ["NoAgent", "Protected"]
+[tlc.Vault.controls]
+AuditAsValue = "Recoverable"
+IgnoreRepo = "Recoverable"
+IgnoreScope = "Recoverable"
+DropMutation = "Durable"
+OfflineKey = "Available"
+OfflineProvider = "Available"
+Fallback = "Exact"
+KeepGuest = "Destroyed"
+NoBinding = "Context"
+OptDown = "HighTrust"
+Unpinned = "Protected"
+WrongJob = "Kinds"
+Direct = "NoAgent"
+NoFilter = "Hygiene"
+NoCleanup = "Destroyed"
+
+[tlc.ScopeCompression]
+scope = "One elided Revision with two scope shapes, base sensitivity, strictness, qualification withdrawal and independent changes to the configuration, generation, age, signer or environment."
+states = 672
+progress = ["Ends"]
+witnesses = ["NoDiff", "NoIndependent", "NoRecheck"]
+invariants = ["Complete"]
+[tlc.ScopeCompression.controls]
+Permissive = "Qualified"
+Whole = "Qualified"
+retired = "Qualified"
+configuration = "Qualified"
+Digest = "Scope"
+IgnoreBase = "Scope"
+generation = "Current"
+expired = "Current"
+signer = "Current"
+environment = "Current"
+
+[tlc.TargetEffects]
+scope = "One DeployStep, three settlement kinds or no terminal, a later Unknown, operator resolution and one replacement. Stop, observation and operator authority are normalized inputs."
+states = 688
+progress = ["Terminates"]
+witnesses = ["NoPending","NoClean","NoLater","NoOperator","NoApplied","NoDedup","NoNever"]
+invariants = ["Advanced"]
+[tlc.TargetEffects.controls]
+Cleanup = "Independent"
+OnlyUncertain = "Independent"
+Running = "Bound"
+Unbound = "Bound"
+NotLater = "Bound"
+PointRead = "Late"
+StaleAbsence = "Supersedes"
+Revoked = "Authorized"
+NoRole = "Authorized"
+NoReason = "Authorized"
+AtHalt = "Authorized"
+RetryHalted = "NoBlind"
+Reuse = "Stable"
+NewOp = "Stable"
+
+[tlc.AsyncRetention]
+scope = "One Check, dispatch, successful execution, optional promotion and restore. Required retention and the specified pure-job exception are independent. Compare the published rule and a proposed retained-job exception explicitly."
+states = 640
+progress = ["Ends"]
+witnesses = ["NoBlocked","NoRepair","NoOrdinary","NoStateful","NoRefusal"]
+projection = { edges = 512, compared = 512, cases = 3458, sha256 = "64d8a88a4ab3bfb087b2500fbc619e2ffd62d08815568f784ada652c0ca76c49" }
+invariants = ["Advances","Observed"]
+[tlc.AsyncRetention.controls]
+SkipRetention = "LeaseRule"
+Foreign = "Origin"
+SameFrame = "Later"
+MissingPack = "Closure"
+UseWal = "Durable"
+Stale = "Fresh"
+Forget = "Replayed"
+
+[tlc.PromotionOrder]
+scope = "Two pre-dispatched Release checks, one concurrent writer, nine peer selectors, both entry orders and both admission rules."
+states = 144
+progress = ["Ends"]
+witnesses = ["NoPromotion","NoPriorBlock","NoNewGuard","NoIndependent"]
+projection = { edges = 108, compared = 108, cases = 762, sha256 = "341ef2d43694c281ab9fef42c4bc63df8c64e0052f8553676ab25b796088ef20" }
+invariants = ["Separate","Faithful"]
+[tlc.PromotionOrder.controls]
+Prior = "PriorGuard"
+Own = "OwnGuard"
+Scope = "ScopeGuard"
+Epoch = "EpochGuard"
+Qual = "QualGuard"
+Track = "TrackGuard"
+Release = "ReleaseGuard"
+Job = "JobGuard"
+ReplayNow = "Replay"
+
+[tlc.ReleaseIds]
+scope = "Candidate allocation for two independent Repository publications with one process restart and one older-image restore. Offers may win after generation advance. Controls check local history only, lost high-water, owner reassignment and lineage reuse."
+states = 120
+progress = ["Finish"]
+witnesses = ["NoPending","NoLateA","NoLateB","NoBothLate","NoReboot","NoAdvanced"]
+projection = { edges = 192, compared = 192, cases = 902, sha256 = "dc84ebacb429a2eabfae65f869baa59e08f5e1ac954fd5333459ef85d15f5397" }
+[tlc.ReleaseIds.controls]
+HistoryOnly = "Unique"
+Unbound = "Unique"
+ReuseGeneration = "Unique"
+ForgetWAL = "Unique"

@@ -1,0 +1,29 @@
+title = "Canonical bytes, text, signatures and common counters"
+
+[lean.JournalCbor]
+namespace = "Wvn.JournalCbor"
+audit = ["defaultCap", "canonical", "unique", "order", "overTransport", "largeFrame"]
+
+[lean.LogBounds]
+namespace = "Wvn.LogBounds"
+audit = ["exactAdd", "incrementIff", "exhaustion", "clockIff", "exhaust", "advanceIff", "claimIff", "claimConsumesHeadroom", "lastClockCanBeStranded", "taintExact", "taintRevocation", "individuallyBoundedIsInsufficient", "ordinalLimit", "lastOrdinalCannotBeFollowed", "combinedHeadroom", "nextClaim", "stoppedBeforeIO", "jumpBoundary", "safeCursor"]
+
+[lean.RecordCbor]
+namespace = "Wvn.RecordCbor"
+audit = ["decoded", "canonical", "unique", "unsigned", "mapChildren", "normalized", "leading", "hashTable", "digestWidth", "family", "binding", "registry", "domainRoundTrip", "separated"]
+
+[lean.RecordEquality]
+namespace = "Wvn.RecordEquality"
+audit = ["sameList", "selfList", "equal", "reflexive", "matchesIff"]
+
+[lean.SignatureBinding]
+namespace = "Wvn.SignatureBinding"
+audit = ["keyId", "domain", "noMismatch", "verified", "combined", "command", "approval", "writer", "caller", "moduleAuth", "signedRecords", "excludesDigests"]
+
+[lean.WireCbor]
+namespace = "Wvn.WireCbor"
+audit = ["roundtrip", "allPairs", "increasingExact", "mapExact", "distinct", "canonical", "unique", "topMap", "fieldSome", "fieldNone", "nonnullable", "sumExact"]
+
+[lean.WireFields]
+namespace = "Wvn.WireFields"
+audit = ["idExact", "fixedShape", "slashShape", "segmentOnly", "samples", "noColon", "splitNamespace", "consumerUnique", "scopedExact", "namespacePosition"]

@@ -1,0 +1,109 @@
+title = "Principal, Sponsor, enrollment, delegation and caller authority"
+
+[lean.AuthorityPrefix]
+namespace = "Wvn.AuthorityPrefix"
+audit = ["live", "selected", "notRetired", "denied", "issuedOnce", "activeAdmin", "authorized"]
+
+[lean.AuthorityRoster]
+namespace = "Wvn.AuthorityRoster"
+audit = ["addition", "target", "resolved", "selfOrAdministrator", "signedByCurrent", "delegated", "direct", "postFrame"]
+
+[lean.CallerEvidence]
+namespace = "Wvn.CallerEvidence"
+audit = ["sameActor", "differentFootprints", "cannotRecover", "included", "revoker", "enrollment", "actorReservation", "issuerRevocation", "holderRevocation", "ancestorRevocation", "holderOnly", "ownerOmission", "runnerGrant"]
+
+[lean.CallerGrant]
+namespace = "Wvn.CallerGrant"
+audit = ["oneLive", "noQueueBypass", "solo", "withdrawalRoles", "withdrawalVerbs", "adjudicated", "roleAtCut", "exactInput", "principal", "ancestry", "live", "autonomous", "deterministic", "ownerConflict", "consolidationIsInternal", "authenticatedModule", "signedReads", "idempotencyBound"]
+
+[lean.ControlPrefix]
+namespace = "Wvn.ControlPrefix"
+audit = ["computed", "pre", "rotation", "authenticated", "oldKey", "newAdmin"]
+
+[lean.DelegatedGrant]
+namespace = "Wvn.DelegatedGrant"
+audit = ["committed", "embeddedKey", "opening", "aligned", "exactInput", "issuerKey", "signatureUse", "oneGrant", "readPermission"]
+
+[lean.DelegationCut]
+namespace = "Wvn.DelegationCut"
+audit = ["scopeBound", "inspect", "finiteEvidence", "atSplit", "exactAncestors", "child", "nested", "pathSubset", "rightsSubset", "allLinks", "agentOnly", "noImpersonation", "liveActors", "actorRevoked", "noRevoked", "noWidening", "dependencies", "cannotRevoke"]
+
+[lean.DistinctKeys]
+namespace = "Wvn.DistinctKeys"
+audit = ["idem"]
+
+[lean.EntityRing]
+namespace = "Wvn.EntityRing"
+audit = ["invariants", "active", "rotated", "unchanged", "retained", "continuity", "liveAfter"]
+
+[lean.GrantAncestry]
+namespace = "Wvn.GrantAncestry"
+audit = ["walkStep", "bounded", "cascade", "missingParent", "repoBound", "conflicts", "delegated", "parentEvidenceRequired"]
+
+[lean.GrantOrder]
+namespace = "Wvn.GrantOrder"
+audit = ["spot", "pathIff", "allPaths", "properIff", "retains", "distinctTokens", "redundant"]
+
+[lean.IdentityHistory]
+namespace = "Wvn.IdentityHistory"
+audit = ["applyOne", "accepted", "irrevocable", "observed", "arbitraryCuts", "neverAgain", "acrossRestart", "sameClaims", "coFramed", "compatible", "exact"]
+
+[lean.IdentityIndex]
+namespace = "Wvn.IdentityIndex"
+audit = ["exactInput", "exactOutput", "noRecycle", "birthInGroup", "loggedGrant", "cannotReEnroll", "addedAtMostOnce"]
+
+[lean.IdentityTokenGraph]
+namespace = "Wvn.IdentityTokenGraph"
+audit = ["roundtrip", "injective", "active", "disjoint", "onState"]
+
+[lean.IssuerPath]
+namespace = "Wvn.IssuerPath"
+audit = ["reach", "exact", "dependencies", "total", "fenced", "holderOnly"]
+
+[lean.PrincipalKeys]
+namespace = "Wvn.PrincipalKeys"
+audit = ["unpack", "stableIdentity", "authorized", "keyNeverReissued", "revocation", "historyPreserved", "nonempty", "lastAdmin", "everyPrefix", "individuallyAuthorized", "oneSignerTwoKeys", "threshold", "examples"]
+
+[lean.QueueKeys]
+namespace = "Wvn.QueueKeys"
+audit = ["consumed", "orderFree", "direct", "lineage", "roleRead", "reserved", "revocation"]
+
+[lean.RoleMatrix]
+namespace = "Wvn.RoleMatrix"
+audit = ["someRole", "action", "localRole", "blocksRevoke", "crossed"]
+
+[lean.RootAction]
+namespace = "Wvn.RootAction"
+audit = ["roundTrip", "inverse", "decoded", "qualified", "boundBytes", "revoked", "primary", "closed", "selfBound", "noIssuerSelf"]
+
+[lean.SlotAuthority]
+namespace = "Wvn.SlotAuthority"
+audit = ["roleDependency", "approvalReads", "noCoGrant", "issuerRead", "called"]
+
+[lean.Sponsor]
+namespace = "Wvn.Sponsor"
+audit = ["attribution", "ancestor", "signature", "provenance", "withdrawn", "independent"]
+
+[lean.WriterRevision]
+namespace = "Wvn.WriterRevision"
+audit = ["remembered", "checked", "internal", "adds", "preserved"]
+
+[tlc.IdentityTokenMachine]
+scope = "Two administrators, one key rotation, delayed command, runner retirement, missing parent, parent revocation, attenuated child grants and the issuer-owner conflict."
+states = 2800
+progress = ["Finish"]
+witnesses = ["NoHandover", "NoFenced", "NoOldKey", "NoIncomplete", "NoLate", "NoWider", "NoIssuerFence", "NoIssuerRace"]
+[tlc.IdentityTokenMachine.controls]
+CountKeys = "LiveAdmin"
+DropLast = "Rotation"
+ReplayRetired = "SignedCommand"
+AssumeRoot = "Cascade"
+LeafOnly = "Cascade"
+IgnoreRunner = "RetiredRunner"
+Widen = "Cascade"
+SkipOwner = "Cascade"
+[tlc.IdentityTokenMachine.projection]
+edges = 10440
+compared = 10440
+cases = 24382
+sha256 = "65a47366d53d3454ba6fa338f3cb5fac1f0ef692654fbce89ecddd7dc0c55e60"

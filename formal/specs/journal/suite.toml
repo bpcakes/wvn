@@ -1,0 +1,129 @@
+title = "Single-log admission, writer epochs, footprints and sequences"
+
+[lean.CheckedFrame]
+namespace = "Wvn.CheckedFrame"
+audit = ["checked", "sameAlgorithm", "allSlots", "observed", "fixedHeader", "injectiveKey", "snapshot", "anchored"]
+
+[lean.ClockAuthority]
+namespace = "Wvn.ClockAuthority"
+audit = ["atOrdinal", "voted", "distinct", "duplicate", "signedQuorum", "noBypass", "ordinary", "checkpoint", "joined"]
+
+[lean.ClockCut]
+namespace = "Wvn.ClockCut"
+audit = ["commit", "bounds", "ordinary", "downtime", "consecutive", "splitSuffix", "noRollback", "boundaries"]
+
+[lean.ControlAccess]
+namespace = "Wvn.ControlAccess"
+audit = ["selectPrimary", "enrolled", "rotated", "revoker", "rotateReserves", "assignReserves"]
+
+[lean.EntryMerkle]
+namespace = "Wvn.EntryMerkle"
+audit = ["observed", "repoInput", "privateSalt", "pairInput", "leafInput", "indexValue", "position", "parentInput", "chainInput", "sameRoot", "singleton", "odd", "completeLevel", "noMissing"]
+
+[lean.EpochOwner]
+namespace = "Wvn.EpochOwner"
+audit = ["winner", "miss", "oneDigest", "oneNode", "noCommit", "confirmed", "inherited", "suffix", "oneOwner"]
+
+[lean.FootprintWire]
+namespace = "Wvn.FootprintWire"
+audit = ["presentIff", "noMissing", "noAdded", "carriesAlgorithm"]
+
+[lean.FrameIndependence]
+namespace = "Wvn.FrameIndependence"
+audit = ["avoidsIff", "exclude", "wildcard", "branchScan", "pendingEffect", "linkedEffect", "separateRepos", "separatePasses", "symm", "admission", "pairConflict", "unchanged", "distinctCommute", "serializable", "guardsStable", "singleSnapshot", "sameFramePackRead", "sameFrameRevocation"]
+
+[lean.FrameSelectors]
+namespace = "Wvn.FrameSelectors"
+audit = ["noSiblingPass", "distinctEffects", "insertFenced", "independentAtCut", "oneExternalDispatch", "groupFence", "noConflict", "complete", "appendCut"]
+
+[lean.JobAccess]
+namespace = "Wvn.JobAccess"
+audit = ["offerRecorded", "closeCut", "settleConflict", "observedPass", "scanAtCut", "protectedScan", "latest", "onUse", "qualificationConflict", "origin", "recordedSettlement", "recordedReceipt", "dependency", "noCoRevoke", "sameAttempt"]
+
+[lean.LogAppenderGraph]
+namespace = "Wvn.LogAppenderGraph"
+audit = ["roundtrip", "injective", "observedStale", "equalFence", "pastDrain", "onState"]
+
+[lean.LogOrder]
+namespace = "Wvn.LogOrder"
+audit = ["stepIff", "onTip", "daily", "handover", "monotone", "collision", "oldWriterFenced", "cursorLength", "samePrefix"]
+
+[lean.LoggedRequest]
+namespace = "Wvn.LoggedRequest"
+audit = ["issued", "tag", "assigned", "supplied", "transport", "sequence", "landing", "effect"]
+
+[lean.ModuleReplay]
+namespace = "Wvn.ModuleReplay"
+audit = ["signed", "extracted", "openings", "leaf", "attribution", "reserves", "writer", "body", "actual", "protectedCell"]
+
+[lean.QueueDisclosure]
+namespace = "Wvn.QueueDisclosure"
+audit = ["remove", "single", "insert", "confined", "projected", "contribution", "slots", "batch", "sameSite"]
+
+[lean.QueueSequence]
+namespace = "Wvn.QueueSequence"
+audit = ["clash", "separated", "credentialFence", "selected", "enter", "edit", "lifecycle", "pop", "evict", "land", "preserve", "ordered"]
+
+[lean.ReadCut]
+namespace = "Wvn.ReadCut"
+audit = ["exactTip", "includesEarlier", "confirmed", "afterRevoke", "oldCannotAnswer", "equalTick", "equalLength", "correctedFloor", "inclusiveDrain", "strictBeforeClaim", "afterDrain", "refreshIncludesFloor", "fastAck", "sameObservation", "noCachedDecision"]
+
+[lean.ReadDecision]
+namespace = "Wvn.ReadDecision"
+audit = ["cached", "inlineRead", "refresh", "response", "inclusive", "linear", "postDrain", "uncertainty", "conservative", "providerDrain", "readerAndWriter", "tickBoundary"]
+
+[lean.ReadLease]
+namespace = "Wvn.ReadLease"
+audit = ["admission", "boundedAge", "minSeenFences", "halted", "mandatoryRefresh", "readAfterRevocation", "inclusiveBoundary", "lateHead", "currentPrefix", "noStalePrefix"]
+
+[lean.RepositoryAccess]
+namespace = "Wvn.RepositoryAccess"
+audit = ["readAtEveryPath", "outside", "writeIff", "deniedBelow", "rootGrantsAll", "rootDeniesAll", "parentTouch", "changedOnly", "preserve", "disjoint", "noForeignBytes", "distinctOrders"]
+
+[lean.RetryLookup]
+namespace = "Wvn.RetryLookup"
+audit = ["retry", "different", "replay", "otherScope", "original"]
+
+[lean.SequenceBridge]
+namespace = "Wvn.SequenceBridge"
+audit = ["runs", "lengths", "cursorAtEnd", "historyExact", "counted", "everyOccurrence", "effects", "exactEffects", "idemRetained", "noRetry", "resume"]
+
+[lean.SequenceFold]
+namespace = "Wvn.SequenceFold"
+audit = ["sameIdentity", "anotherRepo", "commit", "issued", "retained", "delta", "exactCount", "monotone", "fromEmpty", "effectsPermanent", "effectsLogged", "replayStable", "noSecondCommit", "increasing", "stopAtLimit", "conflictingActor", "conflictingSequence"]
+
+[lean.SequenceOrder]
+namespace = "Wvn.SequenceOrder"
+audit = ["sufficient", "filtered", "guardIndependent", "snapshot", "flatten", "linearization", "prefixOrdered", "checkpointValue", "bounded", "realTimeOrder", "consecutive", "exactHistory", "noReuse", "ithValue"]
+
+[lean.SequenceReplies]
+namespace = "Wvn.SequenceReplies"
+audit = ["atEnd", "inclusion", "atPosition", "projection", "recordSource", "fromEmptyView", "between", "committedOrder", "ordered", "uniquePoint", "realTime", "restoredReply", "durableLookup", "repeated", "overlap", "checkedCalls"]
+
+[lean.WorkAccess]
+namespace = "Wvn.WorkAccess"
+audit = ["projectedScan", "newBranchReads", "newBranchCut", "lineage", "retracting", "readsLineage", "releaseCut", "moduleActor", "onlyActor", "queuedWithdrawal", "allocation", "parentRead", "evictionWrites", "downstream"]
+
+[lean.WriterAuthority]
+namespace = "Wvn.WriterAuthority"
+audit = ["verified", "genesis", "prefixKey", "ordered"]
+
+[tlc.LogAppenderMachine]
+scope = "One writer handover and revocation, strict lease expiry at two five-second ticks, inclusive client floor, conservative acknowledgement after three ticks."
+states = 10516
+progress = ["Finish"]
+witnesses = ["NoStaleRead", "NoLateReject", "NoPriorOffer", "NoCollision", "NoGroup", "NoDrain", "NoEqualReject"]
+[tlc.LogAppenderMachine.controls]
+IgnoreEpoch = "SingleWriter"
+ShortClock = "ClockFence"
+Expired = "BoundedAge"
+IgnoreCursor = "ClientFence"
+SameFrame = "Disjoint"
+EarlyAck = "PostAck"
+StrictGreater = "ClientFence"
+AtBoundary = "BoundedAge"
+[tlc.LogAppenderMachine.projection]
+edges = 24942
+compared = 24942
+cases = 76696
+sha256 = "02557af7ffd067f9b52ee2ff48dc3919b5dee0eb74d4cf109789c29bc3693afa"

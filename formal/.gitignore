@@ -1,0 +1,8 @@
+# Local outputs from running Python, Lean or the TLA+ Toolbox by hand
+__pycache__/
+*.pyc
+*.ilean
+*.olean
+*.olean.private
+*.olean.server
+*.toolbox/

@@ -1,0 +1,82 @@
+title = "Pure folds, projections, failover and checkpoint replay"
+
+[lean.AdmissionView]
+namespace = "Wvn.AdmissionView"
+audit = ["measured", "joined", "checked", "endpoints", "initial", "bound", "preserved", "reached", "atPrefix", "recovery", "sameFrame"]
+
+[lean.AuthorizedView]
+namespace = "Wvn.AuthorizedView"
+audit = ["projected", "oneFrame", "writer", "rosterAt", "initial", "localStep", "reachable", "recovery", "samePrefix"]
+
+[lean.ExportAdmission]
+namespace = "Wvn.ExportAdmission"
+audit = ["prepared", "domain", "checked", "allFrames", "empty", "reachable", "exact", "throughout", "reopen"]
+
+[lean.FailoverCheckpointGraph]
+namespace = "Wvn.FailoverCheckpointGraph"
+audit = ["roundtrip", "injective", "certified", "suffix", "onState"]
+
+[lean.FiniteGraph]
+namespace = "Wvn.FiniteGraph"
+audit = ["same_iff", "step_iff", "compare_iff", "terminals", "agree", "reaches", "paths", "traces"]
+
+[lean.FrameProjection]
+namespace = "Wvn.FrameProjection"
+audit = ["isolated", "snapshotGuard", "shape", "other", "acceptedSlot", "projection", "complete", "noTag", "rejectRepeated"]
+
+[lean.KernelEvent]
+namespace = "Wvn.KernelEvent"
+audit = ["oneEpoch", "transitive", "stutters", "action", "canonicalEvent"]
+
+[lean.LogReplay]
+namespace = "Wvn.LogReplay"
+audit = ["failedSuffix", "append", "committedPrefixes", "isolatedFailure", "checkpoint", "fallback", "exactCursor", "repeatedCrash", "extended", "checkedRestoreExact", "wrongView", "noCapacity", "unpagedTwentyYears"]
+
+[lean.ProjectionCapacity]
+namespace = "Wvn.ProjectionCapacity"
+audit = ["member", "columns", "encodable", "each", "noSeal", "displacement", "cut", "failedCoordinate"]
+
+[lean.ProjectionGuard]
+namespace = "Wvn.ProjectionGuard"
+audit = ["redaction", "restart", "effect", "silent", "installed", "enabled", "path", "runtimePreserves", "reported", "unrelated", "appendEvents"]
+
+[lean.ProjectionProduct]
+namespace = "Wvn.ProjectionProduct"
+audit = ["bounded", "complete", "index", "between", "disjoint", "lossless", "changed", "appendLength", "history", "observed", "exactFrame", "boundBytes", "empty", "noGenesis", "domain", "completeFilter", "exactlyOneResult", "filterMatters", "newRepository"]
+
+[lean.QueueJournal]
+namespace = "Wvn.QueueJournal"
+audit = ["components", "branchCut", "train", "visibleRelease", "eviction", "sameFrame", "localObservation", "bundle", "prefixes", "restart", "highWater"]
+
+[lean.TraceSpec]
+namespace = "Wvn.TraceSpec"
+audit = ["names", "join", "split", "prefixSafety", "hiddenOnly", "actionOnly", "unchanged", "simulate", "reverse", "forward"]
+
+[lean.TrainReplay]
+namespace = "Wvn.TrainReplay"
+audit = ["frozen", "conflicts", "admission", "requiresRelease", "landing", "projection"]
+
+[lean.TrainSnapshot]
+namespace = "Wvn.TrainSnapshot"
+audit = ["localRead", "accepted", "signedCut", "selectHere", "selectElsewhere", "policy", "projected"]
+
+[lean.TrainView]
+namespace = "Wvn.TrainView"
+audit = ["sameHistory", "signed", "bundle", "history", "credentials", "decoded", "prefixes", "hidden", "branch", "live", "permit", "parent", "atCut", "hold", "prerequisite", "admission", "resume", "one", "compared", "accepted"]
+
+[tlc.FailoverCheckpointMachine]
+scope = "One semantic checkpoint or three fallback conditions, catalog scan preceding replay, a late append, optional purge and restart before claim."
+states = 124
+progress = ["Finish"]
+witnesses = ["NoRebuild", "NoFastStart", "NoBadViewFallback", "NoRace", "NoIncomplete"]
+[tlc.FailoverCheckpointMachine.controls]
+ByteOnly = "ExactFold"
+Damaged = "ExactFold"
+Skip = "ExactFold"
+StaleClaim = "NoLostTail"
+Premature = "Scanned"
+[tlc.FailoverCheckpointMachine.projection]
+edges = 270
+compared = 270
+cases = 844
+sha256 = "eec48fb7cde1d0fd85165d787041a11f3a00c51443ec1fdd00751c3df9fccf88"

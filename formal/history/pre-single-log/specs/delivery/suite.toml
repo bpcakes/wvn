@@ -1,0 +1,44 @@
+title = "Window reads, cache capacity and event delivery"
+
+[lean.CacheEpoch]
+namespace = "Wvn.CacheEpoch"
+audit = ["actual", "noRepeat", "calls", "arbitraryCalls", "tenth", "both", "readerMatters"]
+
+[lean.Capacity]
+namespace = "Wvn.Capacity"
+audit = ["remove", "needed", "admission", "swap", "twoViews", "lower", "finiteLimit"]
+
+[lean.Delivery]
+namespace = "Wvn.Delivery"
+audit = [
+    "count", "served", "once", "hydrationBound", "distinctRanges",
+    "contiguous", "reconnect", "visiblePages",
+]
+
+[lean.Lineage]
+namespace = "Wvn.Lineage"
+audit = [
+    "accepted", "forgotten", "lostRevision", "olderRequest", "page",
+    "oldCursor", "sameLength",
+]
+
+[lean.Windows]
+namespace = "Wvn.Windows"
+audit = [
+    "disjoint", "slotBound", "clipped", "lookup", "frame",
+    "planned", "cold", "beyondCap",
+]
+
+[tlc.Residency]
+scope = "One tail and eight window starts, two readers, a failure or cancellation, a repeated request and cooldown before clearing the epoch. Arbitrary request lists are covered in Lean."
+states = 469
+progress = ["Completes"]
+witnesses = ["NoCold", "NoTombstone", "NoCancel", "NoTailFailure"]
+invariants = ["TypedRanges"]
+[tlc.Residency.controls]
+RetryFailed = "CallBound"
+DropCancelled = "CallBound"
+ForgetTail = "CallBound"
+EarlyEvict = "ClearedSafely"
+SkipBackoff = "ClearedSafely"
+DuplicateFlight = "SingleFlight"

@@ -1,0 +1,434 @@
+title = "Shared service histories and cross-domain decisions"
+
+[lean.DecisionSafety]
+namespace = "Wvn.Decision"
+audit = ["landing"]
+
+[lean.RecoveryCut]
+namespace = "Wvn.RecoveryCut"
+audit = [
+    "complete", "staleScan", "drain", "barrier", "recovery",
+    "historicalClaim", "allocated", "staleReceipt", "bannedSigner", "oneRecord",
+    "oldCut", "signerLost", "fresh", "rerunAllowed", "laterLanding",
+]
+
+[lean.StorageSafety]
+namespace = "Wvn.Store"
+audit = [
+    "restoreSound", "init", "stepSound", "allHistories", "readable",
+    "manifestDurable", "restoresExactly", "olderRestoreKeepsOtherBackup",
+]
+
+[lean.StoreExample]
+namespace = "Wvn.Example"
+audit = ["saved", "submitted", "compacted", "readOld"]
+
+[lean.VerifiedCut]
+namespace = "Wvn.VerifiedCut"
+audit = ["material", "bothPolicies", "landing", "valid", "model", "exampleCut"]
+
+[lean.Reservation]
+namespace = "Wvn.Reservation"
+audit = [
+    "ordinary", "noCandidateWaiver", "unchangedFailure", "waiverBound", "humanWaiver",
+    "noSelf", "staleGeneration", "qualifiedReuse", "admitted", "restoredRejects",
+]
+
+[lean.LandingCommit]
+namespace = "Wvn.LandingCommit"
+audit = [
+    "occupied", "wonAtCheckedPrefix", "projected", "permanent", "noSecondDecision",
+    "afterAbort", "winningLanding", "revokedForever", "staleSigner", "exampleHeld",
+    "lateChoiceFails",
+]
+
+[lean.CutCoverage]
+namespace = "Wvn.CutCoverage"
+audit = [
+    "one", "replay", "retained", "receiptRetained", "releaseRetained",
+    "qualificationReplay", "settlementReplay", "missingMember", "supportedCut", "earlierMember",
+]
+
+[lean.Service]
+namespace = "Wvn.Service"
+audit = [
+    "init", "sessionUpdate", "commitUpdate", "tipUpdate", "background",
+    "deriveCut", "preserve", "always", "branchReadable", "landSafe",
+    "appendOnly",
+]
+
+[lean.Continuity]
+namespace = "Wvn.Continuity"
+audit = [
+    "advance", "continuous", "replay", "active", "filtered",
+    "stateless", "noReopen",
+]
+
+[lean.DecisionExample]
+namespace = "Wvn.Witness"
+audit = [
+    "firstRead", "secondRead", "evidence", "distinct", "allowed",
+    "linked", "success",
+]
+
+[lean.ServiceExample]
+namespace = "Wvn.ServiceExample"
+audit = [
+    "firstStage", "initialBranch", "reuse", "submitted", "advanced",
+]
+
+[lean.ShardedReplay]
+namespace = "Wvn.ShardedReplay"
+audit = [
+    "dispatchAt", "settleAt", "decisionAt", "laterFrame", "sameFrameOpen",
+    "splitFrame", "vectorCut", "newRepository", "projected", "unrelated",
+    "delayedWriter", "afterBarrier", "beforeBarrier", "references", "noForeign",
+    "oldAgreement", "nextControl",
+]
+
+[lean.JournalProjection]
+namespace = "Wvn.JournalProjection"
+audit = [
+    "suffix", "cut", "remoteTipSkips", "invertTogether", "abortNeutral",
+    "monotoneCeiling", "restoredTime", "dispatchRestored", "settleOther", "settleEarly",
+    "neverPreclosed", "settleLater", "exactOrigin", "bootstrap", "recoveredClaim",
+    "forcedRelease", "staleForce", "tokenStaysRevoked", "allocationStable", "rollbackAuthority",
+    "revocation", "revokedSponsor", "retainedParity", "replaceCovers", "releaseHistory",
+    "vaultHistory", "artifactGap", "irreversible",
+]
+
+[lean.BonsaiCommit]
+namespace = "Wvn.BonsaiCommit"
+audit = [
+    "sameSession", "originalOwner", "reserves", "rejectsMissingTree", "rightsAtCommit",
+    "sources", "deniedAtCommit", "noFencedPack", "prior", "publish",
+    "transfer",
+]
+
+[lean.BonsaiExample]
+namespace = "Wvn.BonsaiExample"
+audit = [
+    "stage", "initialHistory", "now", "covered", "pending",
+    "edits", "ready", "treeOnly",
+]
+
+[lean.LandingFrame]
+namespace = "Wvn.LandingFrame"
+audit = [
+    "distinct", "unchanged", "trans", "sibling", "siblings",
+    "split", "atomic", "noSiblingWrite", "protects", "winning",
+    "projectedWindow", "lost", "collisionRevoke", "revalidatedSigner",
+]
+
+[lean.WindowExample]
+namespace = "Wvn.WindowExample"
+audit = [
+    "eligible", "admitted", "valid", "declared", "reads",
+    "projected", "delayedFreshness", "capturedConsumer", "revocationWins",
+]
+
+[lean.DeliveryExample]
+namespace = "Wvn.DeliveryExample"
+audit = [
+    "members", "built", "retained", "verified", "missing",
+    "located", "promote", "retainedSettlement", "retainedScope", "custodyChain",
+    "allPins", "advance", "dispatched", "applying", "stopped",
+    "restored", "appliedOnce", "halted", "retryable", "repeatedRetry",
+    "haltedCut", "awaiting", "rollout", "resume",
+]
+
+[lean.PinnedArtifacts]
+namespace = "Wvn.PinnedArtifacts"
+audit = [
+    "activeMember", "missingPack", "located", "releaseRestored", "qualificationRestored",
+    "dictionaryRestored",
+]
+
+[lean.FailureDecision]
+namespace = "Wvn.FailureDecision"
+audit = [
+    "confirmed", "staleTip", "changedHead", "lateReport", "changeRequiresQueue",
+    "onlyParent", "prefixSource", "baseChecked", "attributed", "atomicStack",
+    "fewer", "signedAttempt", "confirmedExample", "stackExample", "requeued",
+    "sameAdmission", "lateNoEffect", "corresponds", "sameHeadExample", "rowOK",
+    "compiled", "signedFields", "differentFields", "oldAfterRestore",
+]
+
+[lean.JobRecords]
+namespace = "Wvn.JobRecords"
+audit = [
+    "deployOnly", "exactTarget", "stepName", "required", "consumed",
+    "selfContained", "transitive", "noInheritedShortcut", "replayGuard", "boundExample",
+    "pairExample", "dependencyExample", "settledGap",
+]
+
+[lean.EffectSettlement]
+namespace = "Wvn.EffectSettlement"
+audit = [
+    "untracked", "indistinguishable", "pendingAfterSettlement", "cut", "consumedIff",
+    "persists", "noBlindRetry", "stillPending",
+]
+
+[lean.TargetLedger]
+namespace = "Wvn.TargetLedger"
+audit = [
+    "dispatch", "cut", "failClosed", "settlement", "independent",
+    "resolution", "newer", "halt", "requiresReview", "retryProof",
+    "noEarly", "supersedes", "fresh", "dispatchShape", "differentAttempt",
+    "mixedExample",
+]
+
+[lean.PhysicalClosure]
+namespace = "Wvn.PhysicalClosure"
+audit = [
+    "selfContained", "physical", "exactMembers",
+]
+
+[lean.JobKinds]
+namespace = "Wvn.JobKinds"
+audit = [
+    "terminalExact", "recoveryExact", "unknown", "terminalSum", "recoverySum",
+]
+
+[lean.TraceSpec]
+namespace = "Wvn.TraceSpec"
+audit = [
+    "names", "join", "split", "prefixSafety", "hiddenOnly",
+    "actionOnly", "unchanged", "simulate", "reverse", "forward",
+]
+
+[lean.EffectJournal]
+namespace = "Wvn.EffectJournal"
+audit = [
+    "initial", "wrote", "started", "onIssue", "onDecision",
+    "preserve", "replayConsistent", "sticky", "lower", "decision",
+    "localOnly", "afterSettlement", "halted", "noEarly", "resultAtCut",
+    "usableStep", "service", "resume", "usedOnce",
+]
+
+[lean.EffectExample]
+namespace = "Wvn.EffectExample"
+audit = [
+    "initialTable", "pending", "checked", "review", "rolloutLog",
+    "heldLog", "retryLog", "rolloutCut", "heldCut", "renewedCut",
+]
+
+[lean.LandingRetry]
+namespace = "Wvn.LandingRetry"
+audit = [
+    "cursor", "exactFrame", "exactAbort", "collision", "failed",
+    "canceled", "staleOffer", "replacement", "revalidated", "finite",
+]
+
+[lean.LandingTable]
+namespace = "Wvn.LandingTable"
+audit = [
+    "symm", "swap", "admit", "frozenElsewhere", "sameOwner",
+    "safeWrite", "other", "unchanged", "rebindOwner", "clear",
+    "rescanOnly", "preserved",
+]
+
+[lean.FailureProjection]
+namespace = "Wvn.FailureProjection"
+audit = ["ignored", "exact", "once", "noEvents", "actual", "total", "witnesses"]
+
+[lean.OrdinalOffer]
+namespace = "Wvn.OrdinalOffer"
+audit = [
+    "win", "lost", "refuse", "changed", "unchanged",
+    "allOffers", "survives", "projected", "physical", "rebindLoss",
+    "endpoints",
+]
+
+[lean.LandingWorker]
+namespace = "Wvn.LandingWorker"
+audit = [
+    "offer", "waitUntil", "timeout", "stale", "missingProjection",
+    "blocked", "occupied", "retryExact", "stop", "agreement",
+    "conflict", "projectedBeforePut", "activeOnly", "deadline", "finite",
+]
+
+[lean.WorkerWindow]
+namespace = "Wvn.WorkerWindow"
+audit = ["issueAdmitted", "earlier", "checks", "l1", "l2", "incident"]
+
+[lean.LandingEdge]
+namespace = "Wvn.LandingEdge"
+audit = ["beforePut", "timely", "clearPaths"]
+
+[lean.LandingAlpha]
+namespace = "Wvn.LandingAlpha"
+audit = [
+    "tip", "result", "commutes", "outside", "retained",
+    "staleView", "progress", "paths", "reverse", "forward",
+]
+
+[lean.ProjectionLimits]
+namespace = "Wvn.ProjectionLimits"
+audit = [
+    "exhaustive", "agreement", "ignored", "namedStutter", "incompatibility",
+    "heartbeat", "determined", "missing", "delta", "stale",
+    "batch", "restoreBoundary",
+]
+
+[lean.AttemptProof]
+namespace = "Wvn.AttemptProof"
+audit = [
+    "preserves", "concrete", "signedEffect", "wrongField", "ignored",
+    "atomic", "sameExecution", "simultaneous", "incompleteGuard", "vetoPriority",
+]
+
+[lean.GrantBinding]
+namespace = "Wvn.GrantBinding"
+audit = [
+    "recheck", "freshView", "grantOnly", "indistinguishable", "cannotReconstruct",
+    "exactExpiry", "persisted", "durableRecheck", "activeGrant",
+]
+
+[lean.AtomicLanding]
+namespace = "Wvn.AtomicLanding"
+audit = [
+    "project", "clear", "durable", "onlyClear", "crashImpossible",
+    "noOneStep", "noEvent", "forward", "reverse", "splice",
+    "exposed",
+]
+
+[lean.LandedHeader]
+namespace = "Wvn.LandedHeader"
+audit = ["binding", "consistent", "all", "lossless"]
+
+[lean.PrefixProjection]
+namespace = "Wvn.PrefixProjection"
+audit = ["changes", "exact", "smaller", "noRegister", "restoreRegister"]
+
+[lean.FiniteGraph]
+namespace = "Wvn.FiniteGraph"
+audit = [
+    "same_iff", "step_iff", "compare_iff", "terminals", "agree",
+    "reaches", "paths", "traces",
+]
+
+[lean.SweepGraph]
+namespace = "Wvn.SweepGraph"
+audit = ["boolRound", "roundtrip", "exact"]
+
+[lean.JobEntryWire]
+namespace = "Wvn.JobEntryWire"
+audit = [
+    "effectExactly", "needsPins", "neverFailedPins", "distinctPacks", "started",
+    "sharedCore", "exactOrigin",
+]
+
+[lean.RpcWire]
+namespace = "Wvn.RpcWire"
+audit = ["dispatch", "request", "localOrigin", "position"]
+
+[lean.DeliveryHistory]
+namespace = "Wvn.DeliveryHistory"
+audit = ["historical", "enrolled", "linked", "noOrder"]
+
+[lean.ConsumerCut]
+namespace = "Wvn.ConsumerCut"
+audit = ["tip", "lossless", "orderedKeys", "unique", "mismatch", "stale", "sameDecision"]
+
+[lean.Resample]
+namespace = "Wvn.Resample"
+audit = ["exact", "replaced", "staleTip"]
+
+[lean.KernelTraceWire]
+namespace = "Wvn.KernelTraceWire"
+audit = [
+    "reasonRange", "allReasons", "action", "stutter", "append",
+    "recover", "noRollback", "preserves", "compose", "restart",
+    "accounted", "advances", "emittedOnce", "resetEmpty", "endpoints",
+]
+
+[lean.LineageGraph]
+namespace = "Wvn.LineageGraph"
+audit = ["roundtrip", "reset", "onState"]
+
+[lean.RepoEvent]
+namespace = "Wvn.RepoEvent"
+audit = ["decoded"]
+
+[lean.ExampleControl]
+namespace = "Wvn.ExampleControl"
+audit = ["command", "authority", "matching"]
+
+[lean.ExampleLanding]
+namespace = "Wvn.ExampleLanding"
+audit = ["reviewed", "allEleven", "qualifies"]
+
+[lean.ExampleQueue]
+namespace = "Wvn.ExampleQueue"
+audit = ["noReuse", "distinct"]
+
+[lean.ExampleReplay]
+namespace = "Wvn.ExampleReplay"
+audit = ["retained", "chain", "combined"]
+
+[tlc.Lifecycle]
+scope = "Online append-only L0 and L2, one stateless have_check, one SeedPack, a concurrent publication, private staging, one crash and lost reply."
+states = 288
+progress = ["Finishes"]
+witnesses = ["NoHit", "NoBlocked", "NoRetry", "NoEarlySeed", "NoLateSeed", "NoMissing"]
+invariants = ["Online", "Atomic"]
+[tlc.Lifecycle.controls]
+RetireL0 = "Online"
+ScopeLeak = "Effective"
+WrongBase = "Local"
+NoVerification = "Verified"
+OmitTree = "Closure"
+ReplyEarly = "Durable"
+ForgetOnCrash = "Online"
+SeedOnly = "Cold"
+ActiveScrub = "Physical"
+
+[tlc.Storage]
+scope = "Post-cut window, optional Release with separate internal Pack and dictionary, optional offline replacement, retained cut fallback and unresolved delete. The safe variant journals the full Release Pack delta."
+states = 432
+progress = ["Finishes"]
+witnesses = ["NoInternal", "NoReplacement", "NoExternal", "NoBlocked", "NoCorruption", "NoFallback"]
+invariants = ["CutCoverage", "ReleaseCoverage"]
+[tlc.Storage.controls]
+IdsOnly = "ReleaseCoverage"
+ForgetCut = "CutCoverage"
+DropLanding = "LandingCoverage"
+IgnoreFence = "NoDeletion"
+SkipClosure = "Verified"
+LosePin = "Protected"
+
+[tlc.ArtifactReplay]
+scope = "Four possible cuts, three pinned records, six Pack keys including a shared dictionary, six validation outcomes and one interrupted restore."
+states = 163
+progress = ["Terminates"]
+witnesses = ["NoAllNew", "NoPartial", "NoCurrent", "NoMissing", "NoDictionary", "NoLate"]
+invariants = ["Complete"]
+[tlc.ArtifactReplay.controls]
+DropSettlement = "Mapped"
+OmitParity = "Mapped"
+IdsOnly = "Mapped"
+Shallow = "Mapped"
+KeepCursor = "Mapped"
+NoReceiptPin = "Pinned"
+NoReleasePin = "Pinned"
+TrustList = "FilePresent"
+DepthOne = "DepthZero"
+ForeignKey = "SameRepo"
+IgnoreDelete = "Clear"
+TrustIndex = "Authentic"
+
+[tlc.TraceLineage]
+scope = "Two atomic Landings and one lineage reset to a shorter, equal or longer outbox"
+states = 672
+progress = ["Finish"]
+witnesses = ["NoShorter","NoEqual","NoLonger","NoZero"]
+projection = { edges = 560, compared = 560, cases = 4146, sha256 = "16f39d1bd24f0632f4bc645df425f49611e4a98e24b14f5b7500b941446ecc48" }
+invariants = ["Total"]
+[tlc.TraceLineage.controls]
+OldMark = "Baseline"
+Stale = "Lineage"
+OldDrop = "ResetSilent"
+Duplicate = "ClearSilent"
+Suppressed = "Projected"
+Reemit = "Projected"

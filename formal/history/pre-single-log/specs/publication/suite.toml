@@ -1,0 +1,91 @@
+title = "Upload sessions, publication, retries and group commit"
+
+[lean.Publication]
+namespace = "Wvn.Publication"
+audit = [
+    "retryFirst", "fresh", "stable", "forever", "mutation",
+    "atomic", "serial", "atMostOnce",
+]
+
+[lean.PublicationSafety]
+namespace = "Wvn.Joint"
+audit = ["deriveClosure", "joint", "recordedReadable"]
+
+[lean.Savepoints]
+namespace = "Wvn.Savepoints"
+audit = [
+    "serial", "rejected", "siblings", "rollbackTo", "linearReply",
+    "allPrefixes", "durable", "delayedCommit",
+]
+
+[lean.Sessions]
+namespace = "Wvn.Session"
+audit = ["fits", "consumed", "wrongOwner", "expired", "consumptionFinal", "bounded"]
+
+[lean.Install]
+namespace = "Wvn.Install"
+audit = [
+    "isolated", "moves", "swapStep", "submitStep", "seedStep",
+    "seedPreserves",
+]
+
+[lean.UploadCommit]
+namespace = "Wvn.UploadCommit"
+audit = [
+    "admitted", "noStaleKey", "noOmission", "missingTree", "refreshed",
+    "noRevival", "renewAll", "sameTime", "unchanged", "shorter",
+    "accepted", "sameRows", "refusesExpired", "refusesGap", "absoluteLimit",
+]
+
+[lean.Batch]
+namespace = "Wvn.Batch"
+audit = [
+    "noLockedIO", "serialDurability", "durableReply", "limits", "boundary",
+    "submitted", "batchBound", "artifactCap",
+]
+
+[tlc.PendingOwner]
+scope = "One Upload session and a distinct non-expiring plan sharing a numeric ID. DataPack and derived TreePack, loss of a row, unchanged and extended renewal before or at expiry, 1800 s cap and orphan scrub."
+states = 113
+progress = ["Settles"]
+witnesses = ["NoEqual", "NoRenewed", "NoGap", "NoExpired", "NoClean", "NoInitial", "NoCollision"]
+invariants = ["Disjoint", "LiveAtUse", "Coupled"]
+[tlc.PendingOwner.controls]
+Shorter = "Monotone"
+SessionOnly = "Coupled"
+StaleOwner = "NoRevival"
+Sliding = "Bounded"
+PlanIdOnly = "PlanProtected"
+DataOnly = "TreeCustody"
+MissingRow = "LiveAtUse"
+IgnoreExpiry = "Deadline"
+ExactDay = "OldEnough"
+CrossFence = "Disjoint"
+
+[tlc.WriteActor]
+scope = "Two preflight misses for one key, matching or conflicting hashes, private group state, durable WAL, crash and replay."
+states = 116
+progress = ["Responds"]
+witnesses = ["NoGroup", "NoReplay", "NoConflict"]
+[tlc.WriteActor.controls]
+ReplyEarly = "DurableReply"
+PreflightOnly = "OneEvent"
+DropEvent = "OneEvent"
+IgnoreDigest = "SecondCorrect"
+SessionFirst = "SecondCorrect"
+
+[tlc.TreeStage]
+scope = "Tree-only and two-Pack publication, a supplied or reused file, Conflict side or LFS pointer, source revocation, key expiry and deletion fences."
+states = 276
+progress = ["Completes"]
+witnesses = ["NoTreeOnly", "NoSupplied", "NoPointer", "NoRevoked", "NoLapsed", "NoDeny"]
+[tlc.TreeStage.controls]
+DataOnly = "BeforePut"
+IgnoreDeleting = "Fenced"
+MissingRow = "Custody"
+NoRecheck = "Readable"
+SkipPointer = "Readable"
+SkipSide = "Readable"
+ActiveOnly = "Readable"
+CrossRepo = "Readable"
+Unpublished = "Readable"

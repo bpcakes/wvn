@@ -1,0 +1,89 @@
+title = "Release history, promotion and two-level bisection"
+
+[lean.BisectClosure]
+namespace = "Wvn.BisectClosure"
+audit = ["passing", "failing", "unresolved", "noPolicyGap", "allSame", "exact", "adjacent", "ambiguous", "resolvable"]
+
+[lean.BisectPath]
+namespace = "Wvn.BisectPath"
+audit = ["unrelated", "firstLink", "tipAt", "positions", "tips"]
+
+[lean.BisectResolution]
+namespace = "Wvn.BisectResolution"
+audit = ["succeeded", "rejected", "failureProof", "atIndex", "validated", "exact", "determinate"]
+
+[lean.BisectWire]
+namespace = "Wvn.BisectWire"
+audit = ["decoded", "bound", "authorized", "automatic", "wide"]
+
+[lean.PolicyBisect]
+namespace = "Wvn.PolicyBisect"
+audit = ["action", "noPolicyGap", "decision", "unknown", "examples"]
+
+[lean.ProbeSchedule]
+namespace = "Wvn.ProbeSchedule"
+audit = ["limits", "indeterminate", "fits", "inside", "unknown"]
+
+[lean.Regression]
+namespace = "Wvn.Regression"
+audit = ["twoLevels", "determinate", "skip", "ambiguous", "noAutomaticBoundary", "expandBlock", "uncertainRange", "adjacentOnly", "indeterminateReport", "preserves", "originalInterval", "actualBoundary", "skippedInterior", "exactInterior"]
+
+[lean.Release]
+namespace = "Wvn.Release"
+audit = ["delegated", "published", "effectivePolicy", "atOrdinal", "decided", "transition", "immutable", "notTwice", "paired"]
+
+[lean.ReleaseBisectGraph]
+namespace = "Wvn.ReleaseBisectGraph"
+audit = ["roundtrip", "injective", "unknown", "onState"]
+
+[lean.ReleaseEvidence]
+namespace = "Wvn.ReleaseEvidence"
+audit = ["anchored", "selfContained", "physical"]
+
+[lean.ReleaseHistory]
+namespace = "Wvn.ReleaseHistory"
+audit = ["aligned", "allRequired", "concreteFailure", "empty", "explicit", "onlyOnce", "preserved", "immutable", "noImplicit"]
+
+[lean.ReleaseLineage]
+namespace = "Wvn.ReleaseLineage"
+audit = ["inclusive", "overlong", "eligibility", "advanced", "withdrawn", "fork", "foreign", "recorded", "trace", "witness"]
+
+[lean.ReleasePrefix]
+namespace = "Wvn.ReleasePrefix"
+audit = ["unique", "atBoth", "bound", "provenance"]
+
+[lean.ReleasePromotion]
+namespace = "Wvn.ReleasePromotion"
+audit = ["onlyPass", "noneIff", "checked", "onlyFailure"]
+
+[lean.ReleasePublication]
+namespace = "Wvn.ReleasePublication"
+audit = ["artifact", "contained", "anchored"]
+
+[lean.ReleaseResources]
+namespace = "Wvn.ReleaseResources"
+audit = ["isolation", "backed", "atPin", "durable"]
+
+[lean.SearchDecision]
+namespace = "Wvn.SearchDecision"
+audit = ["boundary", "late", "eviction", "endpoints", "actual", "onlyAdjacent", "noAuto"]
+
+[tlc.ReleaseBisectMachine]
+scope = "Two sequence issues, a nonempty release check list with aligned receipts and relevant failures, explicit verdict, permanent effect, two batches of two, unknown midpoint and one restart."
+states = 348
+progress = ["Finish"]
+witnesses = ["NoVerified", "NoFirst", "NoLast", "NoAmbiguous", "NoChanged", "NoResolved"]
+invariants = ["Bracket"]
+[tlc.ReleaseBisectMachine.controls]
+Reuse = "InOrder"
+Implicit = "Explicit"
+ForgetEffect = "Permanent"
+Guess = "Adjacent"
+PolicyChange = "UnchangedPolicy"
+WrongReceipts = "Aligned"
+WrongFailures = "Relevant"
+[tlc.ReleaseBisectMachine.projection]
+edges = 662
+compared = 662
+cases = 2212
+sha256 = "a0d36ecfcfdaaecd8d05190b8efe687de6e3f5adfeb028d7014c36ddf4002c4f"

@@ -1,0 +1,37 @@
+title = "Journal and evidence records, deterministic encoding and field validation"
+
+[lean.CompanionRecords]
+namespace = "Wvn.CompanionRecords"
+audit = ["checked", "policyBounds", "filterLimit", "metaBounds", "submitLength", "requestLength", "typedPurge"]
+
+[lean.CoreRevision]
+namespace = "Wvn.CoreRevision"
+audit = ["canonicalPaths", "fileChangeBounds", "parentBound", "intentRequired", "pagesBound", "compact", "exactSlice"]
+
+[lean.DeleteRecords]
+namespace = "Wvn.DeleteRecords"
+audit = ["roundTrip", "injective", "authentic", "authorized", "exact", "issue", "packBinding"]
+
+[lean.EntryLinks]
+namespace = "Wvn.EntryLinks"
+audit = ["sameLabel", "dispatchScope", "externalRequired", "pendingNotForeign", "everyRef", "signedLabel", "runnerGrant", "globalAdminOnly", "globalEmpty", "onlyPassed", "canonicalVote", "everyVote", "approvalBinding", "packBinding", "eachWindow"]
+
+[lean.LargeRecords]
+namespace = "Wvn.LargeRecords"
+audit = ["ceiling"]
+
+[lean.LogSchemas]
+namespace = "Wvn.LogSchemas"
+audit = ["referenceShape", "outer", "decodedEnvelope", "frameLimit", "clockAlone", "decodedParts", "exactHeader", "entryIff", "unknown", "missingReleaseTag", "sequence", "controlBinding", "queueBody", "publishedCount", "singletonCheck", "codeCount"]
+
+[lean.SequenceWire]
+namespace = "Wvn.SequenceWire"
+audit = ["readPaths", "readOpenings", "readTokens", "callerInverse", "noAutonomy", "readKey", "readMaybeKey", "readMaybeText", "leftInverse", "injective", "exactInput", "accepts", "uniqueBytes", "issuedBounds", "requestAlgorithm", "alignedEffect"]
+
+[lean.SignedRecords]
+namespace = "Wvn.SignedRecords"
+audit = ["ruleSet", "strictRepos", "neverStarted", "loggedTombstone", "proseLinked", "leaseRequired", "acceptedMap", "drivers", "tupleSize", "shape", "variantIff", "embeddedExact", "catalogWidth", "leaseWidth", "targetLength", "receiptLength", "claimsLength", "approvalWidth", "distinctClaims", "failureLength", "mappedLength", "noAncestorReuse"]
+
+[lean.StrictFields]
+namespace = "Wvn.StrictFields"
+audit = ["scalar", "label", "utf8", "above", "enrolled", "oldExit"]

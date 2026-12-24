@@ -1,0 +1,53 @@
+title = "Executable differential oracle and canonical test transport"
+
+[lean.OracleCbor]
+namespace = "Wvn.OracleCbor"
+audit = [
+    "canonical", "unique", "tooLarge",
+]
+
+[lean.OracleArgs]
+namespace = "Wvn.OracleArgs"
+audit = [
+    "subjectTags", "controlSeparate", "optionalZero", "rejectFlags", "rejectedVersion",
+    "resultTags",
+]
+
+[lean.Oracle]
+namespace = "Wvn.Oracle"
+audit = ["selectors", "transport", "badBytes", "badSchema"]
+
+[lean.ProtocolArgs]
+namespace = "Wvn.ProtocolArgs"
+audit = [
+    "selectorView", "noAlias", "allSelectors", "pairView", "allPairsDecoded",
+    "isolationExact", "noRootAlias", "bootDropsOwner", "noInitialReply",
+]
+
+[lean.LandingArgs]
+namespace = "Wvn.LandingArgs"
+audit = ["phaseRound", "cellRound", "roundtrip", "tags", "accepts", "faithful"]
+
+[lean.AttemptArgs]
+namespace = "Wvn.AttemptArgs"
+audit = ["boundEqual", "corrupt", "blocked"]
+
+[lean.FrameArgs]
+namespace = "Wvn.FrameArgs"
+audit = ["accepted", "missingAuth"]
+
+[lean.ProjectionArgs]
+namespace = "Wvn.ProjectionArgs"
+audit = ["canonical", "unspecified"]
+
+[lean.DeliveryArgs]
+namespace = "Wvn.DeliveryArgs"
+audit = ["recognized", "later"]
+
+[lean.OfflineArgs]
+namespace = "Wvn.OfflineArgs"
+audit = ["lanes"]
+
+[lean.CatalogArgs]
+namespace = "Wvn.CatalogArgs"
+audit = ["requested", "opened", "limits"]

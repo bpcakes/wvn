@@ -1,0 +1,126 @@
+title = "Pack retirement, redaction, archive directories and deletion"
+
+[lean.ArchiveDirectory]
+namespace = "Wvn.ArchiveDirectory"
+audit = ["exactMember", "recorded", "observed", "resolves", "witness", "noSibling", "sameRead", "extended", "issued", "disjoint", "originalRead"]
+
+[lean.ArchiveLedger]
+namespace = "Wvn.ArchiveLedger"
+audit = ["commit", "storedAfter", "allStored", "inventory", "arbitrary", "atAddress", "anchored", "forever", "restore", "erasedRole", "survives"]
+
+[lean.ArchiveProvenance]
+namespace = "Wvn.ArchiveProvenance"
+audit = ["origin", "modifies", "retained", "history", "verified", "noSibling", "twoRewrites"]
+
+[lean.ArchiveReplay]
+namespace = "Wvn.ArchiveReplay"
+audit = ["bound", "output", "indexes", "preservesKeys"]
+
+[lean.CatalogEpoch]
+namespace = "Wvn.CatalogEpoch"
+audit = ["physical", "separated", "atomic", "bound", "exact", "enough", "replay", "excludesPrior", "afterCut"]
+
+[lean.DeleteAuthority]
+namespace = "Wvn.DeleteAuthority"
+audit = ["extracted", "localSeparation", "separateIncarnation", "timeOrder", "doneBinding", "retrySafe", "fresh", "delayedAfterNewPut", "reuseLoss"]
+
+[lean.DeleteCut]
+namespace = "Wvn.DeleteCut"
+audit = ["beginSafe", "invariant", "arbitrary", "removal", "stable", "protectedForever", "noPending", "lostResponse", "latePut", "lateWin", "leaseGap"]
+
+[lean.DeleteFence]
+namespace = "Wvn.DeleteFence"
+audit = ["tied", "safe", "drained", "anotherEpoch", "nextSerial", "exactDrain", "sparse"]
+
+[lean.DeleteLedger]
+namespace = "Wvn.DeleteLedger"
+audit = ["refinement", "maps", "alwaysSafe", "drained", "receipt", "afterCrash", "outside", "recover", "doneStable"]
+
+[lean.ErasureReplay]
+namespace = "Wvn.ErasureReplay"
+audit = ["pendingIff", "retained", "erased", "preservation", "recovery", "acknowledged", "lostCheckpoint", "absentIsNotErased", "trustedLookup", "retiredReference"]
+
+[lean.HistoricalLookup]
+namespace = "Wvn.HistoricalLookup"
+audit = ["absent", "monotone", "newErasure", "carried", "history", "provenance", "erasure", "present", "recover", "exact"]
+
+[lean.OrphanAdmission]
+namespace = "Wvn.OrphanAdmission"
+audit = ["boundary", "session", "provider", "noCommit", "boundedAppend", "elapsedCases", "unresolved"]
+
+[lean.PackAttempts]
+namespace = "Wvn.PackAttempts"
+audit = ["consumed", "preserve", "arbitrary", "noRetry", "allDistinct", "claim", "exhaustion"]
+
+[lean.PackLifecycle]
+namespace = "Wvn.PackLifecycle"
+audit = ["strictAge", "sessionExclusive", "expiredForever", "registered", "providerAfterIntent", "orphanFence", "readerFence", "deletingNoPublish", "noRevival", "retryAfterCrash", "noIdle", "boundaries", "staleView"]
+
+[lean.PackRedactionGraph]
+namespace = "Wvn.PackRedactionGraph"
+audit = ["roundtrip", "injective", "sameDigest", "onState"]
+
+[lean.PolicyArchive]
+namespace = "Wvn.PolicyArchive"
+audit = ["member", "protectedAt", "stillLive", "structural", "bothCopies"]
+
+[lean.PurgeCycle]
+namespace = "Wvn.PurgeCycle"
+audit = ["safe", "coverage", "terminalOnly", "receipt", "terminal", "interrupted"]
+
+[lean.PurgeInventory]
+namespace = "Wvn.PurgeInventory"
+audit = ["initialSafe", "projected", "single", "progress", "clean", "finalStage", "noRefill", "recover", "interruption", "beforeFirst"]
+
+[lean.PurgeRecovery]
+namespace = "Wvn.PurgeRecovery"
+audit = ["includes", "reader", "advance", "durable", "confirmed", "completion", "interrupted", "acknowledged", "restartBoundary"]
+
+[lean.PurgeScope]
+namespace = "Wvn.PurgeScope"
+audit = ["historical", "repeated", "current", "inventory", "oldDb", "onDisk", "pack"]
+
+[lean.RecoveredIndex]
+namespace = "Wvn.RecoveredIndex"
+audit = ["header", "projected", "verified", "certified", "layout", "historical", "roleAtCut"]
+
+[lean.RedactionAuthority]
+namespace = "Wvn.RedactionAuthority"
+audit = ["guards", "preflight", "dataOnly", "twoDistinct", "afterCommit", "noLiveCopy", "survives", "gone", "rejectedEvidence", "roleSeparation"]
+
+[lean.RedactionClosure]
+namespace = "Wvn.RedactionClosure"
+audit = ["authenticated", "descends", "noResidue", "survivor", "mustRetire", "sameRole", "post", "monotone", "revokesAll", "rewrite", "sharedDictionary", "missingReceipt"]
+
+[lean.RetiredIndex]
+namespace = "Wvn.RetiredIndex"
+audit = ["certified", "exactPairs", "verified", "labelIff", "payloadFree"]
+
+[lean.TargetNames]
+namespace = "Wvn.TargetNames"
+audit = ["digit", "digits", "parseDecimal", "asText", "recover", "removeLeft", "removeRight", "noSlash", "splitRepo", "pack", "marked", "distinct"]
+
+[lean.WireCapacity]
+namespace = "Wvn.WireCapacity"
+audit = ["enforceBeforeAppend", "command", "overCommand", "textMono", "rowMax", "layout", "commandBound", "estimate", "frameRoom", "directory", "smallDirectory", "repeatedSource", "limitAt"]
+
+[tlc.PackRedactionMachine]
+scope = "One single-attempt object PUT, an earlier unresolved registration, explicit tip observation, age, reader pin, role-preserving redaction, two purge obligations and restart."
+states = 234
+progress = ["Finish"]
+witnesses = ["NoOrphan", "NoResume", "NoPurged", "NoReader", "NoOldOffer", "NoLateWin", "NoTimedOut"]
+[tlc.PackRedactionMachine.controls]
+DigestOnly = "Survival"
+TooEarly = "OldEnough"
+IgnorePin = "ReaderDrain"
+BlindDelete = "PriorIntent"
+ForgetDebt = "Confirmed"
+EarlyAck = "Removed"
+IgnoreOffer = "Resolved"
+IgnorePut = "SettledPut"
+BlindTip = "TipCheck"
+[tlc.PackRedactionMachine.projection]
+edges = 516
+compared = 516
+cases = 1646
+sha256 = "87379bb78249d8f78dd02f1e0ea03fcd4ae7490ff684b30d8ca5d77897b2e9b7"

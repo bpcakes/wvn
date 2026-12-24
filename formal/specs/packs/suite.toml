@@ -1,0 +1,109 @@
+title = "WVNPACK1, indices, dictionaries, codecs and verified reads"
+
+[lean.AuthenticatedFile]
+namespace = "Wvn.AuthenticatedFile"
+audit = ["decodedId", "present", "iffIndexed", "authority", "pieceRole"]
+
+[lean.CatalogAudit]
+namespace = "Wvn.CatalogAudit"
+audit = ["exactId", "checked", "allMembers", "dictionary"]
+
+[lean.CatalogFrame]
+namespace = "Wvn.CatalogFrame"
+audit = ["size", "located", "inspected", "directoryBound", "bound", "slice", "noAlias"]
+
+[lean.ChunkBudget]
+namespace = "Wvn.ChunkBudget"
+audit = ["measure", "grows", "monotone", "iffScan", "terminal", "limit", "allFiles", "gearInput"]
+
+[lean.ChunkWire]
+namespace = "Wvn.ChunkWire"
+audit = ["order"]
+
+[lean.Closure]
+namespace = "Wvn.Graph"
+audit = ["trans", "closed", "pruned", "partition", "omission", "chunk"]
+
+[lean.CoreCuts]
+namespace = "Wvn.CoreCuts"
+audit = ["nextCut", "advance", "compositional", "consumed", "countBytes", "allPieces", "splitInvariant", "atMinimum", "switches", "forceLast", "maxBytes", "fileLimit", "tooLarge", "population"]
+
+[lean.CoreDirectory]
+namespace = "Wvn.CoreDirectory"
+audit = ["ordered", "unique", "prefixRange", "monotone", "total", "inBucket", "fanoutSize", "word", "allPairs", "strictIds", "directorySize", "exactCover", "localBounds", "noOverlap", "role", "uniqueEntry", "conflict"]
+
+[lean.CoreEnvelope]
+namespace = "Wvn.CoreEnvelope"
+audit = ["explicitSize", "rawDictionary", "decodedBounds", "allocated", "shrinks", "widths", "rawFallback", "shrinking"]
+
+[lean.CoreManifest]
+namespace = "Wvn.CoreManifest"
+audit = ["accumulator", "total", "pieces", "roundTrip", "hashInverse", "partInverse", "chunksInverse", "inverse", "exactInput", "authenticated", "everyPart"]
+
+[lean.CorePack]
+namespace = "Wvn.CorePack"
+audit = ["widthsBound", "total", "candidateRoundtrip", "widthsExact", "parseIff", "sixtyFour", "versionByte", "partition", "uniquePack", "rowRead", "allocation", "rowSize", "upperLimit"]
+
+[lean.CoreReader]
+namespace = "Wvn.CoreReader"
+audit = ["rowRound", "zip", "columnRound", "readIff", "integrity"]
+
+[lean.Dictionary]
+namespace = "Wvn.Dictionary"
+audit = ["terminal", "supplied", "everyCopy", "missing", "decreases", "twoHops"]
+
+[lean.FastCDC]
+namespace = "Wvn.FastCDC"
+audit = ["primitive", "start", "add", "rev"]
+
+[lean.FileRead]
+namespace = "Wvn.FileRead"
+audit = ["whole", "included", "joined", "missingChunk", "overLimit"]
+
+[lean.IncarnationCode]
+namespace = "Wvn.IncarnationCode"
+audit = ["digits", "shape", "recover", "legal", "topBit", "firstAlphabet", "leadingBound", "fixedShape", "roundTrip", "noCollision", "accepted", "representable", "maxSerial", "alloc", "newName", "takeover", "sameEpochReset"]
+
+[lean.LocalNames]
+namespace = "Wvn.LocalNames"
+audit = ["alias", "recover", "component", "legal", "asBytes", "injective", "noAlias", "width"]
+
+[lean.MemberInput]
+namespace = "Wvn.MemberInput"
+audit = ["exactInput", "retiredInput", "standalone", "pageContents", "changeContents", "dataRaw", "signedPayload", "pageInput", "manifestInput"]
+
+[lean.Merkle]
+namespace = "Wvn.Merkle"
+audit = ["boundCut", "algorithm", "byteCount", "small", "closure", "mixed"]
+
+[lean.PackBytes]
+namespace = "Wvn.PackBytes"
+audit = ["putLength", "readBound", "roundTrip", "canonical", "splitExact", "truncated"]
+
+[lean.PackDirectory]
+namespace = "Wvn.PackDirectory"
+audit = ["ordered", "noSelf", "unique", "prefixRange", "monotone", "total", "inBucket", "wrongBucket", "dense", "fanoutSize"]
+
+[lean.PackFormat]
+namespace = "Wvn.PackFormat"
+audit = ["suffixSize", "dimension", "roundTrip", "found", "readAny", "raw", "stream", "withDictionary"]
+
+[lean.PackLookup]
+namespace = "Wvn.PackLookup"
+audit = ["loaded", "located", "levelZero", "singleFrame", "dictBinding", "readMember", "physical", "compressed", "usedDictionary"]
+
+[lean.PackRecognition]
+namespace = "Wvn.PackRecognition"
+audit = ["entries", "vectorRound"]
+
+[lean.PackWire]
+namespace = "Wvn.PackWire"
+audit = ["binds"]
+
+[lean.SeedVolume]
+namespace = "Wvn.SeedVolume"
+audit = ["sufficient", "gap", "checked", "single", "meter", "volume", "noImmediateRepeat", "idle"]
+
+[lean.ZstdHeader]
+namespace = "Wvn.ZstdHeader"
+audit = ["twoBytes", "range", "absent", "present", "impossible", "classified", "decoded"]

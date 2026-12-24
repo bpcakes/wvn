@@ -1,0 +1,211 @@
+title = "MergeTrain authority, local admissions, co-landing and failure periods"
+
+[lean.AttemptChain]
+namespace = "Wvn.AttemptChain"
+audit = ["skipOnly", "dispatchFirst", "stopFirst", "increasing", "binds", "restart", "extend", "eachOnce", "preserves", "permanent", "noLateStart", "twoSerialStarts", "noForgottenTombstone"]
+
+[lean.DependencyCut]
+namespace = "Wvn.DependencyCut"
+audit = ["sameDecision", "canonical", "aligned", "bound", "twoIndices", "stable"]
+
+[lean.DependencyReservation]
+namespace = "Wvn.DependencyReservation"
+audit = ["bounded", "sameWalk", "protectedRead", "stable", "sameEntry", "editStable", "selectors", "mismatch", "repaired"]
+
+[lean.EnqueuePolicy]
+namespace = "Wvn.EnqueuePolicy"
+audit = ["required", "dual", "bootstrap", "mismatch", "anchored", "checked", "rejected"]
+
+[lean.EvictionCut]
+namespace = "Wvn.EvictionCut"
+audit = ["recognizes", "reason", "triggered", "addsNothing", "unchanged", "noLivePass"]
+
+[lean.EvictionProof]
+namespace = "Wvn.EvictionProof"
+audit = ["erased", "witnessed", "reason", "inventory", "structural", "complete", "replay", "realPath", "stable", "snapshots", "current", "accepted"]
+
+[lean.GroupReservation]
+namespace = "Wvn.GroupReservation"
+audit = ["sameMembership", "stable", "symmetric", "selectors", "mismatch", "nextFrame"]
+
+[lean.LaneScope]
+namespace = "Wvn.LaneScope"
+audit = ["oneLane", "symmetric", "policySolo", "stable", "listing", "creation", "unrelated"]
+
+[lean.MergeConflict]
+namespace = "Wvn.MergeConflict"
+audit = ["edits", "equalEntry", "threeEntries", "single", "structural", "unavailable", "irregular", "chunked", "available", "verbatim", "exact", "emptyFile", "persistent"]
+
+[lean.ParallelMergeTrainGraph]
+namespace = "Wvn.ParallelMergeTrainGraph"
+audit = ["separateStop", "plainReturn", "revocations", "siblingProtected", "rollbackStable", "noLostEviction", "reopenEdit", "steady", "newControls", "restartStop", "credentials", "roundtrip", "injective", "exits", "landing", "revocation", "advance", "discrepancy", "restart", "ancestor", "mirrored", "independent", "observing", "ready", "onState"]
+
+[lean.QueueAdmissionFence]
+namespace = "Wvn.QueueAdmissionFence"
+audit = ["oneRepo", "projected", "anyOrder", "reserved", "sameView", "localEntry", "localParents", "localTest", "sameSpent", "stable", "conflicts", "additionalRead", "shared", "separate", "consumed", "path", "membership", "dependency"]
+
+[lean.QueueAllocation]
+namespace = "Wvn.QueueAllocation"
+audit = ["serial", "noReuse", "oldEntries", "sharedCut", "twoBranches", "reserve", "scopeDifference"]
+
+[lean.QueueAuthority]
+namespace = "Wvn.QueueAuthority"
+audit = ["permission", "untouched", "updated", "removed", "anyHead", "followup", "mixed", "publication", "cleared", "finality", "evidence"]
+
+[lean.QueueBinding]
+namespace = "Wvn.QueueBinding"
+audit = ["source", "eviction", "missing", "payload", "issuedBase"]
+
+[lean.QueueBook]
+namespace = "Wvn.QueueBook"
+audit = ["fresh", "nextId", "noShrink", "withdrawn", "evicted", "exactlyOne", "retainedChild", "noAutoWithdrawal", "monotone", "retained", "noReadmission"]
+
+[lean.QueueCohort]
+namespace = "Wvn.QueueCohort"
+audit = ["agile", "canonical", "ordered", "oneOrder", "tagBlocks", "sameInput", "exactRoster", "sameLanding", "everyTag", "wrongRoster"]
+
+[lean.QueueCut]
+namespace = "Wvn.QueueCut"
+audit = ["admission", "consumption", "persistent", "noReuse", "marked", "step", "prefixes", "resumed", "allocator", "accepted", "observation"]
+
+[lean.QueueEvidence]
+namespace = "Wvn.QueueEvidence"
+audit = ["exactTarget", "origin", "checked", "allSame", "stutter", "livePass"]
+
+[lean.QueueFrame]
+namespace = "Wvn.QueueFrame"
+audit = ["kept", "sameSite", "sameExit", "sameLand", "localAction", "localResult"]
+
+[lean.QueueLanding]
+namespace = "Wvn.QueueLanding"
+audit = ["active", "withdrawn", "stale", "dependency", "committed", "necessary", "sameLookup", "localMark"]
+
+[lean.QueueLedger]
+namespace = "Wvn.QueueLedger"
+audit = ["oneAdmission", "survives", "remembers", "single", "history", "fresh", "checkpoint", "exhausted"]
+
+[lean.QueueLineage]
+namespace = "Wvn.QueueLineage"
+audit = ["member", "advanced", "removed", "historical", "immediate", "abandonedFollowup", "inWindow", "spentForever"]
+
+[lean.QueueOrigin]
+namespace = "Wvn.QueueOrigin"
+audit = ["writerEdge", "complete", "allBases", "direct", "tail", "necessary"]
+
+[lean.QueuePacket]
+namespace = "Wvn.QueuePacket"
+audit = ["identity", "distribute", "restricted", "contribution", "selection", "packet", "nextView"]
+
+[lean.QueuePeriod]
+namespace = "Wvn.QueuePeriod"
+audit = ["exact", "stable", "readmitted", "live", "livePass", "noInflation", "preserves", "advances", "enough", "progress", "eventuallyEnabled"]
+
+[lean.QueuePermit]
+namespace = "Wvn.QueuePermit"
+audit = ["constrained", "monotone", "checked", "roleAtLanding", "demoted", "cut", "caller", "mandatory", "dual", "blocked"]
+
+[lean.QueueProgress]
+namespace = "Wvn.QueueProgress"
+audit = ["newPeriod", "samePeriod", "transitive", "healthy", "decreases", "monotone", "preserves", "wireSize", "suffix", "eventually", "starvation"]
+
+[lean.QueueProjection]
+namespace = "Wvn.QueueProjection"
+audit = ["dimensions", "unspent", "unique", "localTest"]
+
+[lean.QueueRetry]
+namespace = "Wvn.QueueRetry"
+audit = ["distinct", "accounted", "deterministic", "signedInfra", "threshold", "blocked", "counted", "neverRepair"]
+
+[lean.QueueRevocation]
+namespace = "Wvn.QueueRevocation"
+audit = ["oneExit", "reserved", "removed", "same", "cleared", "persists", "through", "denied", "reentry", "decoded", "collected", "vote", "fromWire", "signed"]
+
+[lean.QueueRoute]
+namespace = "Wvn.QueueRoute"
+audit = ["selected", "absent", "omitted", "sameAdmission", "divergence", "authenticatedTarget", "singleAdmission", "unreadable"]
+
+[lean.QueueStop]
+namespace = "Wvn.QueueStop"
+audit = ["clearWhileQueued", "cannotReset", "stopped", "forbidden", "released", "trigger", "soloRelease", "releaseExactly", "constraintTagged", "constraintReset", "constraintBlocked", "constraintFixed", "append", "visibleOnly", "resume", "callerEnqueue", "callerReset", "survives", "history", "callerRevision", "writerRevision"]
+
+[lean.ResidualFiles]
+namespace = "Wvn.ResidualFiles"
+audit = ["compared", "missing", "complete", "allFiles", "noDeletion", "noAddition", "unchanged", "actual"]
+
+[lean.ResidualPlan]
+namespace = "Wvn.ResidualPlan"
+audit = ["manifest", "protectedPath", "signedOutputs", "tierTwo", "covered", "forbidden"]
+
+[lean.RetractionReplay]
+namespace = "Wvn.RetractionReplay"
+audit = ["justified", "sameFile", "samePath", "sameInverse", "accepted", "cut", "unique", "invariant", "replay", "everyPrefix", "queue", "removed"]
+
+[tlc.ParallelMergeTrainMachine]
+scope = "Replaceable lane scheduling and failure progress under stable scope. Repository and group admission fences, restart after withdrawal, writer ancestry, caller revocation, every agent, current role, persistent dependency and co-landing constraints across caller fixes and restarts, divergent heads and both retraction indices. Stable dependency selection at overlapping retractions and MergeConflict replay with missing or chunked inputs."
+states = 744
+progress = ["Finish"]
+witnesses = ["NoTipChange","NoReview","NoVeto","NoConflict","NoSolo","NoProspective","NoOverlap","NoLeftRemoval","NoRightRemoval","NoRequeue","NoPartialPair","NoGroupLanding","NoRewithdraw","NoEvictLeft","NoAdvancedLanding","NoExchange","NoAncestorGap","NoAncestorRetry","NoResumeStop","NoDeniedAuto","NoCallerRetry","NoCredentialStop","NoDependencyStop","NoValidSolo","NoRepairStop","NoConsumed","NoNeutral","NoStackStop","NoPairStop","NoPairDenial","NoDependencyDenial","NoCombinedDenial","NoPlainReturn","NoSoloReset","NoLandingReset","NoParentDenial","NoLeafDenial","NoRoleLoss","NoMixedHead","NoFollowup","NoStableRollback","NoFullInverse","NoTipOverlap","NoCleanRefusal","NoDoubleErase","NoChunkEviction","NoEarlierErase","NoCleanErase","NoForwardDependency","NoFullErase","NoEarlyReject"]
+helpers = ["changes/Heads.tla"]
+invariants = ["Explicit","HeadSafety"]
+[tlc.ParallelMergeTrainMachine.controls]
+TipReset = "CurrentPeriod"
+MixKeys = "CurrentPeriod"
+Revive = "CurrentPeriod"
+IgnorePass = "LiveVeto"
+PartialCommit = "Atomic"
+StaleWindow = "Reviewed"
+Unqualified = "LaneEligible"
+OrphanStack = "ChildBlocked"
+LeftOnly = "LaneEligible"
+RightOnly = "LaneEligible"
+HiddenCascade = "PairVisible"
+Cascade = "LocalRemoval"
+EvictPartner = "LocalRemoval"
+ReuseAdmission = "FreshPair"
+AutoWithdrawal = "CallerOnly"
+Underfilled = "ExactGroup"
+SplitLanding = "OneLanding"
+NoStub = "PartnerSlots"
+Substitute = "Members"
+ApprovalOnly = "ActiveRow"
+OldRevision = "CurrentHead"
+DropAdmission = "KeepAdmission"
+Sequential = "Reserved"
+OnlyParent = "AncestorsReserved"
+RestackResets = "StopPersists"
+RestartResets = "StopPersists"
+AutoRetry = "NoImplicitGrant"
+MissedReset = "FreshCaller"
+OldSponsor = "CurrentConsent"
+HistoricalParent = "LiveDependency"
+SkipRepair = "RepairedOnly"
+NoSequenceRead = "SequenceRead"
+ReuseGroup = "SpentAtCut"
+HeadBaseOnly = "CheckEveryBase"
+SkipDependency = "ConstraintSet"
+SkipGroup = "ConstraintSet"
+BlockPlain = "ConstraintSet"
+ExclusiveOr = "ConstraintSet"
+PublishDrops = "ConstraintPersists"
+RestartDrops = "ConstraintPersists"
+BypassConstraint = "ConstraintBlocked"
+KeepConstraint = "ExplicitReset"
+KeepAfterLanding = "LandingReset"
+LeafOnly = "EveryActor"
+IgnoreRole = "LiveQueueRole"
+SoleHead = "ProtectAllHeads"
+DropAbandoned = "FollowupParent"
+OneIndex = "DependencyScope"
+ReleaseSelective = "FullReleaseCut"
+UnstablePriority = "FixedProjection"
+EraseTooSoon = "ErasureCut"
+RollbackFirst = "FixedProjection"
+OneSide = "BothChanged"
+IgnoreClean = "CleanRefused"
+MergeChunk = "ActualConflict"
+EmptyFallback = "AfterErase"
+[tlc.ParallelMergeTrainMachine.projection]
+edges = 1557
+compared = 1557
+cases = 4877
+sha256 = "1dc9a82ba314e93f87b1f42763307eff8ec4e7f38a07b7f6070926290b665f02"

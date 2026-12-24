@@ -1,0 +1,258 @@
+title = "Read authorization, projected delivery and Slot handoff"
+
+[lean.Authority]
+namespace = "Wvn.Authority"
+audit = ["allowOnly", "attenuated", "indistinguishable", "unaffected", "serverOnly"]
+
+[lean.Capabilities]
+namespace = "Wvn.Capabilities"
+audit = [
+    "hiddenUnchanged", "sponsorRevoked", "ancestorRead", "ancestorWrite",
+    "changed", "endpoints", "notByName",
+    "invisibility", "distinct",
+]
+
+[lean.ReadPath]
+namespace = "Wvn.ReadPath"
+audit = [
+    "cacheValid", "release", "afterRevocation", "completeAnswer", "independent",
+    "backed",
+]
+
+[lean.SlotBoundary]
+namespace = "Wvn.SlotBoundary"
+audit = ["filtered", "requiresBoth", "clean", "retained", "isolated", "excludedUndo"]
+
+[lean.SlotSafety]
+namespace = "Wvn.Host"
+audit = ["exactTree", "dirtyArchived", "oldUndo", "separation", "lateWriter", "repeated"]
+
+[lean.Sponsor]
+namespace = "Wvn.Sponsor"
+audit = [
+    "mandatory", "direct", "absent", "noSelf", "distinctRoots",
+    "humanOnly", "duplicate", "autonomous", "noPretendHuman", "twoOwners",
+    "noFleetOnly", "countInsufficient",
+]
+
+[lean.Bundles]
+namespace = "Wvn.Bundles"
+audit = [
+    "exactProjection", "handoff", "restricted", "allPaths", "whole",
+    "ownRepo", "blocked", "noPhysicalMetadata", "deniedSibling", "hiddenSuffix",
+    "mixedTree",
+]
+
+[lean.Watch]
+namespace = "Wvn.Watch"
+audit = [
+    "milestones", "racy", "overflow", "afterOverflow", "hardlink",
+    "cleanHint", "crossLease", "exact", "soundHint", "statAloneInsufficient",
+    "sparseExact", "sparseReset",
+]
+
+[lean.Fetch]
+namespace = "Wvn.Fetch"
+audit = [
+    "raw", "zeroCopy", "empty", "mixed", "verifiedPath",
+    "hiddenDigest", "noBareId", "noSubtreeRoot", "recipient", "signedPath",
+    "withdrawn", "currentPath", "expired", "revoked", "serverOnly",
+    "visible", "contentsExact", "noEmptyBypass", "restrictedRoute", "omitHidden",
+    "cannotCopy", "deniedDictionary",
+]
+
+[lean.FetchDecision]
+namespace = "Wvn.FetchDecision"
+audit = [
+    "exact", "issued", "sponsor", "expiry", "pathDenied",
+]
+
+[lean.TokenWire]
+namespace = "Wvn.TokenWire"
+audit = [
+    "nullOnly", "rootSamples", "fullExactly", "noBreakGlass", "lowBits",
+    "reserved", "content", "maskBound", "decoded", "direct",
+    "lists", "grants", "attributed", "revoked",
+]
+
+[lean.ReadWire]
+namespace = "Wvn.ReadWire"
+audit = [
+    "roundtrip", "inverse", "decoded", "envelope", "necessary",
+    "livePath", "strictExpiry", "liveToken",
+]
+
+[lean.ProjectionWire]
+namespace = "Wvn.ProjectionWire"
+audit = [
+    "leaf", "directory", "names", "mixed", "noRoot",
+    "nonempty", "modeObservable", "independent", "restricted", "hiddenLogs",
+]
+
+[lean.SlotHandoff]
+namespace = "Wvn.SlotHandoff"
+audit = [
+    "risk", "isolatedLease", "needsFence", "oldIdentity", "freshPrincipal",
+    "untracked",
+]
+
+[lean.ScopeRoots]
+namespace = "Wvn.ScopeRoots"
+audit = [
+    "point", "coverage", "covered", "redacted", "allFiles",
+    "needRoot", "decodedRules", "noDenial", "rootMeaning", "total",
+    "effectivePoint",
+]
+
+[lean.RootProjection]
+namespace = "Wvn.RootProjection"
+audit = ["bootstrap", "permanent", "preserves", "grounded"]
+
+[lean.ProjectionCapacity]
+namespace = "Wvn.ProjectionCapacity"
+audit = [
+    "space", "recover", "cardinal", "capacity", "oneResponse",
+    "fixed", "unpack", "shape", "indexFamily", "impossible",
+    "exampleBounds",
+]
+
+[lean.WatchGraph]
+namespace = "Wvn.WatchGraph"
+audit = ["roundtrip", "oneVisit", "onState"]
+
+[lean.ProjectedStream]
+namespace = "Wvn.ProjectedStream"
+audit = [
+    "root", "noEmpty", "codec", "inverse", "canonical",
+    "lengths", "endpoints", "everyPart", "properPrefix", "repeatPart",
+    "divided", "roundtrip", "exact", "authentic", "noTruncation",
+    "fromPrivateIntervals", "cancelled", "hidden",
+]
+
+[lean.OperatorWire]
+namespace = "Wvn.OperatorWire"
+audit = ["decoded", "binding", "hashBound", "mismatch", "createKeyLost", "expiryLost"]
+
+[lean.ProjectionContext]
+namespace = "Wvn.ProjectionContext"
+audit = ["sound", "noRoot", "empty", "vector", "ineligible", "literal", "uniqueBytes"]
+
+[lean.AdminCut]
+namespace = "Wvn.AdminCut"
+audit = ["fromLedger", "survives", "marked", "permanent", "transferred", "decision"]
+
+[lean.OperatorReplay]
+namespace = "Wvn.OperatorReplay"
+audit = ["lostKey", "lostHash", "impossible", "fixed", "distinct", "wire"]
+
+[lean.SlotAudit]
+namespace = "Wvn.SlotAudit"
+audit = [
+    "restart", "unknown", "noSame", "fresh", "allowed",
+    "isolated", "permanent", "nonReuse", "lost",
+]
+
+[lean.SlotGraph]
+namespace = "Wvn.SlotGraph"
+audit = ["roundtrip", "interruption", "onState"]
+
+[lean.VisibleTree]
+namespace = "Wvn.VisibleTree"
+audit = [
+    "exact", "noHidden", "hiddenInsertion", "cannotDirect", "omitEmpty",
+    "visible", "sameView", "noEffect", "packets",
+]
+
+[lean.FrameSelection]
+namespace = "Wvn.FrameSelection"
+audit = ["complete", "payload", "observable", "stable"]
+
+[tlc.Hydration]
+scope = "One cache generation, two overlapping grants, a denied request, one mixed Pack, revocation before or after streaming, host handoff and restore failure."
+states = 493
+progress = ["Terminates"]
+witnesses = ["NoShared", "NoJoin", "NoRejected", "NoRevoked", "NoEarlierRelease"]
+[tlc.Hydration.controls]
+OneRestoreTransaction = "NoIOUnderLock"
+ClientStore = "OnlyServer"
+SkipClosure = "Verified"
+RawPack = "Projected"
+FirstCaller = "Projected"
+StaleGrant = "Projected"
+WholeHost = "HostProjection"
+NoRecheck = "HostProjection"
+NoCoalescing = "SingleFlight"
+
+[tlc.Slots]
+scope = "Two Slot leases, one possible late writer, uncertain inspection and a dirty file despite a matching stat hint."
+states = 27
+progress = ["Issued"]
+witnesses = ["NoLateWriterWitness", "NoResetWitness"]
+[tlc.Slots.controls]
+TrustRelease = "Quarantine"
+TrustStat = "Clean"
+
+[tlc.FetchRPC]
+scope = "Published Revision and exact signed path, token and Sponsor, mixed, empty and uniform directories, five dictionary cases and a two-chunk stream."
+states = 2580
+progress = ["DoneEventually"]
+witnesses = ["NoFull","NoMixed","NoClean","NoWithdrawal","NoPath","NoIssued","NoDenial","NoEmpty","NoDictionary"]
+invariants = ["Visible","Recipient"]
+[tlc.FetchRPC.controls]
+RawTree = "Mixed"
+KeepDigest = "HiddenDigest"
+BareBlob = "PathRequired"
+ReRoot = "Anchored"
+AnyToken = "Recipient"
+OtherRepo = "Repository"
+OtherBlob = "ExactBlob"
+EqualExpiry = "Fresh"
+NoRecheck = "Current"
+RestrictedEdge = "Direct"
+EmptyRaw = "Mixed"
+IgnoreDict = "Mixed"
+WrongRoot = "IssuedRoot"
+WrongPath = "IssuedPath"
+IgnoreSponsor = "ActiveSponsor"
+LateToken = "TokenTime"
+
+[tlc.Watched]
+scope = "One tracked path, same-lease cache, dropped events, overflow, hardlinks, racy timestamps, sparse projection, explicit capture and cross-lease reset."
+states = 800
+projection = { edges = 400, compared = 400, cases = 3602, sha256 = "7f3d066a066d1714f9056a053d3df086038d7e9c9dd7a9f97277b428f3357499" }
+progress = ["Completes"]
+witnesses = ["NoLink", "NoRehash", "NoDropped", "NoOverflow", "NoEqualTime", "NoFresh", "NoHidden", "NoCross", "NoSparse"]
+invariants = ["Walked", "Projected"]
+[tlc.Watched.controls]
+SkipLink = "Link"
+SkipHash = "Rehash"
+TrustWatcher = "Walked"
+SkipRacy = "Racy"
+NoOverflow = "Fallback"
+LeaseCache = "ResetBytes"
+ReuseCapture = "EphemeralBytes"
+SparseOnly = "Projected"
+IncludeExcluded = "Excluded"
+EditRead = "ReadOnly"
+AdvanceCapture = "ReadOnly"
+
+[tlc.SlotRecovery]
+scope = "One Slot, both UID modes, four UID choices and all authorization, scan and Tree equality outcomes. One interruption can force re-audit after durable quarantine."
+states = 1180
+progress = ["Finish"]
+witnesses = ["NoFresh","NoAudit","NoWorkstation","NoMissingUid","NoSurvivor","NoDenied"]
+projection = { edges = 1020, compared = 1020, cases = 6352, sha256 = "03102b90586fe6fa62a82150a17a93332067d42615d37f8e6dd4a519de20a5a9" }
+invariants = ["Consumed"]
+[tlc.SlotRecovery.controls]
+TrustBoot = "Reaudit"
+StaleHints = "Invalidated"
+SharedUid = "PerUid"
+Recycle = "NeverRetired"
+Sibling = "NoSibling"
+OldUid = "NewOwner"
+LostRetirement = "History"
+SharedRestricted = "Scope"
+NoRecheck = "Authorized"
+IgnoreRetained = "Kept"
+NoWalk = "Scan"
+NoEquality = "Tree"

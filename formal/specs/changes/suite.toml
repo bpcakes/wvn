@@ -1,0 +1,65 @@
+title = "RepoPath, Tree splice, Conflict origins and file changes"
+
+[lean.BonsaiProjection]
+namespace = "Wvn.BonsaiProjection"
+audit = ["sideOrder", "format", "file", "inserted", "origin", "unchanged", "copyLane", "checked", "protectedLeaf", "member", "exactPost", "preserved"]
+
+[lean.ChangeLimit]
+namespace = "Wvn.ChangeLimit"
+audit = ["ceiling", "upper", "stop", "progress", "packable", "enough", "prefixPages", "perPage", "orderBound", "orderedLower", "repeatedSum", "byteExample", "padding", "greedyUpper", "target", "chargedWitness", "lowerWitness", "tight"]
+
+[lean.ChangePages]
+namespace = "Wvn.ChangePages"
+audit = ["encoded", "measured", "exactPage", "paged", "globalPaths"]
+
+[lean.ChangePlanner]
+namespace = "Wvn.ChangePlanner"
+audit = ["smaller", "earlier", "right", "left", "empty", "consumes", "result", "maximal", "suffixClosed", "precise", "begins", "exact", "representable", "exactly", "charged", "noOverspend", "measured", "atIndex", "fitsFrame", "widthCount"]
+
+[lean.ConflictOrigin]
+namespace = "Wvn.ConflictOrigin"
+audit = ["submitted", "origin", "unique", "positions", "distinct", "multiplicity", "canonicalBytes", "closed"]
+
+[lean.CoreTree]
+namespace = "Wvn.CoreTree"
+audit = ["small", "large", "exactFlags", "occurrenceOrder"]
+
+[lean.DerivedData]
+namespace = "Wvn.DerivedData"
+audit = ["sameRelation"]
+
+[lean.Evolog]
+namespace = "Wvn.Evolog"
+audit = ["init", "liftPath", "preserve", "allHistories", "reconcile", "concurrent", "acyclic"]
+
+[lean.MergeSearch]
+namespace = "Wvn.MergeSearch"
+audit = ["order", "single", "sources", "symmetric", "commutes", "oneImport", "ignored", "length", "gramAt", "utf8"]
+
+[lean.RepoPath]
+namespace = "Wvn.RepoPath"
+audit = ["decoded", "unique", "chain", "total", "divergence", "separateExact", "symmetric", "goodExact", "goodChain", "spellingExact", "aliasAtDepth", "accepted", "checkExact", "noCollision", "parent", "duplicate"]
+
+[lean.TreeCatalog]
+namespace = "Wvn.TreeCatalog"
+audit = ["inlineBytes", "child", "pruned", "noMissing", "node", "eachOccurrence", "bounded"]
+
+[lean.TreeExpansion]
+namespace = "Wvn.TreeExpansion"
+audit = ["exactRoom", "repeated", "grows", "counted", "columns", "exactSummary", "parentBytes", "charged", "bytesBound", "boundary"]
+
+[lean.TreeLimit]
+namespace = "Wvn.TreeLimit"
+audit = ["repeated", "dimensions", "admits", "charged", "over", "directories"]
+
+[lean.TreeSplice]
+namespace = "Wvn.TreeSplice"
+audit = ["lifted", "subtree", "node", "refines", "applied", "emptyDirectory"]
+
+[lean.Unicode17]
+namespace = "Wvn.Unicode17"
+audit = ["uniquePair"]
+
+[lean.UnicodePath]
+namespace = "Wvn.UnicodePath"
+audit = ["exact", "asciiFold", "blocked", "asciiNormal"]

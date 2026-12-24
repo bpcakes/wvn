@@ -1,0 +1,154 @@
+title = "Changes, Revision heads, projections and merge"
+
+[lean.Evolog]
+namespace = "Wvn.Evolog"
+audit = [
+    "init", "liftPath", "preserve", "allHistories", "reconcile",
+    "concurrent", "acyclic",
+]
+
+[lean.MergeSearch]
+namespace = "Wvn.MergeSearch"
+audit = [
+    "orderSafe", "sameKey", "alwaysConflict", "sameImport", "overlapExact",
+    "exactSearch",
+]
+
+[lean.Projections]
+namespace = "Wvn.Projection"
+audit = [
+    "deterministic", "duplicate", "concurrent", "indexMatchesScan", "commute",
+    "fork", "allMatches",
+]
+
+[lean.OfflineHeads]
+namespace = "Wvn.OfflineHeads"
+audit = [
+    "genesis", "offline", "divergent", "accepted", "cleanRestack",
+    "thirdHead", "strictRefuses", "frozen", "evicts", "linearEdit",
+]
+
+[lean.DerivedData]
+namespace = "Wvn.DerivedData"
+audit = [
+    "ancestry", "interval", "sameBases", "follows", "noCycle",
+    "linked", "skeletonSound",
+]
+
+[lean.Bonsai]
+namespace = "Wvn.Bonsai"
+audit = [
+    "unique", "sparse", "hidden", "inaccessibleDescendant", "endpoints",
+    "cannotGraft", "delete", "symlink", "submodule", "conflict",
+    "metadata", "deterministic", "reuse", "conflictSource", "pointerSource",
+    "provenance", "custodySeparate",
+]
+
+[lean.PathDecision]
+namespace = "Wvn.PathDecision"
+audit = [
+    "readPath", "anchored", "bothIff", "availableIff", "related",
+    "inputs", "inspectIff", "byKey", "orderedIff", "admission",
+    "spliceIff", "untouched",
+]
+
+[lean.RepoPath]
+namespace = "Wvn.RepoPath"
+audit = [
+    "decoded", "unique", "chain", "total", "divergence",
+    "separateExact", "symmetric", "goodExact", "goodChain", "spellingExact",
+    "aliasAtDepth", "accepted", "checkExact", "noCollision", "parent",
+    "duplicate",
+]
+
+[lean.Unicode17]
+namespace = "Wvn.Unicode17"
+audit = ["uniquePair"]
+
+[lean.UnicodePath]
+namespace = "Wvn.UnicodePath"
+audit = ["exact", "asciiFold", "blocked", "asciiNormal"]
+
+[lean.TreeWire]
+namespace = "Wvn.TreeWire"
+audit = [
+    "whole", "manifest", "manifestLink", "sideFields", "checkedSides",
+    "localFacts", "noEmptyChild", "emptyRoot", "exactFlags", "uniqueNames",
+]
+
+[lean.RevisionWire]
+namespace = "Wvn.RevisionWire"
+audit = ["contentOnly", "upsert", "validEdits", "mapKeys", "includesEdits", "authenticated"]
+
+[lean.DerivedWire]
+namespace = "Wvn.DerivedWire"
+audit = ["precedes", "hidden", "postingOrder", "indexed", "symbolSpan", "assigned"]
+
+[lean.BonsaiWire]
+namespace = "Wvn.BonsaiWire"
+audit = [
+    "rights", "fileAndPointer", "side", "source", "safeTree",
+    "affected", "hidden", "commit",
+]
+
+[lean.BonsaiTree]
+namespace = "Wvn.BonsaiTree"
+audit = [
+    "encoded", "allNames", "atName", "path", "mapExact",
+    "complete", "opened", "choices", "covers", "allEncoded",
+    "retained",
+]
+
+[lean.MergeBases]
+namespace = "Wvn.MergeBases"
+audit = [
+    "decreases", "first", "exact", "shared", "stays",
+    "isBase", "idChain", "idTotal", "chain", "total",
+    "allMaximal", "ordered", "unique", "segments",
+]
+
+[lean.ScopedHistory]
+namespace = "Wvn.ScopedHistory"
+audit = [
+    "visible", "stops", "blocked", "copied", "attributionVisible",
+    "common", "allowedDifference",
+]
+
+[lean.ConflictOrigin]
+namespace = "Wvn.ConflictOrigin"
+audit = [
+    "loss", "notDetermined", "legal", "distinct", "roundtrip",
+    "association", "decodeSide", "everyOccurrence", "injective", "swapped",
+    "rejectBare",
+]
+
+[lean.SyntaxSite]
+namespace = "Wvn.SyntaxSite"
+audit = ["grammar", "occurs", "separate", "exact", "sameKeyRejected", "preserved"]
+
+[lean.SearchCut]
+namespace = "Wvn.SearchCut"
+audit = ["necessary", "faithful", "parity", "denied", "exact", "allWatermarks"]
+
+[lean.TreeReader]
+namespace = "Wvn.TreeReader"
+audit = [
+    "authenticated", "unique", "opened", "linked", "leaves",
+    "notDir", "sound", "completePath", "exact",
+]
+
+[lean.SubmitTree]
+namespace = "Wvn.SubmitTree"
+audit = [
+    "submitted", "issued", "sameCut", "witnessed", "basePath",
+    "noOpaque", "rebuilt", "untouched", "derived", "issuedNow",
+]
+
+[tlc.Heads]
+scope = "Two heads, a third delayed edit and a full-set Reconcile with retry."
+states = 11
+progress = ["Decides"]
+witnesses = ["NoRetryWitness", "NoDivergenceWitness"]
+[tlc.Heads.controls]
+BlindReplace = "NoLostEdit"
+ReplaceMerge = "NoLostEdit"

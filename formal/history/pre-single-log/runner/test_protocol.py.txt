@@ -1,0 +1,414 @@
+"""Mutation tests for the independent companion inventory, links and published examples."""
+
+from copy import deepcopy
+from pathlib import Path
+import re
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from formal.runner import (
+    GLOSSARY,
+    PROTOCOL,
+    RFC,
+    catalog,
+    pack_vectors,
+    oracle,
+    protocol,
+    core_wire,
+    core_vectors,
+    rings,
+)
+from formal.runner import (
+    protocol_vectors as vectors,
+    review,
+    wave3_vectors,
+    history_vectors,
+    wire,
+)
+
+
+class CompanionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = PROTOCOL.read_text(encoding="utf-8")
+        cls.rfc = RFC.read_text(encoding="utf-8")
+        cls.gloss = GLOSSARY.read_text(encoding="utf-8")
+        cls.register = review.REGISTER.read_text(encoding="utf-8")
+        cls.pins = review.load()
+        cls.suite = catalog.load()
+
+    def inspect(self, source, rfc=None):
+        return protocol.inspect(
+            source, self.rfc if rfc is None else rfc, self.gloss, self.pins["version"]
+        )
+
+    def check(self, register, pins=None):
+        protocol.check_map(
+            self.suite, pins or self.pins, register, review.evidence_links, review.LINK
+        )
+
+    def test_operations_require_a_typed_fixture(self):
+        operations = set(oracle.SINGLE_LOG)
+        oracle.check_operations(operations)
+        with self.assertRaisesRegex(RuntimeError, r"Missing \[216\]"):
+            oracle.check_operations(operations - {216})
+        with self.assertRaisesRegex(RuntimeError, "unexpected"):
+            oracle.check_operations(operations | {oracle.SINGLE_LOG.stop})
+
+    def test_single_log_operation_guide(self):
+        guide = Path(oracle.__file__).with_name("ORACLE.md").read_text(encoding="utf-8")
+        selectors = [int(n) for n in re.findall(r"^\| (\d+) \|", guide, re.M)]
+        self.assertEqual([n for n in selectors if n >= oracle.SINGLE_LOG.start],
+                         list(oracle.SINGLE_LOG))
+
+    def test_denominators(self):
+        actual = self.inspect(self.doc)
+        self.assertEqual(len(actual), 48)
+        self.assertEqual(set(actual), self.pins["protocol"].keys())
+        self.assertEqual(len(protocol.TAGS), 22)
+        self.assertEqual((len(rings.RING0), len(rings.RING1)), (21, 8))
+        self.assertEqual(len(vectors.DOMAINS), 32)
+        self.assertNotIn("S07", rings.GROUPS)
+        self.assertEqual(set(self.pins["obligations"]), set(rings.GROUPS))
+        self.assertIn((PROTOCOL, "protocol_sha256"), catalog.DOCUMENTS)
+        self.assertIn(
+            (PROTOCOL.parent / "vectors/verify_ring0_vectors.py", "vectors_sha256"),
+            catalog.DOCUMENTS,
+        )
+        self.check(self.register)
+
+    def test_missing_or_duplicate_clause(self):
+        src = self.doc.splitlines()
+        for name, n in protocol.clauses(self.doc).items():
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(RuntimeError, "Duplicate primary"):
+                    self.inspect(self.doc + "\n" + src[n - 1])
+                with self.assertRaisesRegex(
+                    RuntimeError, "Missing or unexpected primary"
+                ):
+                    self.inspect("\n".join(src[: n - 1] + src[n:]))
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            self.inspect(self.doc.replace(self.pins["version"], "v99.99", 1))
+        pins = deepcopy(self.pins["protocol"])
+        del pins["PS-PROJ-06"]
+        with self.assertRaisesRegex(RuntimeError, "missing fields"):
+            protocol.validate(pins)
+
+    def test_ranges_and_backlinks(self):
+        for ref in (
+            "PS-MUT-QUE-04",
+            "PS-MUT-LAND-01..04",
+            "PS-FOO-*",
+            "PS-CORE-03..01",
+            "PS-WIRE-LOG-07",
+        ):
+            with (
+                self.subTest(ref=ref),
+                self.assertRaisesRegex(RuntimeError, "Unresolved"),
+            ):
+                self.inspect(self.doc + "\n" + ref)
+        with self.assertRaisesRegex(RuntimeError, "reference all"):
+            self.inspect(self.doc, protocol.REF.sub("", self.rfc))
+        with self.assertRaisesRegex(RuntimeError, "backlink"):
+            self.inspect(self.doc, self.rfc.replace("./protocol-spec.md", "./none"))
+        for leaf in (
+            "./architecture-rfc.md",
+            "../GLOSSARY.md",
+            "../formal/check.py",
+            "../formal/runner/review.toml",
+            "./vectors/verify_ring0_vectors.py",
+        ):
+            with (
+                self.subTest(leaf=leaf),
+                self.assertRaisesRegex(RuntimeError, "backlink"),
+            ):
+                self.inspect(self.doc.replace(leaf, "./none"))
+
+    def test_portable(self):
+        for name in (
+            "./protocol-spec.md",
+            "./architecture-rfc.md#L4",
+            "../GLOSSARY.md",
+            "../formal/README.md",
+        ):
+            path, frag = review.resolve_link(PROTOCOL, name)
+            self.assertTrue(path.is_file())
+        for target in (
+            "file:" + "/" * 3 + "sys/x",
+            "%2Ftmp/file",
+            "/" + PROTOCOL.name,
+            "~me/x",
+            "../.git/HEAD",
+            "../.GiT/x",
+            "../../outside",
+            "%2e%2e/%2e%2e/x",
+            "C:%5Ctmp%5Cx",
+            "file%3A/x",
+            "%00name",
+        ):
+            with self.subTest(target=target), self.assertRaises(RuntimeError):
+                self.inspect(self.doc + "\n[extra](" + target + ")")
+        self.assertIsNone(
+            review.resolve_link(PROTOCOL, "https://www.rfc-editor.org/rfc/rfc8949")
+        )
+
+    def test_discriminants(self):
+        self.assertEqual(set(core_wire.BODIES), set(range(22)))
+        self.assertEqual(set(core_wire.COMMANDS), {2, 3, 4, 5, 6, 7, 8, 17, 20})
+        for n, name in enumerate(protocol.TAGS):
+            text = f"`{n}` (`{name}`)" if 2 <= n <= 8 else f"`{name}` (`{n}`)"
+            with self.subTest(tag=n):
+                self.assertIn(text, self.doc)
+                with self.assertRaises(RuntimeError):
+                    self.inspect(self.doc.replace(text, "Unknown"))
+        for i in (0, 1):
+            self.assertNotEqual(core_wire.entry([None, 1, [i, None, 1]]), True)
+
+    def test_core_limits_and_repeated_tags(self):
+        for item in (
+            "MAX_LOG_FRAME_ENTRIES = 64",
+            "MAX_PACK_PAYLOAD_BYTES = 134_217_728",
+            "MAX_ARTIFACT_MEMBERS = 4_096",
+            "FASTCDC_NORMAL = 1_048_576",
+            "MAX_PACK_ENTRIES = 262_144",
+            "WRITER_READ_LEASE_MS = 10_000",
+            "MAX_UPLOAD_SESSION_LIFETIME_MS = 1_800_000",
+            "M = i64::MAX = 9_223_372_036_854_775_807",
+            "4 = PolicyOwner",
+            "10=ModuleMutate",
+            "2_592",
+            "4_627",
+            "29_792",
+            "wvn-jentry-v1",
+            "wvn-lock-graph-v1",
+            "wvn-recover-job-v1",
+            "0x003f_d90f_0353_0000",
+            "0x0007_d90f_0353_0000",
+            "10=ScopeManifest",
+            "`QueueTransition` (`16`)",
+            "tag: u8(0..21)",
+            "`S07` folded into `S06`",
+        ):
+            with self.subTest(item=item):
+                self.assertIn(item, self.doc)
+                with self.assertRaises(RuntimeError):
+                    self.inspect(self.doc.replace(item, "wrong"))
+
+    def test_projection_and_ring_assignment(self):
+        for text in (
+            *rings.MACHINES,
+            "[0, SegmentId]",
+            "[1, SegmentId]",
+            "abstract_projection: cbor",
+        ):
+            with self.subTest(item=text), self.assertRaises(RuntimeError):
+                self.inspect(self.doc.replace(text, "wrong"))
+        for id in rings.GROUPS:
+            with self.subTest(group=id):
+                rows = deepcopy(self.pins["obligations"])
+                rows[id]["ring"] = 1 - rows[id]["ring"]
+                with self.assertRaisesRegex(RuntimeError, "ring assignment"):
+                    review.decisions(rows)
+
+    def test_one_way_and_incorrect_links(self):
+        first = next(
+            line
+            for line in self.register.splitlines()
+            if line.startswith("| [PS-CORE-01]")
+        )
+        evidence = re.search(r"\[\w+\.\w+\]\([^)]+#L\d+\)", first)[0]
+        marker = re.search(
+            r"\*\*Conflict [A-Z]\d\d(?:, [A-Z]\d\d)*\*\* ",
+            self.register[self.register.index(first) :],
+        )
+        for old, new in (
+            (
+                "[PS-CORE-01](../docs/protocol-spec.md#L10)",
+                "[PS-CORE-01](../docs/protocol-spec.md#L3)",
+            ),
+            ("[A01](#L", "[A02](#L"),
+            ("[PS-CORE-01](#L", "[PS-CORE-02](#L"),
+            (evidence, ""),
+            (marker[0], "") if marker else (first, first + "\n" + first),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, self.register)
+                start = self.register.index(first) if not old.endswith("](#L") else 0
+                text = self.register[:start] + self.register[start:].replace(
+                    old, new, 1
+                )
+                with self.assertRaises(RuntimeError):
+                    self.check(text)
+
+    def test_git_widths(self):
+        for item in ("[0, bstr(20)]", "[1, bstr(32)]"):
+            with (
+                self.subTest(item=item),
+                self.assertRaisesRegex(RuntimeError, "protocol term"),
+            ):
+                self.inspect(self.doc.replace(item, "wrong"))
+
+    def test_cross_ring_reference(self):
+        self.assertEqual(protocol.MAPPED - protocol.SCOPE, set(rings.RING1))
+        for key, groups in protocol.CROSSINGS.items():
+            for group in groups:
+                with self.subTest(key=key, group=group):
+                    pins = deepcopy(self.pins["protocol"])
+                    row = pins[key]
+                    self.assertIn(group, row["groups"])
+                    row["groups"].remove(group)
+                    row.pop("blocks", None)
+                    with self.assertRaisesRegex(RuntimeError, "cross-ring"):
+                        protocol.validate(pins)
+        pins = deepcopy(self.pins["protocol"])
+        pins["PS-WIRE-LOG-03"]["groups"].append("E02")
+        with self.assertRaisesRegex(RuntimeError, "cross-ring"):
+            protocol.validate(pins)
+
+    def test_conflict_projection(self):
+        pins = deepcopy(self.pins)
+        choice = pins["obligations"]["S02"]
+        choice["spec"] = "Partial" if choice["spec"] == "Conflict" else "Conflict"
+        with self.assertRaisesRegex(RuntimeError, "blocker list"):
+            self.check(self.register, pins)
+        pins = deepcopy(self.pins["protocol"])
+        pins["PS-WIRE-LOG-01"]["blocks"] = ["V01"]
+        with self.assertRaisesRegex(RuntimeError, "conflict assignment"):
+            protocol.validate(pins)
+
+    def test_published_vectors(self):
+        import re
+
+        def values(n):
+            return [
+                bytes.fromhex(v)
+                for v in re.findall(
+                    r"(?<![a-f0-9])(?:[a-f0-9]{2}){5,}(?![a-f0-9])",
+                    self.doc.splitlines()[n - 1],
+                )
+            ]
+
+        for n, size in (
+            (101, 126),
+            (104, 5),
+            (105, 92),
+            (106, 167),
+            (107, 237),
+            (108, 98),
+            (111, 132),
+            (112, 132),
+            (118, 58),
+            (121, 93),
+            (123, 464),
+        ):
+            with self.subTest(n=n):
+                obj = max(values(n), key=len) if n != 104 else values(n)[0]
+                self.assertEqual(len(obj), size)
+                self.assertEqual(wire.encode(core_wire.canonical(obj)), obj)
+                with self.assertRaises(ValueError):
+                    core_wire.canonical(obj + b"\x00")
+                with self.assertRaises(ValueError):
+                    core_wire.canonical(obj[:-1])
+        for n in [118, 121]:
+            self.assertTrue(
+                core_wire.header(core_wire.canonical(max(values(n), key=len)))
+            )
+        self.assertTrue(
+            core_wire.settlement(core_wire.canonical(max(values(123), key=len)))
+        )
+        self.assertEqual(len([v for v in values(120) if len(v) == 32]), 16)
+
+    def test_all_log_shapes(self):
+        entries = list(core_vectors.entries())
+        self.assertEqual({e[1] for e in entries}, set(range(22)))
+        for obj in entries:
+            e = core_wire.canonical(wire.encode(obj))
+            with self.subTest(tag=obj[1]):
+                self.assertTrue(core_wire.entry(e))
+                self.assertFalse(core_wire.entry([e[0], e[1], e[2][:-1]]))
+                self.assertFalse(core_wire.entry([e[0], 22, e[2]]))
+                self.assertFalse(core_wire.entry([e[0], False, e[2]]))
+                self.assertFalse(core_wire.entry([e[0], e[1], e[2] + [None]]))
+
+    def test_release_discriminant(self):
+        pub = next(e for e in core_vectors.entries() if e[1] == 18 and e[2][0] == 0)
+        scope, t, (_, payload) = core_wire.canonical(wire.encode(pub))
+        self.assertFalse(core_wire.entry([scope, t, payload]))
+        self.assertTrue(core_wire.entry([scope, t, [0, payload]]))
+        self.assertFalse(core_wire.entry(["foreign", t, [0, payload]]))
+
+    def test_core_widths(self):
+        for pred, widths in (
+            (core_wire.digest, core_wire.DIGEST_SIZES),
+            (core_wire.signature, core_wire.SIGNATURE_SIZES),
+        ):
+            for alg, w in widths.items():
+                with self.subTest(alg=alg):
+                    for width in (w - 1, w, w + 1):
+                        self.assertEqual(pred([alg, bytes(width)]), width == w)
+                    self.assertFalse(pred([0, bytes(w)]))
+
+    def test_singleton_and_group_bounds(self):
+        item = core_vectors.issue()
+        for i in (0, 1, 2, 64, 65):
+            # Footprints are checked after shape recognition.
+            frame = core_vectors.frame([item] * i)
+            self.assertEqual(core_wire.shape(frame), 1 <= i <= 64)
+        for e in core_vectors.entries():
+            if e[1] in (0, 1, 20):
+                f = core_vectors.frame([e, item])
+                self.assertFalse(core_wire.shape(core_wire.canonical(wire.encode(f))))
+
+    def test_regression_vectors_are_separate(self):
+        frames, bad = vectors.auxiliary()
+        self.assertEqual(frames[4], wire.encode(vectors.BODY))
+        with self.assertRaisesRegex(ValueError, "ERR_MAP_KEY_ORDER"):
+            wire.decode(bad)
+        data, trees = pack_vectors.examples()
+        self.assertEqual((len(data), len(trees)), (1153, 1228))
+        self.assertEqual(len(tuple(pack_vectors.known_answers())), 8)
+        self.assertEqual(len(wave3_vectors.auxiliary()), 19)
+        self.assertEqual(len(tuple(wave3_vectors.known_answers())), 23)
+        self.assertFalse(core_wire.shape(wire.decode(frames[0])))
+
+    def test_supplement_is_distinct(self):
+        (_, ctrl, repo, failure, report, storage, build_id), table = (
+            history_vectors.inputs()
+        )
+        self.assertEqual(len(table), len(dict(table)))
+        self.assertEqual(ctrl[3][6][0][1][-1], wave3_vectors.COMMAND_ID)
+        self.assertNotEqual(ctrl[3], wave3_vectors.CONTROL)
+        self.assertEqual([x[2] for x in repo], list(range(7)))
+        self.assertEqual([x[6][0][0] for x in repo], [10, 4, 2, 8, 9, 12, 4])
+        self.assertEqual(failure[2][1][1][3], 2)
+        self.assertNotEqual(failure[1][:4], report[1][:4])
+        self.assertNotEqual(build_id, wave3_vectors.BUILD_ID)
+        self.assertNotEqual(repo[0][6][0][1][7], wave3_vectors.PARITY_ID)
+        self.assertEqual(len(storage), 5)
+        self.assertTrue(all(dict(table)[raw[:-64]] == key for _, raw, key in storage))
+
+    def test_mutations_only_change_one_occurrence(self):
+        data = [vectors.BODY, vectors.BODY]
+        for i, value in enumerate(vectors.MUTATIONS):
+            edited = vectors.change(data, [1, 2, 1, 1, i], value)
+            self.assertEqual(edited[0], data[0])
+            self.assertEqual(edited[1][2][1][1][i], value)
+            self.assertEqual(
+                vectors.change(edited, [1, 2, 1, 1, i], vectors.QB[i]), data
+            )
+
+    def test_map_order_compares_bytes(self):
+        # False and zero compare equal in Python. They are distinct protocol keys.
+        value = wire.Map(((0, None), (False, None)))
+        self.assertEqual(wire.decode(wire.encode(value)), value)
+        for raw in ("a200010002", "a2f4f600f6", "a262616101616202"):
+            with (
+                self.subTest(raw=raw),
+                self.assertRaisesRegex(ValueError, "ERR_MAP_KEY_ORDER"),
+            ):
+                wire.decode(bytes.fromhex(raw))
+
+
+if __name__ == "__main__":
+    unittest.main()

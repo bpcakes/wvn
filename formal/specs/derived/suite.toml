@@ -1,0 +1,49 @@
+title = "Changelog, Blame, Trigram and Symbol indexes"
+
+[lean.BlameRuns]
+namespace = "Wvn.BlameRuns"
+audit = ["contiguous", "coalesced", "lossless", "bounds", "complete", "unique"]
+
+[lean.CoreDerived]
+namespace = "Wvn.CoreDerived"
+audit = ["intervals", "prior", "memberBucket", "resolves", "sorted", "bucketBound", "symbolOverflow", "blobTrigrams"]
+
+[lean.DagPages]
+namespace = "Wvn.DagPages"
+audit = ["count", "rank", "piece", "layout", "readPieces", "contains", "exact", "tooWide"]
+
+[lean.DagReader]
+namespace = "Wvn.DagReader"
+audit = ["separate", "newGroup", "rejoin", "inverse", "recovered", "legal", "fields", "reads", "readRows", "roundtrip", "exact", "unique", "position", "headSlot", "bound", "identified"]
+
+[lean.DagSlots]
+namespace = "Wvn.DagSlots"
+audit = ["cons", "single", "insert", "exactEdges", "sameRelation", "exactReach", "exactBases", "older", "layout"]
+
+[lean.DerivedBounds]
+namespace = "Wvn.DerivedBounds"
+audit = ["notLonger", "submitted", "extend", "split", "ordered", "last", "longName", "largeOffset"]
+
+[lean.LineHistory]
+namespace = "Wvn.LineHistory"
+audit = ["parentFirst", "priority", "descends", "copySource", "samePath", "sufficient", "chain", "existsIff", "linked", "sameStep", "sameOrigin", "rebuild", "stableTie"]
+
+[lean.ParentRank]
+namespace = "Wvn.ParentRank"
+audit = ["membership", "once", "untouched", "baseFirst", "append", "noSkip", "extraBase"]
+
+[lean.SearchShard]
+namespace = "Wvn.SearchShard"
+audit = ["injective", "trigrams", "index", "postings", "smallFile", "noSingleSegment", "pages", "twoShards"]
+
+[lean.SymbolPages]
+namespace = "Wvn.SymbolPages"
+audit = ["join", "cut", "symbol", "noWrapping"]
+
+[lean.TrigramCoverage]
+namespace = "Wvn.TrigramCoverage"
+audit = ["printable", "unique", "present", "length", "distinct", "whole", "segmentLimit", "partitioned"]
+
+[lean.WideSymbol]
+namespace = "Wvn.WideSymbol"
+audit = ["limit", "settled", "short", "concat", "more", "run", "block", "repeats", "suffix", "offsets", "admitted"]

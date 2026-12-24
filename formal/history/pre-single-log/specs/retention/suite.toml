@@ -1,0 +1,328 @@
+title = "Backup snapshots, Reader pins and restore"
+
+[lean.BackupExample]
+namespace = "Wvn.BackupExample"
+audit = ["delayedCut", "changeOnlyRoots", "sealedBackup", "lateInstall"]
+
+[lean.CopyBackup]
+namespace = "Wvn.Copy"
+audit = ["continuous", "exactCopies", "standalone", "rejectPartial"]
+
+[lean.ReaderPins]
+namespace = "Wvn.ReaderPins"
+audit = [
+    "success", "independent", "fresh", "spent", "backward",
+    "postRead", "preventsReap", "certified", "discard",
+]
+
+[lean.Restore]
+namespace = "Wvn.Restore"
+audit = ["shrink", "safe", "stillProtected", "close", "stalls", "noLateAdmission"]
+
+[lean.RetentionSafety]
+namespace = "Wvn.Retention"
+audit = ["keepValid", "untilDeadline", "anyRestore"]
+
+[lean.Snapshot]
+namespace = "Wvn.Snapshot"
+audit = [
+    "reservation", "protectedCut", "register", "both", "exactBinding",
+    "retainIdentity", "acknowledge",
+]
+
+[lean.ClockCeiling]
+namespace = "Wvn.ClockCeiling"
+audit = [
+    "dominates", "noRevival", "liveBefore", "checkedStep", "overflow",
+    "lostCeiling", "repeatedAdvance", "skewBoundary",
+]
+
+[lean.VectorBackup]
+namespace = "Wvn.VectorBackup"
+audit = [
+    "exactSeal", "sameDatabase", "missingRow", "postCut", "catchUp",
+    "exactCount", "changedCursor", "noAckOnStaging",
+]
+
+[lean.RestoreBarrier]
+namespace = "Wvn.RestoreBarrier"
+audit = [
+    "restoreFits", "frames", "finalFrame", "preFinal", "laterBegin",
+    "laterFinal", "atBarrier", "roster", "postBackup", "noOpenBegin",
+    "newerFinal", "resumed", "current", "noPending", "afterInstall",
+    "replayToTip", "postCutDenial", "noOrphan", "suffixMatters", "synced",
+    "allActive", "noInheritedOpen", "beforeFence", "inheritsWithoutWrite", "openBeforeFence",
+    "noMissingSync", "delayedAll",
+]
+
+[lean.RestoreExample]
+namespace = "Wvn.RestoreExample"
+audit = [
+    "single", "left", "right", "live", "one",
+    "two", "full", "initial", "reopen", "projected",
+    "ready", "syncThenBarrier", "registeredDuring",
+]
+
+[lean.RestoreMaximum]
+namespace = "Wvn.RestoreMaximum"
+audit = [
+    "upper", "contains", "nextExact", "greater", "retry",
+    "floorBound", "clockExact", "examples",
+]
+
+[lean.RestoreProjection]
+namespace = "Wvn.RestoreProjection"
+audit = [
+    "collected", "atOrdinal", "retained", "durable", "admission",
+    "unpaid", "complete", "noInheritedFrame", "ordered", "collision",
+    "rescan", "generationStop", "clockStop",
+]
+
+[lean.PrivateRead]
+namespace = "Wvn.PrivateRead"
+audit = [
+    "advances", "pin", "continuous", "protectedCopy", "linked",
+    "exactExport", "output", "terminated",
+]
+
+[lean.ExportNames]
+namespace = "Wvn.ExportNames"
+audit = [
+    "reserved", "staging", "excluded", "disjoint", "injective",
+    "exact", "preserve", "cleanup", "aliasNames", "fixedWidth",
+    "holdInjective",
+]
+
+[lean.ExportCommit]
+namespace = "Wvn.ExportCommit"
+audit = [
+    "exact", "rejects", "interval", "currentPath", "cap",
+    "privateCopy", "complete", "terminalOnly", "quarantine", "durableSweep",
+    "stranded",
+]
+
+[lean.SealCoverage]
+namespace = "Wvn.SealCoverage"
+audit = ["impossible", "distinct", "lossless", "rosterBound", "missingZero"]
+
+[lean.CutVector]
+namespace = "Wvn.CutVector"
+audit = [
+    "control", "repo", "uniqueExact", "keyTrans", "keyTotal",
+    "keyUnique", "cellTrans", "cellTotal", "cellUnique", "sortedUnique",
+    "sameCellsExact", "legalExact", "preCut", "payload", "acceptance",
+    "reorder", "endpoints", "exactRoster", "differentKeys", "noAlias",
+]
+
+[lean.ExportBytes]
+namespace = "Wvn.ExportBytes"
+audit = [
+    "each", "privateUntilCommit", "concatenate", "joined", "continuousCopy",
+    "stages", "standalone", "currentRead",
+]
+
+[lean.ExportRoot]
+namespace = "Wvn.ExportRoot"
+audit = [
+    "service", "privacy", "retains", "durable", "neverReuse",
+    "integrity", "survivesSweep", "reachableDiscard", "needHistory", "noHistoryFromDirs",
+]
+
+[lean.SealPages]
+namespace = "Wvn.SealPages"
+audit = [
+    "exact", "cardinality", "capacity", "noDuplicates", "position",
+    "missing", "active",
+]
+
+[lean.ExportGraph]
+namespace = "Wvn.ExportGraph"
+audit = ["roundtrip", "noMore", "pastFlush", "onState"]
+
+[lean.BackupBundle]
+namespace = "Wvn.BackupBundle"
+audit = ["anchored", "vectorCut", "sameCursor", "exactPages", "rawAt"]
+
+[lean.ExportAuthority]
+namespace = "Wvn.ExportAuthority"
+audit = [
+    "pathInj", "bound", "finalCut", "published", "intervals",
+    "protectedCopy", "reserved", "permanent", "crashedBeforeStage", "project",
+]
+
+[tlc.Backup]
+scope = "Offline maintenance stress case. One local Reader pin, one retirement, expiry, purge, renewal and abort."
+states = 101
+progress = ["FinishesOrAborts"]
+witnesses = ["NoBackupWitness"]
+invariants = ["DiscardOnAbort"]
+[tlc.Backup.controls]
+RowOnly = "CompleteOnlyWithContinuousPin"
+EqualEpoch = "PinProtectsSnapshot"
+AllListed = "PinProtectsSnapshot"
+
+[tlc.InstallHold]
+scope = "Two selections of one snapshot, a delayed cleanup, expiry and restart before or after release."
+states = 58
+progress = ["Finishes"]
+witnesses = ["NoLostReply", "NoLateAttempt", "NoCleanRestart"]
+[tlc.InstallHold.controls]
+BackupIdOnly = "Protected"
+AlwaysStartOver = "Protected"
+SkipCommit = "Installed"
+
+[tlc.ManifestCut]
+scope = "Older A, newer B, two independent uploads, a conditional commitment, restore and an orphan scrub while retention remains live."
+states = 36
+progress = ["Finishes"]
+witnesses = ["NoRestoredB", "NoLateSeal", "NoStagedOnly", "NoUnacknowledged"]
+[tlc.ManifestCut.controls]
+EveryManifest = "CompleteFiles"
+BothFiles = "NoMissingPack"
+NoBarrier = "CommittedPinned"
+IgnoreSeal = "CommittedPinned"
+
+[tlc.RestoreOrder]
+scope = "One older cut, one interruption and external obligations including Taint and signer revocation."
+states = 39
+progress = ["Finishes"]
+witnesses = ["NoRetry", "NoLateInstall", "NoImmediate"]
+[tlc.RestoreOrder.controls]
+LockedGeneration = "NoLockedIO"
+LockedRelease = "NoLockedIO"
+OnlyLocalGeneration = "Fenced"
+OpenBeforeCommit = "OnlyReady"
+ReleaseBeforeCommit = "Protected"
+OnlyReleaseExpired = "NoLeakedHold"
+SkipTaintLedger = "NoOldReceipt"
+SkipSignerLedger = "NoRevivedSigner"
+DropExternalObligation = "Replay"
+
+[tlc.Retention]
+scope = "Two Backup snapshots, three Packs, metadata-only reuse, separate database and manifest uploads, expiry during restore, reclamation and restart."
+states = 2609
+progress = ["Finishes"]
+witnesses = [
+    "NoLaterBackup", "NoDiscard", "NoAfterExpiry", "NoReuseCut", "NoProtectedInstall",
+    "NoInstalledB",
+]
+[tlc.Retention.controls]
+SkipEquality = "ExactManifest"
+NoFinalExpiry = "AdmissibleSeal"
+IgnoreBackup = "Restorable"
+OldDatabaseOnly = "Restorable"
+UseBookedRoots = "Metadata"
+SkipDB = "CompleteUpload"
+LoseRestoreHold = "RestoreProtected"
+
+[tlc.ProjectionCut]
+scope = "A control frame and two Repository shards in arbitrary order, one projected frame lag, pinned vectors, window with Retract and additive packs."
+states = 778
+progress = ["Installed"]
+witnesses = ["NoBefore", "NoAfter", "NoProjectionLag", "NoSkew", "NoOverlap"]
+invariants = ["CutMatches", "Once"]
+[tlc.ProjectionCut.controls]
+RemoteTip = "NoSkippedPrefix"
+StartAtZero = "Once"
+FreshReader = "CutMatches"
+UseHeadAtRecovery = "CompleteReplay"
+LoseKeys = "ExactPacks"
+Scalar = "NoSkippedPrefix"
+EarlyPrefix = "Once"
+
+[tlc.InstallMarker]
+scope = "Three complete install identities, two Repository barriers, interrupted newer restore, crash at each local phase, blocked deletion and recovery before traffic."
+states = 75
+progress = ["Opens"]
+witnesses = ["NoOldPair", "NoPendingMarker", "NoFinalCleanup", "NoResume", "NoOpenRestart", "NoRepair"]
+invariants = ["Newest", "LiveDatabase", "MarkerMatches"]
+[tlc.InstallMarker.controls]
+PairOnly = "Newest"
+StagedAsLive = "LiveDatabase"
+DropMarker = "MarkerMatches"
+ReleaseAtBarrier = "HoldUntilLive"
+FinalizeOnly = "NoOpenRestore"
+GenerationOnly = "MarkerMatches"
+SkipRefs = "Referenced"
+NoCheckpoint = "MainOnly"
+IgnoreDelete = "NoDeletion"
+
+[tlc.RestoreVector]
+scope = "One pinned cut, a post-cut Repository, a pending revocation and delayed ordinal writes on two shards. The checked refinement finishes SyncControl before closing each shard."
+states = 143
+progress = ["Converges"]
+witnesses = ["NoBothBefore", "NoBothAfter", "NoSplit", "NoLateRepo"]
+invariants = ["Complete", "Exact", "NoLateLanding"]
+[tlc.RestoreVector.controls]
+OldRoster = "Complete"
+SkipWinner = "Suffix"
+OnceMore = "Once"
+SyncAfterBarrier = "Exact"
+FinalizeEarly = "Closed"
+SkipRevoke = "Revoked"
+ChooseNewSlot = "NoLateLanding"
+StaleCursor = "Bounded"
+
+[tlc.ReopenSuffix]
+scope = "A matching completed restore, one later Repository, two later BeginRevoke operations, two Repository cursors and one additional restart"
+states = 224
+progress = ["Ready"]
+witnesses = ["NoRecovered", "NoInterleaved", "NoReplay", "NoExtraRepository", "NoOneSettled"]
+invariants = ["CurrentControl", "AtAck", "Projected", "Prefix", "Unique", "ResumeSafe"]
+[tlc.ReopenSuffix.controls]
+StopAtBarrier = "CurrentControl"
+OldMap = "AtAck"
+SubjectOnly = "AtAck"
+AckAfterPut = "Projected"
+ForgetFinal = "ResumeSafe"
+
+[tlc.HostInstall]
+scope = "Fourteen host persistence steps, one restart at any nonempty prefix, either durable outcome of each unflushed rename and complete restaging."
+states = 256
+progress = ["Terminates"]
+witnesses = ["NoMixed","NoRepair","NoOldPair","NoMarkerWin","NoMarkerLoss"]
+invariants = ["Ordered"]
+[tlc.HostInstall.controls]
+NoTruncate = "Standalone"
+NoVerify = "Standalone"
+NoDataFlush = "Standalone"
+NoStageFlush = "Standalone"
+Sidecar = "Quiescent"
+NoLiveFlush = "DurableDB"
+NoTempFlush = "DurableTemp"
+NoMarkerFlush = "DurableMarker"
+Pair = "Latest"
+
+[tlc.PrivateIntervals]
+scope = "Two private intervals, expiry, cancellation, stream authorization, I/O failure and crash. sharded MUT-S07-01 restart cleanup or quarantine. Assumes separate names."
+states = 235
+progress = ["Terminates"]
+witnesses = ["NoSeal","NoExpiry","NoInterrupted","NoRevoked","NoOffline","NoFull"]
+[tlc.PrivateIntervals.controls]
+Early = "Protected"
+Expired = "Protected"
+Revoked = "Protected"
+Cancelled = "Protected"
+Partial = "Whole"
+Silent = "Explicit"
+Abandon = "Clean"
+Leak = "Clean"
+
+[tlc.ExportRecovery]
+scope = "Private interval, two renewals, staged files, disjoint atomic rename, both parent flushes, interrupted sweep, pin release and fail-closed quarantine."
+states = 391
+projection = { edges = 549, compared = 549, cases = 2325, sha256 = "f84fa4ccd9b9f54a678abac7931d50b531080a32fbc9647e46f23c4527a5e052" }
+progress = ["Terminates"]
+witnesses = ["NoReset","NoSibling","NoQuarantine","NoRollback","NoComplete","NoStream","NoCancelled","NoUndoRename","NoParentFailure","NoSweepFailure","NoLateSibling"]
+invariants = ["ClosedPin"]
+[tlc.ExportRecovery.controls]
+SavepointRelease = "Certified"
+StaleAuthorization = "Checked"
+SkipFlush = "Flushed"
+LateRelease = "NoLate"
+Silent = "Terminal"
+ServeResidue = "Quarantine"
+AliasSweep = "Kept"
+EarlyAck = "AckDurable"
+SkipFinal = "FinalRenewal"
+IgnoreFlush = "Clean"

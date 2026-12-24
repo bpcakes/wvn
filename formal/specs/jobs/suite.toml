@@ -1,0 +1,85 @@
+title = "Runner dispatch, settlement, recovery and signed diagnostic evidence"
+
+[lean.CheckSettlementGraph]
+namespace = "Wvn.CheckSettlementGraph"
+audit = ["roundtrip", "injective", "retry", "localOnly", "versionZero", "threeCuts", "onState"]
+
+[lean.ColdJob]
+namespace = "Wvn.ColdJob"
+audit = ["verified", "hashBound", "deterministic", "neverStarted", "dispatchBeforeRetry", "dispatched", "contract", "preimage"]
+
+[lean.DiagnosticReplay]
+namespace = "Wvn.DiagnosticReplay"
+audit = ["checked", "historical", "neverSupplied", "absence", "erasedBefore"]
+
+[lean.EffectBatch]
+namespace = "Wvn.EffectBatch"
+audit = ["exactKeys", "symmetric", "distinct", "prior", "stable", "checked", "permute", "serial", "serialOrder", "anyOrder", "sameDecision", "future", "atCut", "excluded", "preserved", "reachable", "restart"]
+
+[lean.EffectJournal]
+namespace = "Wvn.EffectJournal"
+audit = ["issuedOnce", "replacement", "confirmed", "retryAtSameCut", "noSubstitution", "remembers", "afterRestart", "conflictAcrossAttempts", "moduleKeys"]
+
+[lean.FailureOrigin]
+namespace = "Wvn.FailureOrigin"
+audit = ["incomplete", "failure", "guarded"]
+
+[lean.LeaseBinding]
+namespace = "Wvn.LeaseBinding"
+audit = ["openInput", "dispatchCut", "beforeLease", "granted", "both"]
+
+[lean.LeaseSettlement]
+namespace = "Wvn.LeaseSettlement"
+audit = ["witness", "failure", "sameBase", "pass", "matched", "wrongBase"]
+
+[lean.PrefixJobs]
+namespace = "Wvn.PrefixJobs"
+audit = ["granted", "inspected", "earlier", "exactFrame"]
+
+[lean.RecoveryReply]
+namespace = "Wvn.RecoveryReply"
+audit = ["binding", "signed", "stopOnly", "closes", "deny"]
+
+[lean.RetryProvenance]
+namespace = "Wvn.RetryProvenance"
+audit = ["origin", "slot", "current", "external", "decode", "located", "signed", "afterRestart"]
+
+[lean.RunnerLease]
+namespace = "Wvn.RunnerLease"
+audit = ["width", "skipIff", "dispatchIff", "earlier", "encoded", "admissible", "parity"]
+
+[lean.RunnerLedger]
+namespace = "Wvn.RunnerLedger"
+audit = ["initial", "send", "one", "refines", "oncePerAttempt", "fencedStart", "afterRestart", "serialReplacement", "noEarlyRedispatch", "strictRefines", "serial", "requestLimit", "neverStartedRetry"]
+
+[lean.RunnerPrefix]
+namespace = "Wvn.RunnerPrefix"
+audit = ["extracted", "historical", "stable", "exactGrant", "known", "exactCut", "both", "stop", "simultaneous", "withdrawn"]
+
+[tlc.CheckSettlementMachine]
+scope = "Prior dispatch, one narrow Check, active and sibling Pack closures, loss of a qualification grant at three cuts, and two taint counters. A separate ExternalEffect operation has four settlement outcomes and a possible ledger recovery before the replacement decision."
+states = 1460
+progress = ["Finish"]
+witnesses = ["NoRecovery", "NoTermination", "NoLocal", "NoRedaction", "NoPriorPage", "NoGrantChange", "NoRestoredGrant", "NoRestartRetry", "NoPassedStop", "NoFailedStop", "NoCancelledStop"]
+[tlc.CheckSettlementMachine.controls]
+RetryRunning = "OneExecution"
+ForgetStop = "OneExecution"
+Sibling = "OwnClosure"
+CrossRoot = "Satisfied"
+OldScope = "Satisfied"
+OldEpoch = "Satisfied"
+NoDispatch = "HasDispatch"
+SiblingPage = "HasPage"
+SkipSettlementGrant = "AtProof"
+SkipParityGrant = "AtProof"
+SkipCurrentGrant = "Satisfied"
+DoubleOffer = "EffectFence"
+PendingRetry = "EffectFence"
+UnloggedStop = "EffectFence"
+RetryOther = "EffectFence"
+LostLedger = "EffectFence"
+[tlc.CheckSettlementMachine.projection]
+edges = 3985
+compared = 3985
+cases = 10552
+sha256 = "92da33a713e1f883c0a0b9a2ffa3a0e276b1aa114d4f6e5ca4f6843c63087b5f"

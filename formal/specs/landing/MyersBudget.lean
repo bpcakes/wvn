@@ -1,0 +1,384 @@
+import MyersCost
+import LineMerge
+
+/- PS-MUT-LAND-01. Bound Myers
+   expansions across a whole alignment. A frontier point costs one
+   unit and each additional equal line costs one. Construct the complete
+   level before selecting the first finish, just like MatchingBlock.wave.
+   Charge before the line probe. Exhaustion never returns an empty match
+   as a substitute for an answer. This is a count of line operations,
+   not a wall clock or a claim about the full Patience implementation. -/
+namespace Wvn.MyersBudget
+open MatchingBlock
+open MyersCost (visits)
+
+abbrev Run (α : Type) := Nat → Option (α × Nat)
+
+def probe (a b : File) : Nat → Cursor → Run Cursor
+  | _,_,0 => none
+  | 0,c,f+1 => some (c,f)
+  | k+1,c,f+1 => if same a b c then probe a b k (keep c) f else some (c,f)
+
+def diagonal (a b : File) (c : Cursor) := probe a b (a.size-c.x) c
+
+theorem probed (ok : probe a b k c fuel = some (d,left)) :
+    d = snake a b k c ∧ left < fuel := by
+  induction k generalizing c fuel with
+  | zero =>
+    cases fuel <;> simp [probe] at ok
+    obtain ⟨rfl,rfl⟩ := ok
+    exact ⟨rfl,Nat.lt_succ_self _⟩
+  | succ k ih =>
+    cases fuel with
+    | zero => contradiction
+    | succ f =>
+      rw [probe] at ok
+      rw [snake]
+      by_cases cont : same a b c
+      · rw [if_pos cont] at ok ⊢
+        obtain ⟨eq,lt⟩ := ih ok
+        exact ⟨eq,Nat.lt_succ_of_lt lt⟩
+      · rw [if_neg cont] at ok ⊢
+        cases ok
+        exact ⟨rfl,Nat.lt_succ_self _⟩
+
+def row (a b : File) : Cursor → List Cursor → Run (List Cursor)
+  | l,[],n => do
+    let (x,m) ← diagonal a b (right l) n
+    return ([x],m)
+  | l,r::rs,n => do
+    let (x,m) ← diagonal a b (choose l r) n
+    let (xs,z) ← row a b r rs m
+    return (x::xs,z)
+
+theorem rowOK (ok : row a b l xs fuel = some (ds,left)) :
+    ds = interior a b l xs ∧ left + ds.length ≤ fuel := by
+  induction xs generalizing l fuel ds with
+  | nil =>
+    simp [row,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,yes,rfl⟩ := ok
+    obtain ⟨eq,spent⟩ := probed yes
+    exact ⟨by rw [eq]; rfl,spent⟩
+  | cons r rs ih =>
+    simp [row,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,m,yes,ys,more,rfl⟩ := ok
+    obtain ⟨eq,spent⟩ := probed yes
+    obtain ⟨tail,used⟩ := ih more
+    refine ⟨by rw [eq,tail]; rfl,?_⟩
+    rw [List.length_cons]; omega
+
+def level (a b : File) : List Cursor → Run (List Cursor)
+  | [],n => do
+    let (x,m) ← diagonal a b zero n
+    return ([x],m)
+  | c::cs,n => do
+    let (x,m) ← diagonal a b (down c) n
+    let (xs,z) ← row a b c cs m
+    return (x::xs,z)
+
+theorem levelOK (ok : level a b prev fuel = some (ds,left)) :
+    ds = wave a b prev ∧ left + ds.length ≤ fuel := by
+  cases prev with
+  | nil =>
+    simp [level,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,yes,rfl⟩ := ok
+    obtain ⟨eq,spent⟩ := probed yes
+    exact ⟨by rw [eq]; rfl,spent⟩
+  | cons c cs =>
+    simp [level,Option.bind_eq_some_iff] at ok
+    obtain ⟨x,m,yes,ys,more,rfl⟩ := ok
+    obtain ⟨eq,spent⟩ := probed yes
+    obtain ⟨tail,used⟩ := rowOK more
+    refine ⟨by rw [eq,tail]; rfl,?_⟩
+    rw [List.length_cons]; omega
+
+def loop (a b : File) : Nat → List Cursor → Run (List Pair)
+  | 0,_,_ => none
+  | k+1,prev,n => do
+    let (ds,m) ← level a b prev n
+    match ds.find? (done a b) with
+    | some c => return (c.pairs.reverse,m)
+    | none => loop a b k ds m
+
+theorem result (ok : loop a b k prev fuel = some (ps,left)) :
+    ps = search a b k prev ∧ left + visits a b k prev ≤ fuel := by
+  induction k generalizing prev fuel with
+  | zero => contradiction
+  | succ k ih =>
+    simp [loop,Option.bind_eq_some_iff] at ok
+    obtain ⟨ds,m,read,out⟩ := ok
+    obtain ⟨rfl,used⟩ := levelOK read
+    rw [search,visits]
+    cases hit : (wave a b prev).find? (done a b) with
+    | none =>
+      simp only [hit] at out
+      obtain ⟨eq,le⟩ := ih out
+      exact ⟨eq,by simp; omega⟩
+    | some c =>
+      simp [hit] at out
+      obtain ⟨rfl,rfl⟩ := out
+      exact ⟨rfl,by simp; omega⟩
+
+def limited (a b : File) (n : Nat) :=
+  if a.isEmpty || b.isEmpty then some ([],n)
+  else loop a b (a.size+b.size+1) [] n
+
+theorem correct (ok : limited a b n = some (ps,left)) : ps = myers a b ∧ left ≤ n := by
+  unfold limited at ok
+  unfold myers
+  split at ok
+  · rename_i h; rw [if_pos h]; cases ok; exact ⟨rfl,Nat.le_refl _⟩
+  · rename_i h; rw [if_neg h]
+    obtain ⟨eq,spent⟩ := result ok
+    exact ⟨eq,by omega⟩
+
+theorem reject (apart : MyersCost.Apart a b) (lhs : a.isEmpty = false)
+    (rhs : b.isEmpty = false) (size : n = a.size + b.size)
+    (short : 2*budget < n*(n+1)) : limited a b budget = none := by
+  simp [limited,lhs,rhs]
+  cases hit : loop a b (a.size+b.size+1) [] budget with
+  | none => rfl
+  | some p =>
+    obtain ⟨ps,left⟩ := p
+    have := (result hit).2
+    have lb := MyersCost.quadratic apart size
+    rw [size] at lb short
+    omega
+
+open PatienceAlignment (move run common anchors link align)
+
+abbrev Match := File → File → Run (List Pair)
+def refines (worker : Match) (original : File → File → List Pair) : Prop :=
+  ∀ a b n ps left, worker a b n = some (ps,left) → ps = original a b ∧ left ≤ n
+
+def weave (recur : Match) (a b : File) : Nat → Nat → List Pair → Run (List Pair)
+  | l,r,[],n => do
+    let (xs,m) ← recur (a.extract l) (b.extract r) n
+    return (move l r xs,m)
+  | l,r,(i,j)::ps,n => do
+    let (xs,m) ← recur (a.extract l i) (b.extract r j) n
+    let (ys,z) ← weave recur a b (i+1) (j+1) ps m
+    return (move l r xs ++ (i,j)::ys,z)
+
+theorem shared (small : refines recur original)
+    (ok : weave recur a b l r ps n = some (xs,left)) :
+    xs = link original a b l r ps ∧ left ≤ n := by
+  induction ps generalizing l r n xs with
+  | nil =>
+    simp [weave,Option.bind_eq_some_iff] at ok
+    obtain ⟨v,h,rfl⟩ := ok
+    obtain ⟨eq,le⟩ := small _ _ _ _ _ h
+    exact ⟨by rw [eq]; rfl,le⟩
+  | cons p ps ih =>
+    obtain ⟨i,j⟩ := p
+    simp [weave,Option.bind_eq_some_iff] at ok
+    obtain ⟨v,m,h,tail,yes,rfl⟩ := ok
+    obtain ⟨eq,le⟩ := small _ _ _ _ _ h
+    obtain ⟨more,lt⟩ := ih yes
+    exact ⟨by rw [eq,more]; rfl,Nat.le_trans lt le⟩
+
+def middle (worker : Match) (a b : File) (n : Nat) :=
+  if a.isEmpty || b.isEmpty then some ([],n) else
+  match anchors a b with
+  | [] => limited a b n
+  | ps => weave worker a b 0 0 ps n
+
+theorem middleOK (small : refines worker original)
+    (ok : middle worker a b n = some (xs,left)) :
+    xs = (if a.isEmpty || b.isEmpty then [] else
+          match anchors a b with
+          | [] => myers a b
+          | ps => link original a b 0 0 ps) ∧ left ≤ n := by
+  unfold middle at ok
+  split at ok
+  · rename_i h; rw [if_pos h]; cases ok; exact ⟨rfl,Nat.le_refl _⟩
+  · rename_i h; rw [if_neg h]
+    cases hit : anchors a b with
+    | nil => rw [hit] at ok; exact correct ok
+    | cons => rw [hit] at ok; exact shared small ok
+
+def patched : Nat → Match
+  | 0,_,_,_ => none
+  | k+1,a,b,n => do
+    if a.isEmpty || b.isEmpty then return ([],n) else
+    let p := common a b
+    let x := a.extract p
+    let y := b.extract p
+    let s := common x.reverse y.reverse
+    let (xs,left) ← middle (patched k) (x.extract 0 (x.size-s)) (y.extract 0 (y.size-s)) n
+    return (run 0 0 p ++ move p p xs ++ run (a.size-s) (b.size-s) s,left)
+
+theorem alignment (k : Nat) : refines (patched k) (align k) := by
+  induction k with
+  | zero => intro _ _ _ _ _ h; contradiction
+  | succ k ih =>
+    intro a b n xs left ok
+    rw [patched] at ok
+    rw [align]
+    split at ok
+    · rename_i h; rw [if_pos h]; cases ok; exact ⟨rfl,Nat.le_refl _⟩
+    · rename_i h; rw [if_neg h]
+      simp only [bind,pure,Option.bind_eq_some_iff] at ok
+      obtain ⟨⟨ps,m⟩,good,out⟩ := ok
+      obtain ⟨eq,le⟩ := middleOK ih good
+      cases Option.some.inj out
+      refine ⟨?_,le⟩
+      simp only [eq]
+      generalize common a b = p
+      generalize (a.extract p) = x
+      generalize (b.extract p) = y
+      generalize common x.reverse y.reverse = s
+      generalize (x.extract 0 (x.size-s)) = u
+      generalize (y.extract 0 (y.size-s)) = v
+      cases anchors u v <;> rfl
+
+def matching (a b : File) (fuel : Nat) : Option (List Pair × Nat) := do
+  let (ps,left) ← patched (min a.size b.size+1) a b fuel
+  guard (PatienceAlignment.check a b 0 0 ps)
+  return (ps,left)
+
+theorem equivalent (ok : matching a b budget = some (ps,left)) :
+    PatienceAlignment.matching a b = some ps ∧ left ≤ budget := by
+  simp [matching,guard,Option.bind_eq_some_iff] at ok
+  obtain ⟨_,_,call,good,rfl,rfl⟩ := ok
+  obtain ⟨eq,le⟩ := alignment _ _ _ _ _ _ call
+  exact ⟨by simp [PatienceAlignment.matching,← eq,good,guard],le⟩
+
+
+-- Charge both alignments to the same allowance and run the existing
+-- canonical hunk and diff3 checks on the actual metered result.
+open TextLines (Raw lines lf)
+open LineEdits (Edit pieces before after locate)
+open LineClusters (clusters scan)
+
+def script (a b : Lines) (n : Nat) : Option (List Edit × Nat) := do
+  let (ps,left) ← matching a.toArray b.toArray n
+  let spans := CanonicalHunks.normalize a.toArray b.toArray
+    (CanonicalHunks.raw a.toArray.size b.toArray.size 0 0 ps)
+  let cs := pieces a.toArray b.toArray 0 spans
+  guard (cs.flatMap before = a ∧ cs.flatMap after = b)
+  return (locate cs 0,left)
+
+theorem edits (ok : script a b n = some (es,left)) :
+    LineEdits.edits a b = some es ∧ left ≤ n := by
+  simp [script,guard,Option.bind_eq_some_iff] at ok
+  obtain ⟨ps,_,hit,good,rfl,rfl⟩ := ok
+  obtain ⟨exactPs,le⟩ := equivalent hit
+  exact ⟨by simp [LineEdits.edits,LineEdits.partition,CanonicalHunks.hunks,
+    exactPs,guard,good],le⟩
+
+def join (x a b : Lines) (n : Nat) : Option (Lines × Nat) := do
+  let (left,k) ← script x a n
+  let (right,rest) ← script x b k
+  let out ← LineMerge.applyGroups x.toArray 0 (clusters (scan left right))
+  return (out,rest)
+
+theorem clean (ok : join x a b n = some (out,left)) :
+    LineMerge.merged x a b = some out ∧ left ≤ n := by
+  simp [join,Option.bind_eq_some_iff] at ok
+  obtain ⟨l,k,a1,r,_,b1,_,both,rfl,rfl⟩ := ok
+  obtain ⟨eq1,le⟩ := edits a1
+  obtain ⟨eq2,lt⟩ := edits b1
+  exact ⟨by simpa [LineMerge.merged,eq1,eq2] using both,Nat.le_trans lt le⟩
+
+def allowance : Nat := 262144
+
+def binary (x a b : Raw) :=
+  x.contains 0 || a.contains 0 || b.contains 0
+
+def bounded (x a b : Raw) :=
+  decide (x.length ≤ 262144 ∧ a.length ≤ 262144 ∧ b.length ≤ 262144)
+
+def merge (x a b : Raw) (n : Nat) :=
+  if a = b then some (a,n) else
+  if a = x then some (b,n) else
+  if b = x then some (a,n) else
+  if binary x a b || !bounded x a b then none else
+  (join (lines lf x) (lines lf a) (lines lf b) n).map fun (out,left) => (out.flatten,left)
+
+theorem transfer (ok : merge x a b n = some (out,left)) :
+    LineMerge.merge x a b = some out ∧ left ≤ n := by
+  unfold merge at ok
+  unfold LineMerge.merge
+  split at ok
+  · rename_i h; rw [if_pos h]; cases ok; exact ⟨rfl,Nat.le_refl _⟩
+  rename_i h
+  rw [if_neg h]
+  split at ok
+  · rename_i h; rw [if_pos h]; cases ok; exact ⟨rfl,Nat.le_refl _⟩
+  rename_i h₂
+  rw [if_neg h₂]
+  split at ok
+  · rename_i h; rw [if_pos h]; cases ok; exact ⟨rfl,Nat.le_refl _⟩
+  rename_i h₃
+  rw [if_neg h₃]
+  split at ok
+  · contradiction
+  obtain ⟨⟨ys,m⟩,admitted,eq⟩ := Option.map_eq_some_iff.mp ok
+  obtain ⟨exactMerge,le⟩ := clean admitted
+  cases eq
+  rw [exactMerge]
+  exact ⟨rfl,le⟩
+
+theorem noApproval (conflict : LineMerge.merge x a b = none) :
+    merge x a b budget = none := by
+  cases ok : merge x a b budget with
+  | none => rfl
+  | some p =>
+    obtain ⟨out,n⟩ := p
+    have := (transfer ok).1
+    rw [conflict] at this
+    contradiction
+
+theorem binaryConflict (ab : a ≠ b) (ax : a ≠ x) (bx : b ≠ x)
+    (nul : binary x a b = true) : merge x a b n = none := by
+  simp [merge,ab,ax,bx,nul]
+
+theorem trivial (x y : Raw) (n : Nat) :
+    merge x y y n = some (y,n) ∧ merge x x y n = some (y,n) ∧ merge x y x n = some (y,n) := by
+  by_cases h : x = y
+  · subst x; simp [merge]
+  · simp [merge,h,Ne.symm h]
+
+theorem nontrivial (ab : a ≠ b) (ax : a ≠ x) (bx : b ≠ x)
+    (ok : merge x a b allowance = some (out,left)) :
+    binary x a b = false ∧
+    (lines lf x).length ≤ 262144 ∧ (lines lf a).length ≤ 262144 ∧
+    (lines lf b).length ≤ 262144 ∧ left ≤ allowance ∧ LineMerge.merge x a b = some out := by
+  obtain ⟨eq,le⟩ := transfer ok
+  simp only [merge,if_neg ab,if_neg ax,if_neg bx] at ok
+  split at ok
+  · contradiction
+  · rename_i h
+    simp [bounded] at h
+    exact ⟨h.1,TextLines.bounded x lf h.2.1,TextLines.bounded a lf h.2.2.1,
+      TextLines.bounded b lf h.2.2.2,le,eq⟩
+
+def decision (base left right : Raw) := (merge base left right allowance).map Prod.fst
+
+theorem refinesMerge (ok : decision x a b = some out) :
+    LineMerge.merge x a b = some out ∧
+    ∃ left ≤ allowance, merge x a b allowance = some (out,left) := by
+  obtain ⟨⟨y,k⟩,used,rfl⟩ := Option.map_eq_some_iff.mp ok
+  exact ⟨(transfer used).1,_,(transfer used).2,used⟩
+
+#print axioms probed
+#print axioms rowOK
+#print axioms levelOK
+#print axioms result
+#print axioms correct
+#print axioms reject
+#print axioms shared
+#print axioms middleOK
+#print axioms alignment
+#print axioms equivalent
+#print axioms edits
+#print axioms clean
+#print axioms transfer
+#print axioms noApproval
+#print axioms binaryConflict
+#print axioms trivial
+#print axioms nontrivial
+#print axioms refinesMerge
+
+end Wvn.MyersBudget

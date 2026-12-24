@@ -1,0 +1,272 @@
+title = "Check inputs, signed Receipts, Taint and Job recovery"
+
+[lean.FrameAssembly]
+namespace = "Wvn.FrameAssembly"
+audit = ["duplicate", "reorder", "noOverflow", "noConflict", "assemble", "incomplete"]
+
+[lean.Evidence]
+namespace = "Wvn.Evidence"
+audit = [
+    "discovery", "tierBound", "wrongCheck", "futureInOriginal",
+    "ageAgreement", "exactDecision", "changedBase", "wholeTree",
+    "freshness", "taintBlocks", "noFuture", "generation",
+]
+
+[lean.ScopeInputs]
+namespace = "Wvn.ScopeInputs"
+audit = [
+    "changedEntry", "newMember", "rawBytes", "projectedOnly", "sameBundle",
+    "driverBound", "noninterference", "requalified", "changedRules", "noTests",
+    "predicateAlone",
+]
+
+[lean.Taint]
+namespace = "Wvn.Taint"
+audit = [
+    "monotone", "bounded", "blocksOld", "separate", "olderCannotRevive",
+    "fresh", "crossTree", "rollbackReopens", "revokedExample",
+]
+
+[lean.JobBinding]
+namespace = "Wvn.JobBinding"
+audit = [
+    "attemptBound", "wrongSigner", "wrongAttempt", "failed", "cancelled",
+    "guest", "durableHit", "mismatch", "generationMismatch", "expiryIndependent",
+    "missingChunk", "creates", "retained", "acrossRetries", "rejectsLegacy",
+    "sourceBinding", "inflightRevert", "kindBound", "wrongKind", "onlyPure",
+    "defaultCheck", "sideEffects", "originExact", "sameOperation", "regenerated",
+    "deploymentLogged",
+]
+
+[lean.Recovery]
+namespace = "Wvn.Recovery"
+audit = [
+    "omitted", "retained", "settlement", "foreignSettlement", "staleSettlement",
+    "afterCut", "bothSynced", "exactFence", "exclusion", "noExitOnly",
+    "terminalNever",
+]
+
+[lean.CheckDecision]
+namespace = "Wvn.CheckDecision"
+audit = [
+    "underIff", "minimumIff", "correct", "anyRow", "reuse",
+    "singleRow", "sameInputs", "selection", "regression",
+]
+
+[lean.RetractEpoch]
+namespace = "Wvn.RetractEpoch"
+audit = [
+    "increment", "bounded", "limits", "splitCut", "always",
+    "invalidates", "oldReceipt", "noDouble", "unchangedMax", "threshold",
+]
+
+[lean.ReceiptWire]
+namespace = "Wvn.ReceiptWire"
+audit = [
+    "roundtrip", "inverse", "exact", "freshBounds", "signedExact",
+    "boundPass", "verified",
+]
+
+[lean.CheckWire]
+namespace = "Wvn.CheckWire"
+audit = ["paths", "directories", "skip", "checked"]
+
+[lean.RecoverWire]
+namespace = "Wvn.RecoverWire"
+audit = [
+    "permanent", "result", "signedOrigin", "remains", "permanentAfter",
+    "neverLaunch", "incompatible", "reverseOrder",
+]
+
+[lean.LedgerGraph]
+namespace = "Wvn.LedgerGraph"
+audit = ["roundtrip", "locked", "onState"]
+
+[lean.CheckProjection]
+namespace = "Wvn.CheckProjection"
+audit = ["policyBound", "bound", "bounded", "one", "noSplicing", "noFuture"]
+
+[lean.QualificationRecords]
+namespace = "Wvn.QualificationRecords"
+audit = [
+    "positiveBound", "negativeBound", "found", "sameTree", "revoke",
+    "retraction", "required",
+]
+
+[lean.ScopeCapacity]
+namespace = "Wvn.ScopeCapacity"
+audit = [
+    "count", "separated", "lengths", "allPaths", "sound",
+    "enough", "minEntries", "unrepresentable", "dirCount", "dirNames",
+    "childOf", "minDirectories", "listingsOverflow", "measured",
+]
+
+[lean.ScopeImage]
+namespace = "Wvn.ScopeImage"
+audit = [
+    "child", "visible", "same", "requested", "ancestor",
+    "includes", "committed", "exactInput",
+]
+
+[lean.QualificationCut]
+namespace = "Wvn.QualificationCut"
+audit = ["selfContained", "current", "actual", "oneList"]
+
+[lean.StopEvidence]
+namespace = "Wvn.StopEvidence"
+audit = ["both", "failures", "cancellations", "erased", "certifies", "ledger"]
+
+[lean.CleanupGraph]
+namespace = "Wvn.CleanupGraph"
+audit = ["roundtrip", "verified", "exclusion", "onState"]
+
+[tlc.JobRecovery]
+scope = "One uncertain origin, one potential retry, cleanup, no-start, certified duplicate-safe exception and returned binding."
+states = 344
+progress = ["Decision"]
+witnesses = ["NoClean", "NoCertified", "NoReject"]
+[tlc.JobRecovery.controls]
+AssumeLost = "NoUnsafeRetry"
+NoCleanup = "NoUnsafeRetry"
+WrongKey = "NoUnsafeRetry"
+ForgetReservation = "NoUnsafeRetry"
+ForeignReply = "ExactResult"
+WrongBinding = "ExactResult"
+
+[tlc.RevertCommit]
+scope = "An admitted Check, atomic inverse Landing with two affected scopes, a lost reply and ordinary restart or rollback with post-cut tip replay."
+states = 103
+progress = ["Settles"]
+witnesses = [
+    "NoLostReply", "NoExternalOnly", "NoCancelled", "NoLateReceipt", "NoEarlyReceipt",
+    "NoAcknowledgedRestart",
+]
+invariants = []
+[tlc.RevertCommit.controls]
+LocalOnly = "Eligibility"
+RootOnly = "Eligibility"
+SkipRoot = "Eligibility"
+RevokeOnDispatch = "Eligibility"
+Restamp = "Eligibility"
+ReplyOnSend = "DurableAck"
+SplitInverse = "Together"
+LostInverse = "RestartPair"
+RestoreWithoutTip = "RestoredTip"
+IncrementAgain = "RestartPair"
+LateWinner = "FinalWinner"
+
+[tlc.Dispatch]
+scope = "Non-duplicate-safe job, two active Repository shards, delayed lease, signed recovery, two-phase signer revocation and execution fencing."
+states = 69
+progress = ["Decided"]
+witnesses = ["NoDelayed", "NoSignedNever", "NoCleanRetry", "NoFenceRetry", "NoBlocked", "NoReplaySettled", "NoWaiting"]
+invariants = ["OriginKnown"]
+[tlc.Dispatch.controls]
+LeaseFirst = "Recorded"
+ForgotDispatch = "Uncertain"
+AssumeLost = "RetryAuthorized"
+RevocationOnly = "NoOverlap"
+NonterminalNever = "NoOverlap"
+ExitOnly = "CleanEnough"
+WrongAttempt = "ExactAnswer"
+OneRepo = "Broadcast"
+MissingConfirm = "Termination"
+SkipFinal = "Broadcast"
+
+[tlc.ArtifactPin]
+scope = "Three internal dependencies, an external digest, 4096 vs 4097 ArtifactMembers, current versus future settlement, optional promotion and offline maintenance."
+states = 92
+progress = ["Finished"]
+witnesses = ["NoInternal", "NoExternal", "NoRefusal", "NoFuture", "NoPromotion", "NoLimit"]
+invariants = ["Available", "Pinned"]
+[tlc.ArtifactPin.controls]
+OffLockOnly = "Available"
+ForgetDictionary = "Pinned"
+Unbounded = "Bounded"
+BadDigest = "Digest"
+EarlyEligible = "TimeSafe"
+ReleaseDrops = "Monotonic"
+OfflineLoss = "Retained"
+
+[tlc.JobOrigin]
+scope = "Four job kinds, three duplicate policies, pure or stateful Checks, absent or exact settlement, one changed origin field out of eight, and earlier, equal or later ordinals."
+states = 2676
+progress = ["Terminates"]
+witnesses = ["NoFast", "NoDeploy", "NoRegenerate", "NoOverride", "NoRestored", "NoClosed", "NoEarlier", "NoSame", "NoSignerChange"]
+invariants = ["Deterministic"]
+[tlc.JobOrigin.controls]
+StrictOnly = "SafeException"
+FlagOnly = "SafeException"
+AnyKind = "SafeException"
+AlwaysWrite = "DefaultPure"
+OptOutIgnored = "SafeException"
+SkipDeploy = "Recorded"
+SkipRegenerate = "Recorded"
+ForgetDispatch = "Uncertain"
+ForeignKind = "Bound"
+Earlier = "Later"
+SameFrame = "Later"
+SkipRepo = "Exact"
+SkipKind = "Exact"
+SkipJob = "Exact"
+SkipAttempt = "Exact"
+SkipRunner = "Exact"
+SkipSigner = "Exact"
+SkipHash = "Exact"
+SkipGeneration = "Exact"
+
+[tlc.JobWire]
+scope = "Four job kinds, two other carriers, all subsets of four earlier Pack identities and crashes on either side of settlement or a later Applied decision."
+states = 1696
+progress = ["Terminates"]
+witnesses = ["NoRetained","NoRelease","NoQualification","NoUnsettled","NoPendingApplied","NoPendingAbsent","NoAdvanced"]
+[tlc.JobWire.controls]
+Spurious = "ExactBinding"
+Absent = "ExactBinding"
+WrongDeployment = "ExactBinding"
+WrongEnvironment = "ExactBinding"
+WrongRelease = "ExactBinding"
+WrongOperation = "ExactBinding"
+NoTerminal = "Terminal"
+LostReceipt = "Retention"
+ReuseCut = "SelfContained"
+NoDictionary = "SelfContained"
+SkipQualify = "SelfContained"
+SkipRelease = "SelfContained"
+SkipSettlement = "SelfContained"
+NoPending = "Pending"
+SettlementClears = "Pending"
+SameOrdinal = "Observed"
+NoObservation = "Observed"
+
+[tlc.RunnerLedger]
+scope = "A delayed Runner launch, a concurrent RecoverJob query, durable tombstone and signed reply, one reboot and a replacement. A finished execution has verified cleanup. No external effects."
+states = 22
+progress = ["Terminates"]
+witnesses = ["NoBlocked","NoExecuted","NoInterrupted","NoReply","NoStaleQuery"]
+projection = { edges = 37, compared = 37, cases = 168, sha256 = "b3dd1e3d2d7e64505bce9e145095b8c8262b774152bc01936cc0b2f45b026c21" }
+invariants = ["Pinned","MutuallyExclusive"]
+[tlc.RunnerLedger.controls]
+EarlyReply = "BeforeReply"
+StaleRead = "Exclusion"
+LateLaunch = "Exclusion"
+Volatile = "BeforeReply"
+Provisional = "Replacement"
+
+[tlc.SettlementCleanup]
+scope = "A cleanup-certified terminal record, independent fence components, a crash and one replacement with a separate target decision."
+states = 3072
+progress = ["Terminates"]
+witnesses = ["NoExitHold","NoCancel","NoLedger","NoFenced","NoTargetHold","NoProjected"]
+projection = { edges = 2304, compared = 2304, cases = 17666, sha256 = "7526daa71df415fa51d3e7310338abe305a62c63d5f98f578e49d6042926d23a" }
+invariants = ["Exact"]
+[tlc.SettlementCleanup.controls]
+DifferentOrigin = "Matching"
+ExitAlone = "Confirmed"
+EarlyNever = "Confirmed"
+SignerOnly = "Confirmed"
+SkipConfirmation = "Confirmed"
+LostRecord = "Replayed"
+SkipLocal = "StopFirst"
+SameAttempt = "Current"
+BypassTarget = "Separate"

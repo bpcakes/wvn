@@ -1,0 +1,168 @@
+title = "Additive SeedPacks, orphan scrubbing and offline maintenance"
+
+[lean.Catalog]
+namespace = "Wvn.Index"
+audit = ["markedSafe", "publishedSafe", "swappedSafe", "preserves"]
+
+[lean.Compaction]
+namespace = "Wvn"
+audit = [
+    "coverage", "livePreserved", "composeLive", "abortReadable", "swapReadable",
+    "plansReadable",
+]
+
+[lean.Companion]
+namespace = "Wvn.Companion"
+audit = [
+    "mixed", "oneImpossible", "payloadSum", "twoMax", "twoInsufficient",
+    "partition", "covers",
+]
+
+[lean.Custody]
+namespace = "Wvn.Physical"
+audit = ["distinctOwners", "preserved", "protectedReader", "noRevival"]
+
+[lean.DeleteFence]
+namespace = "Wvn.DeleteFence"
+audit = [
+    "preservation", "refinement", "noLateDelete", "twoRuns", "indistinguishable",
+    "cannotInferDrain", "stuck", "lostIsStuck", "usableAgain", "freshSurvives",
+    "reuseFails",
+]
+
+[lean.DeleteLedger]
+namespace = "Wvn.DeleteLedger"
+audit = ["reachable", "monotone", "outstanding", "late", "scan", "noReuse", "linked"]
+
+[lean.PhysicalKey]
+namespace = "Wvn.PhysicalKey"
+audit = [
+    "distinct", "differentRepo", "lateSafe", "repoPreserved", "localRead",
+    "noForeignReuse", "admitted", "missingReservation", "timedOwnerRejected",
+    "swapHistory", "otherRepoUnchanged",
+]
+
+[lean.Reaper]
+namespace = "Wvn.Reaper"
+audit = [
+    "expired", "noReader", "claim", "ageBoundary", "ownerExclusion",
+    "planExclusion", "protectedDecision", "retained", "protectedHold", "expiresBeforeRegistration",
+    "onlineOrphan", "noRetiredOnline",
+]
+
+[lean.DeleteInventory]
+namespace = "Wvn.DeleteInventory"
+audit = [
+    "canonical", "differentKeys", "distinctRecords", "injective", "undiscovered",
+    "delayed", "exact", "agrees", "protects",
+]
+
+[lean.Maintenance]
+namespace = "Wvn.Maintenance"
+audit = [
+    "exact", "noLive", "timing", "lastEpoch", "seed",
+    "verify", "replay", "holdRefuses",
+]
+
+[lean.OfflineGraph]
+namespace = "Wvn.OfflineGraph"
+audit = ["roundtrip", "recoverPhysical", "onState"]
+
+[lean.DeleteScan]
+namespace = "Wvn.DeleteScan"
+audit = [
+    "sameGrammar", "decoded", "invert", "exactName", "provenance",
+    "resolved", "equation", "outstanding", "coverage", "allSettled",
+    "oneAttempt", "separate", "preserved", "sound", "append",
+    "delayed", "safeReopen", "settledRegardlessOfCut",
+]
+
+[lean.Incarnation]
+namespace = "Wvn.Incarnation"
+audit = [
+    "pendingInsufficient", "lookup", "width", "valid", "roundtrip",
+    "shape", "recover", "issued", "monotone", "neverReuse",
+]
+
+[lean.OfflineClosure]
+namespace = "Wvn.OfflineClosure"
+audit = ["selected", "unpaid", "path", "complete", "held"]
+
+[lean.OrphanCut]
+namespace = "Wvn.OrphanCut"
+audit = ["owner", "decision", "available", "projection", "reserve", "recorded"]
+
+[lean.DeleteSafety]
+namespace = "Wvn.DeleteSafety"
+audit = [
+    "initial", "preserved", "reachable", "noLateLoss", "ok_iff",
+    "installable", "served",
+]
+
+[lean.ReaperGraph]
+namespace = "Wvn.ReaperGraph"
+audit = ["roundtrip", "reachablePair", "observer", "onState"]
+
+[tlc.DeleteRestore]
+scope = "Two transmissions against one old key, lost replies, a rollback that loses the local journal and one replacement."
+states = 211
+progress = ["Reopens"]
+witnesses = ["NoDelayed", "NoAmbiguous", "NoDrained"]
+projection = { edges = 374, compared = 374, cases = 1730, sha256 = "95470ee39e9e3e54493d49ec3487facde45a967fecd34e17ed4a8a4abc7b010a" }
+[tlc.DeleteRestore.controls]
+OnlyAfterTimeout = "Counted"
+OneReplyClears = "Counted"
+LocalOnly = "Counted"
+ReusedKey = "Fresh"
+
+[tlc.Plans]
+scope = "Two SeedPack plan contenders, durable admission, recovery and settlement."
+states = 47
+progress = ["Settles"]
+witnesses = ["NoRecoveryWitness"]
+invariants = ["Accounted"]
+[tlc.Plans.controls]
+StaleCheck = "Singleton"
+Volatile = "Singleton"
+
+[tlc.Reclamation]
+scope = "One old orphan, one owner, one concurrent off-lock delete, delayed completion, restart and reuse of the same key."
+states = 56
+progress = ["EventuallyDrained"]
+witnesses = ["NoReuse", "NoAfterDelete"]
+[tlc.Reclamation.controls]
+CheckThenDelete = "Durable"
+IgnorePending = "Durable"
+VolatileFence = "Durable"
+StaleOwner = "Durable"
+
+[tlc.Supersession]
+scope = "Offline maintenance stress case. Retained backup with a cut-only root, two replacements for a journal key, one late rescue, optional local abort or crash, orphan scrub and older restore."
+states = 42
+progress = ["Restores"]
+witnesses = ["NoLateAbort", "NoInterruption", "NoInstall", "NoSecondUpload"]
+invariants = ["NoMissingJournal"]
+[tlc.Supersession.controls]
+CurrentOnly = "CutClosure"
+LocalPinsOnly = "Custody"
+ClearOnAbort = "NoMissingJournal"
+ReuseOriginal = "AfterRepack"
+NoRescue = "LiveAfterSwap"
+
+[tlc.OfflineWindow]
+scope = "One additive seed, six quiescence conditions, signed epoch headroom, three distinct roots, pre- and post-win interruption, replay and pinned bytes."
+states = 121
+projection = { edges = 90, compared = 90, cases = 618, sha256 = "3bf2fe6f36a2304549e2dfcf13da310aaead7142005cf6237dd287ebc0eba8b3" }
+progress = ["Completes"]
+witnesses = ["NoOnline","NoPin","NoCap","NoHold","NoEarlyCrash","NoReplay","NoWin"]
+invariants = ["Order"]
+[tlc.OfflineWindow.controls]
+RetireOnline = "Additive"
+IgnorePin = "Readers"
+IgnoreGuard = "Quiescent"
+Wrap = "Headroom"
+CurrentOnly = "Closure"
+OldFallback = "ProgressGuard"
+WalOnly = "Replayed"
+ScrubPending = "Custody"
+DeleteHeld = "Held"

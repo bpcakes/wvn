@@ -1,0 +1,77 @@
+title = "Native oracle, framed CBOR and differential interfaces"
+
+[lean.ArchiveOracle]
+namespace = "Wvn.ArchiveOracle"
+audit = ["located", "restored", "audited"]
+
+[lean.BoundaryOracle]
+namespace = "Wvn.BoundaryOracle"
+audit = ["writer", "resolved", "expired"]
+
+[lean.ContentOracle]
+namespace = "Wvn.ContentOracle"
+audit = ["typed", "stopped", "doubleSeat"]
+
+[lean.DecisionOracle]
+namespace = "Wvn.DecisionOracle"
+audit = ["pageCount", "event"]
+
+[lean.DelegationOracle]
+namespace = "Wvn.DelegationOracle"
+audit = ["observed", "typed"]
+
+[lean.DerivedOracle]
+namespace = "Wvn.DerivedOracle"
+audit = ["bases", "spans"]
+
+[lean.EvidenceOracle]
+namespace = "Wvn.EvidenceOracle"
+audit = ["single", "useExact", "keyExact", "commandUse"]
+
+[lean.LogOracle]
+namespace = "Wvn.LogOracle"
+audit = ["typed", "entry", "invalid", "profile"]
+
+[lean.LookupOracle]
+namespace = "Wvn.LookupOracle"
+audit = ["decoded", "justified", "exactLength"]
+
+[lean.MixedOracle]
+namespace = "Wvn.MixedOracle"
+audit = ["consistent", "exactInput", "answer", "bad"]
+
+[lean.Oracle]
+namespace = "Wvn.Oracle"
+audit = ["transport", "badBytes", "badSchema"]
+
+[lean.OracleArgs]
+namespace = "Wvn.OracleArgs"
+audit = ["optionalZero", "rejectFlags"]
+
+[lean.OracleCbor]
+namespace = "Wvn.OracleCbor"
+audit = ["canonical", "unique", "tooLarge"]
+
+[lean.QueueOracle]
+namespace = "Wvn.QueueOracle"
+audit = ["onePeriod", "vetoed", "earlier", "committed"]
+
+[lean.ReceiptOracle]
+namespace = "Wvn.ReceiptOracle"
+audit = ["correct", "liveRow", "primitive"]
+
+[lean.RefinementOracle]
+namespace = "Wvn.RefinementOracle"
+audit = ["submitLinks", "limits"]
+
+[lean.ResidualOracle]
+namespace = "Wvn.ResidualOracle"
+audit = ["reviewed"]
+
+[lean.TrainInputs]
+namespace = "Wvn.TrainInputs"
+audit = ["skip", "fieldCount"]
+
+[lean.TrainOracle]
+namespace = "Wvn.TrainOracle"
+audit = ["badVerdict", "noAutomatic"]

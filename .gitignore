@@ -1,0 +1,10 @@
+# Rust & Cargo build outputs
+/target/
+
+# macOS metadata
+.DS_Store
+
+# Pre-scrub or large binary formal history bundles & Lean build cache
+/formal/history/*.zip
+/formal/history/*-traces.json
+/formal/**/.lake/

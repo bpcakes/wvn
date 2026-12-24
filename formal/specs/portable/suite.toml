@@ -1,0 +1,125 @@
+title = "PortableBundle disclosure, pagination, attestation and verification"
+
+[lean.BundleCompleteness]
+namespace = "Wvn.BundleCompleteness"
+audit = ["maskComplete", "omitted", "uniqueDisclosure", "projectedReplay", "privateFields", "localFields", "ownershipConflict"]
+
+[lean.BundleInventory]
+namespace = "Wvn.BundleInventory"
+audit = ["verified", "slicing", "authenticated", "exactName", "noAlias", "filteredStamp", "filteredPack", "filteredErasure"]
+
+[lean.BundleScope]
+namespace = "Wvn.BundleScope"
+audit = ["levelSize", "promoted", "length", "leavesPreserved", "rootPreserved", "disclosed", "foreignScopedEntryHidden", "globalEntryAlwaysShown", "stubDoesNotProveScope", "privacyExact", "enrollment", "groupLanding"]
+
+[lean.BundleSeal]
+namespace = "Wvn.BundleSeal"
+audit = ["authority", "locked", "committed", "live", "full", "signed", "totals", "everyReference"]
+
+[lean.BundleStream]
+namespace = "Wvn.BundleStream"
+audit = ["independentLimits", "maxFrames", "counts", "contiguous", "capacityExceeded", "lossless", "gap", "nonempty", "consumeFull", "streaming"]
+
+[lean.BundleVerifyGraph]
+namespace = "Wvn.BundleVerifyGraph"
+audit = ["roundtrip", "injective", "boundaries", "omissions", "retiredAndLength", "onState"]
+
+[lean.DisclosureCut]
+namespace = "Wvn.DisclosureCut"
+audit = ["withMembers", "labels", "projection", "loading", "authorized", "namedByPolicy"]
+
+[lean.FilteredAttestation]
+namespace = "Wvn.FilteredAttestation"
+audit = ["count", "references", "label", "capacity", "retains", "signed", "verified"]
+
+[lean.FilteredClock]
+namespace = "Wvn.FilteredClock"
+audit = ["full", "retained", "limit", "automatic", "included", "resumes", "visibleOnly", "derives"]
+
+[lean.FilteredLanding]
+namespace = "Wvn.FilteredLanding"
+audit = ["lineage", "remaining", "optIn", "sameGroup", "evidence", "attestation", "distinctReferences", "projection", "requiredCheck"]
+
+[lean.GrantPresentation]
+namespace = "Wvn.GrantPresentation"
+audit = ["lengthOf", "reported", "presented", "changedShape", "exposedByCaller"]
+
+[lean.InventoryBounds]
+namespace = "Wvn.InventoryBounds"
+audit = ["upper", "totals", "readable", "exhaustion", "headroom", "exact", "subinventory", "admission", "payloadBound", "twoProfiles", "lastPage"]
+
+[lean.InventoryCut]
+namespace = "Wvn.InventoryCut"
+audit = ["identical", "localRows", "one", "full", "projected", "included", "allFilters", "unchanged", "preserved", "history", "everyCut", "restart", "exported"]
+
+[lean.InventoryFold]
+namespace = "Wvn.InventoryFold"
+audit = ["commit", "preFrame", "noReuse", "present", "sorted", "active", "exact", "historyOrder"]
+
+[lean.InventoryPlan]
+namespace = "Wvn.InventoryPlan"
+audit = ["limits", "first", "atPage", "measured", "required"]
+
+[lean.InventorySubset]
+namespace = "Wvn.InventorySubset"
+audit = ["measured", "rows", "boundary", "archival", "later", "full", "tailBound", "finished", "repacked", "extraPage", "rejected"]
+
+[lean.LandingSize]
+namespace = "Wvn.LandingSize"
+audit = ["material", "part", "weight", "inside", "copies", "text", "repeatedPaths", "feasible", "overFrame"]
+
+[lean.MemberScope]
+namespace = "Wvn.MemberScope"
+audit = ["directory", "allCopies", "rev", "assertion", "signedOrigin", "target", "failed", "passed", "signedClaim"]
+
+[lean.MetaBudget]
+namespace = "Wvn.MetaBudget"
+audit = ["subset", "projected", "columnMax", "bounded", "oneColumn", "oversize"]
+
+[lean.NestedNames]
+namespace = "Wvn.NestedNames"
+audit = ["projected", "single", "everyAncestor", "required", "consumer", "noRepoField", "targetNames", "sameGroup", "optIn"]
+
+[lean.ProjectionBudget]
+namespace = "Wvn.ProjectionBudget"
+audit = ["foreign", "complete", "wrapping", "disk", "fitsPrefix", "unfiltered", "measured", "exported", "disclosedShape", "hiddenShape", "mustCountStubs", "allStubLength"]
+
+[lean.RewriteAdmission]
+namespace = "Wvn.RewriteAdmission"
+audit = ["beforeUpload", "command", "insufficient"]
+
+[lean.ScopeDisclosure]
+namespace = "Wvn.ScopeDisclosure"
+audit = ["checked", "withheld", "mustDisclose", "one", "exactProjection"]
+
+[lean.UpstreamDisclosure]
+namespace = "Wvn.UpstreamDisclosure"
+audit = ["opaqueField", "noPlaintext", "clear", "retained"]
+
+[tlc.BundleVerifyMachine]
+scope = "Full and filtered verification, committed foreign stubs, token metadata, upstream binding, local and global omissions, missing directory or seed, wrapped frame size and greedy page capacity."
+states = 231
+progress = ["Finish"]
+witnesses = ["NoFull", "NoOne", "NoOmission", "NoMixed", "NoMissing", "NoUnaudited", "NoOpaque", "NoPageLoss", "NoLostSeed", "NoMissingStamp", "NoLengthOverflow", "NoFrameBoundary", "NoRepack", "NoFullBoundary", "NoUpstream"]
+invariants = ["CanExport"]
+[tlc.BundleVerifyMachine.controls]
+NewRoot = "AnchorOK"
+AnySigner = "Authority"
+SkipRoot = "Chain"
+SkipPacks = "Closure"
+ScopeOnly = "Privacy"
+DigestOnly = "Completeness"
+AnyWriter = "OfflineAudit"
+SkipPages = "MetaOK"
+NoSeed = "SeedOK"
+UseActiveOnly = "Closure"
+WrapLength = "MetaOK"
+RawLength = "MetaOK"
+SubsetFits = "MetaOK"
+OverColumn = "MetaOK"
+PlainBinding = "Privacy"
+[tlc.BundleVerifyMachine.projection]
+edges = 198
+compared = 198
+cases = 1256
+sha256 = "f1f0c116f3d2a96318bc9fc05824b4a78748a419a82a700569dba73a24e2d0f7"

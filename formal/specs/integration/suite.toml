@@ -1,0 +1,49 @@
+title = "Publication, upload custody, ingress and head transitions"
+
+[lean.BonsaiCommit]
+namespace = "Wvn.BonsaiCommit"
+audit = ["draftOnly", "dual", "deterministic", "bootstrap", "bytesAt", "indexed"]
+
+[lean.HeadTransition]
+namespace = "Wvn.HeadTransition"
+audit = ["coherent", "previous", "reachable", "concurrent", "causal", "differentParents", "reconcileBoth"]
+
+[lean.ParentLane]
+namespace = "Wvn.ParentLane"
+audit = ["excluded", "monotone", "eligible", "extra", "authenticated", "included", "outside", "untouched", "retained", "everyGrant", "parent"]
+
+[lean.PublicationBinding]
+namespace = "Wvn.PublicationBinding"
+audit = ["linked", "closure", "fields", "outsideHash", "cold", "shortLabel", "labelRejected"]
+
+[lean.PublicationCut]
+namespace = "Wvn.PublicationCut"
+audit = ["single", "custody", "copyRights", "closedSession", "activated", "closure", "mandatory", "noOverwrite"]
+
+[lean.PublicationHeads]
+namespace = "Wvn.PublicationHeads"
+audit = ["commit", "cas", "survival", "consumed", "single", "ordinary", "ordinaryCollapse", "notForgotten", "retry"]
+
+[lean.PublicationState]
+namespace = "Wvn.PublicationState"
+audit = ["compareSet", "computed", "heads", "consumed", "reconcile", "retained", "ordinary", "collapse", "statusDerived", "replayFirst", "independent"]
+
+[lean.SubmitCatalog]
+namespace = "Wvn.SubmitCatalog"
+audit = ["isolated", "noReintroduction", "bound", "indexed"]
+
+[lean.SubmitClosure]
+namespace = "Wvn.SubmitClosure"
+audit = ["originally", "copied", "saltedValue", "decodedTrace", "chunkedTrace", "eachLeaf", "closedFile", "positive", "pointer", "traceBytes"]
+
+[lean.SubmitGrant]
+namespace = "Wvn.SubmitGrant"
+audit = ["actorCut", "reserved", "actual", "everyGrant", "preserve", "coframe"]
+
+[lean.SubmitJoin]
+namespace = "Wvn.SubmitJoin"
+audit = ["checkpointOnly", "physical", "authorized", "delegated", "taskGrant", "parentProtection", "exactPost", "sourceBefore", "signedReads", "tokenChoice"]
+
+[lean.WriterPublication]
+namespace = "Wvn.WriterPublication"
+audit = ["credit", "single", "repeats", "protectedJob", "allFiles"]

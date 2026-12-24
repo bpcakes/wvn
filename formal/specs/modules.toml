@@ -1,0 +1,64 @@
+[wvn-git.GitAdmission]
+area = "git"
+namespace = "Wvn.GitAdmission"
+audit = ["width", "distinct", "canonical"]
+
+[wvn-host.SlotSafety]
+area = "access"
+namespace = "Wvn.Host"
+audit = ["exactTree", "dirtyArchived", "oldUndo", "separation", "lateWriter", "repeated"]
+
+[wvn-host.SlotHandoff]
+area = "access"
+namespace = "Wvn.SlotHandoff"
+audit = ["needsFence", "handoff", "noUndo", "liveBytes"]
+
+[wvn-host.Watch]
+area = "access"
+namespace = "Wvn.Watch"
+audit = ["milestones", "afterOverflow", "crossLease", "hintOnly", "watched", "sparseExact", "sparseReset"]
+
+[wvn-host.Capacity]
+area = "delivery"
+namespace = "Wvn.Capacity"
+audit = ["remove", "needed", "admission", "swap", "twoViews", "lower", "finiteLimit"]
+
+[wvn-host.Delivery]
+area = "delivery"
+namespace = "Wvn.Delivery"
+audit = ["served", "once", "count", "hydrationBound", "distinctRanges", "contiguous", "reconnect", "visiblePages"]
+
+[wvn-host.Windows]
+area = "delivery"
+namespace = "Wvn.Windows"
+audit = ["disjoint", "slotBound", "clipped", "lookup", "frame", "planned", "cold", "beyondCap"]
+
+[wvn-host.CacheEpoch]
+area = "delivery"
+namespace = "Wvn.CacheEpoch"
+audit = ["actual", "noRepeat", "calls", "arbitraryCalls", "tenth", "both", "readerMatters"]
+
+[wvn-host.CacheTiers]
+area = "delivery"
+namespace = "Wvn.CacheTiers"
+audit = ["isolated", "protectedSeed"]
+
+[wvn-task.TaskJournal]
+area = "coordination"
+namespace = "Wvn.TaskJournal"
+audit = ["deterministic", "merge", "noChoice", "resolve", "firstWriter", "stable"]
+
+[wvn-vault.SecretScope]
+area = "vault"
+namespace = "Wvn.SecretScope"
+audit = ["owner", "retained", "noReuse", "rotated"]
+
+[wvn-deploy.Environment]
+area = "deploy"
+namespace = "Wvn.Environment"
+audit = ["noEarlyPromotion", "oneAtATime", "track", "grows"]
+
+[wvn-deploy.TargetRecovery]
+area = "deploy"
+namespace = "Wvn.TargetRecovery"
+audit = ["stableOperation", "definitive", "pending", "unknown"]

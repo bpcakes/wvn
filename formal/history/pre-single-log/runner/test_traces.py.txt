@@ -1,0 +1,703 @@
+"""Round trips, fail-closed decoding and replay on a disposable two-state model."""
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from formal.runner import catalog, corpus, kernel_trace, record, review, tlc, trace_replay, trace_spec
+
+# One witness and one intentional violation. Check the original Next as
+# well as the reported action, since a disabled action is not a transition.
+MODEL = r"""---- MODULE UnitTrace ----
+EXTENDS Naturals
+CONSTANT Mode
+VARIABLES n, done
+v == <<n,done>>
+Init == n = 0 /\ done = FALSE
+Advance == n = 0 /\ n' = (IF Mode = "Jump" THEN 2 ELSE 1) /\ done' = TRUE
+Disabled == n = 0 /\ n' = 3 /\ done' = TRUE
+Next == Advance \/ (FALSE /\ Disabled)
+Spec == Init /\ [][Next]_v
+TypeOK == n \in 0..3 /\ done \in BOOLEAN
+Bound == n < 2
+NoFinish == ~done
+====
+"""
+OUTPUT = r"""Error: Invariant Bound is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ done = FALSE
+/\ n = 0
+
+State 2: <Advance line 7, col 12 to line 7, col 25 of module UnitTrace>
+/\ done = TRUE
+/\ n = 2
+
+2 states generated.
+"""
+
+
+def held_sweep():
+    return dict(phase="held", boot=False, now=11, checked=1, retried=False, cursor=2,
+                owner=True, held=True, sampled=8, orphan=False, retries=0, seen="none",
+                late=False, captured=1, outcome="none", decided=8, due=10,
+                log={"tuple": ["other", "empty"]})
+
+
+class GraphTests(unittest.TestCase):
+    # TLC may enumerate the same edge twice when two disjuncts both hold.
+    LOG = """<< "WVNI", <<0>> >>
+<< "WVNE", <<0>>,
+    <<1>>, <<TRUE, FALSE>> >>
+<< "WVNE", <<0>>, <<1>>, <<TRUE, FALSE>> >>
+<< "WVNE", <<1>>, <<1>>, <<FALSE, FALSE>> >>
+4 states generated, 2 distinct states found, 0 states left on queue.
+"""
+
+    def parse(self, log, states=2):
+        return record.graph.parse(log, ["Advance", "Undo"], ["n"], states)
+
+    def test_graph_counts_generated_then_compares_distinct_edges(self):
+        starts, terminals, edges = self.parse(self.LOG)
+        self.assertEqual(starts, ['{"n":0}'])
+        self.assertEqual(terminals, ['{"n":1}'])
+        self.assertEqual(edges, [(starts[0], "Advance", terminals[0])])
+        for bad in (self.LOG.replace("4 states", "3 states"), self.LOG.replace("<<0>> >>", "<<2>> >>"),
+                    self.LOG.replace("2 distinct", "3 distinct"), self.LOG.replace("0 states left", "1 state left")):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                self.parse(bad)
+
+    def test_graph_requires_unique_real_actions(self):
+        for pair in ("TRUE, TRUE", "FALSE, FALSE", "1, 0"):
+            with self.subTest(pair=pair), self.assertRaises(RuntimeError):
+                self.parse(self.LOG.replace("TRUE, FALSE", pair))
+
+    def test_graph_requires_reachability(self):
+        cycle = """<< "WVNE", <<2>>, <<3>>, <<TRUE, FALSE>> >>
+<< "WVNE", <<3>>, <<2>>, <<FALSE, TRUE>> >>
+6 states generated, 4 distinct"""
+        with self.assertRaisesRegex(RuntimeError, "Disconnected"):
+            self.parse(self.LOG.replace("4 states generated, 2 distinct", cycle), 4)
+
+    def test_single_log_totals_exclude_supporting_machines(self):
+        suite = catalog.load()
+        totals = list(record.single_log_totals(suite))
+        self.assertIn(f"{len(record.MACHINES)} models", totals[0])
+        self.assertIn(f"{len(record.sqlite.CORE_CHECKS)} core SQLite", totals[1])
+        other = next(k for k in suite.models if k not in record.MACHINES)
+        del suite.models[other]
+        self.assertEqual(list(record.single_log_totals(suite)), totals)
+        del suite.models[record.MACHINES[0]]
+        with self.assertRaisesRegex(RuntimeError, "single-log machine"):
+            list(record.single_log_totals(suite))
+
+    def test_graph_pins_cover_the_adapters_and_requested_decisions(self):
+        suite = catalog.load()
+        names = record.graph.inventory(suite)
+        self.assertEqual(set(names), set(record.projection.ADAPTERS))
+        with patch.dict(record.projection.ADAPTERS, {"Extra": None}):
+            with self.assertRaisesRegex(RuntimeError, "inventory"):
+                record.graph.inventory(suite)
+        with patch.object(record.graph, "observed", return_value=({"compared": 1}, [])):
+            with self.assertRaisesRegex(RuntimeError, "Review"):
+                list(record.graph.fixtures("java", "jar", suite, tlc.PRIMARY))
+
+    def test_graph_encoding_requires_all_fields_and_distinguishes_terminal(self):
+        finite = record.graph.finite
+        sample = {"phase": "queued", "cause": "none", "recorded": False, "live": False,
+                  "failures": 0, "landed": False, "evicted": False, "recovered": False}
+        model = finite.MODELS["PassExpiry"]
+        self.assertEqual(model.state(sample), [0]*8)
+        for k in sample:
+            bad = dict(sample)
+            del bad[k]
+            with self.subTest(field=k), self.assertRaises(ValueError):
+                model.state(bad)
+        for bad in (dict(sample, extra=0), dict(sample, live=1), dict(sample, failures=True)):
+            with self.assertRaises(ValueError):
+                model.state(bad)
+        row = corpus.compact(sample)
+        with self.assertRaisesRegex(RuntimeError, "spurious terminal"):
+            list(finite.observations("PassExpiry", model.actions, [row], [], []))
+        with self.assertRaisesRegex(RuntimeError, "action list"):
+            list(finite.observations("PassExpiry", model.actions[::-1], [row], [row], []))
+
+    def test_graph_preserves_whole_domain(self):
+        finite = record.graph.finite
+        a, b = '{"v":1}', '{"v":2}'
+        small = finite.Schema(0, "Move", "v")
+        args = ("Tiny", small.actions, [a], [b], [(a, "Move", b)])
+        with patch.dict(finite.MODELS, {"Tiny": small}):
+            checks = list(finite.observations(*args))
+            self.assertIn((133, [0, [[1]]], True), checks)
+            self.assertIn((133, [0, []], False), checks)
+            self.assertIn((132, [0, [1], False, [[0, 2]]], True), checks)
+            self.assertIn((132, [0, [1], False, []], False), checks)
+            self.assertIn((132, [0, [2], True, []], True), checks)
+            self.assertIn((132, [0, [2], False, []], False), checks)
+            self.assertIn((131, [0, [1], 0, [1]], False), checks)
+            with patch.object(small, "state", return_value=[1]), self.assertRaisesRegex(RuntimeError, "alias"):
+                list(finite.observations(*args))
+
+    def test_graph_sets_are_bounded(self):
+        bits = record.graph.finite.small_set(2)
+        self.assertEqual(bits({"interval": [1, 2]}), bits({"set": [2, 1]}))
+        for bad in ({"set": [0]}, {"set": [1, 1]}, {"set": [True]}, {"interval": [2, 1]},
+                    {"set": [1], "extra": 0}, {"interval": [0, 2]}, {"interval": [1, 3]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bits(bad)
+
+    def test_l3_expansion_checks_the_intermediate_state(self):
+        before = dict(held_sweep(), phase="project", seen="commit", cursor=1,
+                      log={"tuple": ["commit", "empty"]})
+        middle = dict(before, phase="clear", cursor=2, outcome="commit")
+        after = dict(middle, held=False, phase="released")
+        a, b, c = map(corpus.compact, (before, middle, after))
+        edges = [(a, "Project", b), (b, "Clear", c)]
+        result = list(record.projection.atomic([a], [c], edges))
+        self.assertEqual(len(result), 3)
+        self.assertIn(record.oracle.encode([1, 0, [record.projection.state_value(middle),
+                                                   record.projection.state_value(after)]]),
+                      [item[2] for item in result])
+        for bad in (edges[:1], edges+[(b, "Crash", a)], edges+[(a, "Concurrent", c)]):
+            with self.assertRaises(RuntimeError):
+                list(record.projection.atomic([a], [c], bad))
+
+    def test_abort_compares_the_captured_ordinal(self):
+        old = dict(held_sweep(), phase="offer", checked=2, retried=True, retries=1,
+                   seen="empty", sampled=11, decided=11, due=13)
+        after = dict(old, phase="held")
+        step, case = record.projection.sweep("AbortLanding", old, after)
+        self.assertEqual(step[0], 97)
+        self.assertEqual(step[1][0], 13)
+        self.assertEqual(case, (68, [1, 2], False))
+
+    def test_reentry_consumes_three_new_identities(self):
+        state = {"admission": 4, "children": {"tuple": [5, 6]}, "high": 6}
+        (op, args, expected), = record.projection.delivery("Reenter", {}, state)
+        self.assertEqual(op, 77)
+        self.assertEqual(args[1], [[1, i, i] for i in range(1, 7)])
+        self.assertEqual(expected, [6, [1, 2, 3, 4, 5, 6]])
+
+    def test_recovery_ceiling_and_generation_exhaustion(self):
+        old = {"ceiling": 15, "generation": 2, "peak": 15, "pending": 2, "c": 7}
+        stop = dict(old, stage="blocked")
+        bound = 2**63 - 1
+        clock, = record.projection.install("ClockStop", old, stop)
+        self.assertEqual(clock, (65, [1, 1, [], [bound - 60000]], None))
+        _, gen = record.projection.install("GenerationStop", old, stop)
+        self.assertEqual(gen, (64, [bound-14, [[bound-14, bound-1]]], None))
+
+
+class ProjectionTests(unittest.TestCase):
+    def witness(self):
+        before = {"opens": {"interval": [1, 2]}, "prior": {"set": []}, "paid": {"set": [1]},
+                  "head": 7, "phase": "scan", "older": 2, "pending": False, "start": 5,
+                  "frames": 1, "lost": 1, "restarted": True}
+        after = dict(before, head=8, frames=2, paid={"set": [1, 2]})
+        return {"kind": "witness", "mode": "Safe", "model": "InheritedReplay", "id": "test",
+                "steps": [{"state": before}, {"action": "SyncControl", "state": after}]}
+
+    def test_parameterized_witness_actions_are_replayable(self):
+        suite = catalog.load()
+        for name, keys in corpus.KEYS.items():
+            actions = trace_spec.descriptor(suite.models[name])[-1]
+            for label in keys:
+                arity = 2 if (name, label) == ("ReopenSuffix", "Sync") else 1
+                with self.subTest(model=name, action=label):
+                    self.assertEqual(actions.get(label), arity)
+        self.assertEqual(trace_spec.descriptor(suite.models["Hydration"])[-1]["Fetch"], 1)
+        actions = trace_spec.descriptor(suite.models["DeleteRestore"])[-1]
+        for label in corpus.KEYS["DeleteRestore"]:
+            self.assertNotIn(label+"Any", actions)
+
+    def test_only_exact_existential_calls_recover_the_action(self):
+        src = r"""Log(i) == n' = i
+Other(i) == n' = i
+Attempts == {1,2}
+LogAny == \E i \in Attempts: Log(i)
+Hidden == \E i \in Attempts: Other(i)
+Work == LogAny
+Next == Work
+"""
+        self.assertEqual(trace_spec.action_table(src), {"Log": 1})
+        for altered in ("Log(1)", "Log(j)", "Log(i) /\\ Ready", "Log(i, i)"):
+            with self.subTest(call=altered):
+                self.assertEqual(trace_spec.action_table(src.replace(": Log(i)", ": "+altered)), {})
+
+    def test_delete_actions_retain_their_distinct_attempts(self):
+        names = corpus.KEYS["DeleteRestore"]
+        empty = dict(phase="online", present=False, copy=False)
+        empty.update({field: {"set": []} for field in names.values()})
+        for action, field in names.items():
+            first = None
+            for i in (1, 2):
+                after = {**empty, field: {"set": [i]}}
+                self.assertEqual(corpus.arguments("DeleteRestore", action, empty, after), [i])
+                def calls(tag):
+                    return [c[1:] for c in record.projection.decisions(
+                        "DeleteRestore", tag, empty, after, "test")]
+                result = calls(action)
+                self.assertEqual(result, calls(action+"Any"))
+                self.assertNotEqual(first, result)
+                first = result
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+                list(record.projection.decisions("DeleteRestore", action, empty, empty, "test"))
+
+    def test_projection_order_matches_the_exported_case_ids(self):
+        a, b = self.witness(), self.witness()
+        a["id"], b["id"] = "case.a", "case.b"
+        b["steps"][0]["state"]["head"] -= 1
+        b["steps"][1]["state"]["head"] -= 1
+        stream = record.projection
+        expected = list(stream.fixtures([a])) + list(stream.fixtures([b]))
+        self.assertNotEqual(expected[0][1], expected[3][1])
+        self.assertEqual(list(stream.fixtures([b, a])), expected)
+        self.assertEqual(stream.summary([b, a]), stream.summary([a, b]))
+
+    def test_paid_batch_uses_remaining_signed_range(self):
+        row = self.witness()
+        first, second = [1, 0, 1, 31], [2, 0, 2, 32]
+        (label, request, response), combined, edge = record.projection.fixtures([row])
+        self.assertIn('op=131', edge[0])
+        self.assertIn('op=67', combined[0])
+        self.assertEqual(combined[2], record.oracle.encode([1, 0, True]))
+        self.assertIn("SyncControl", label)
+        self.assertEqual(request, record.oracle.encode([1, 66, 2**63-4, [first, second], [first], [second]]))
+        self.assertEqual(response, record.oracle.encode([1, 0, [[2], True]]))
+
+    def test_unmapped_or_empty_payment(self):
+        row = self.witness()
+        row["steps"][1]["state"]["paid"] = {"set": [1]}
+        with self.assertRaisesRegex(RuntimeError, "payment"):
+            list(record.projection.fixtures([row]))
+        row["steps"][1]["action"] = "Discard"
+        with self.assertRaisesRegex(RuntimeError, "Unmapped decision"):
+            list(record.projection.fixtures([row]))
+
+    def test_weakened_mode_never_accepted_as_safe(self):
+        row = self.witness()
+        row["mode"] = "Early"
+        with self.assertRaisesRegex(RuntimeError, "Safe witness"):
+            list(record.projection.fixtures([row]))
+        row["kind"] = "control"
+        self.assertEqual(list(record.projection.fixtures([row])), [])
+
+    def test_projection_rejects_wrong_result(self):
+        cases = list(record.projection.fixtures([self.witness()]))
+        with patch.object(record.oracle.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = record.oracle.frame(record.oracle.encode([1, 0, [[2], False]]))
+            with self.assertRaisesRegex(RuntimeError, "Oracle mismatch"):
+                record.oracle.compare([], ".", {}, cases)
+
+    def test_renewal_uses_rebound_time_and_fences_old_hold(self):
+        old = held_sweep()
+        new = dict(old, checked=2, sampled=11, decided=11, due=13, retried=True, retries=1)
+        step, retry, stale = record.projection.sweep("Retry", old, new)
+        self.assertEqual(step[0], 97)
+        self.assertEqual(step[2][-4:], [11, True, 1, False])
+        self.assertEqual(retry, (93, [False, [False, True, 0, 20], [1, 7, 1, 8, 10],
+                                     [1, 7, 1, 8, 10], [1, 1, [[[0]]]], 2, [11, 2, True]],
+                                 [6, [1, 7, 2, 11, 13]]))
+        self.assertEqual(stale[1][1], [1, 7, 2, 11, 13])
+        self.assertEqual(stale[2], [0])
+
+
+class TraceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="wvn-trace-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        p = self.root / "UnitTrace.tla"
+        p.write_text(MODEL)
+        p.with_suffix(".cfg").write_text('SPECIFICATION Spec\nCONSTANT Mode = "Safe"\n')
+        self.model = catalog.Model(p, "two states", 2, (), ("NoFinish",), {"Jump": "Bound"}, ())
+        self.suite = catalog.Catalog({}, {}, {"UnitTrace": self.model})
+        self.rows = [
+            corpus.parse_trace(self.model, "Jump", "Bound", OUTPUT),
+            corpus.parse_trace(self.model, "Safe", "NoFinish",
+                               OUTPUT.replace("Bound", "NoFinish").replace("n = 2", "n = 1")),
+        ]
+        self.pins = {"version": "unit-test"}
+        self.digest = "a"*64
+
+    def test_round_trip(self):
+        raw = corpus.encode(self.suite, self.pins, self.digest, self.rows[::-1], tlc.PRIMARY)
+        self.assertEqual(self.rows, corpus.load(raw, self.suite, self.pins, self.digest, tlc.PRIMARY))
+        for bad in (raw[:-1], raw.replace(b"unit-test", b"edited")):
+            with self.assertRaises(RuntimeError):
+                corpus.load(bad, self.suite, self.pins, self.digest, tlc.PRIMARY)
+        with self.assertRaises(RuntimeError):
+            corpus.load(raw, self.suite, self.pins, self.digest, tlc.ALTERNATE)
+        self.model.path.write_text(MODEL + "\n")
+        with self.assertRaises(RuntimeError):
+            corpus.load(raw, self.suite, self.pins, self.digest, tlc.PRIMARY)
+
+    def test_export_preserves_existing_destination(self):
+        p = self.root / "already.json"
+        p.write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            corpus.export(p, b"new")
+        self.assertEqual(p.read_bytes(), b"keep")
+
+    def test_complete_record(self):
+        for old, new in (("State 2:", "State 3:"), ("UnitTrace>", "Other>"),
+                         ("Initial predicate", "Unknown"), ("n = 2", "done = TRUE"),
+                         ("Bound", "NoFinish"), ("/\\ n = 0", ""), ("Advance line", "line")):
+            with self.subTest(old=old), self.assertRaises(RuntimeError):
+                corpus.parse_trace(self.model, "Jump", "Bound", OUTPUT.replace(old, new))
+        with self.assertRaises(RuntimeError):
+            corpus.parse_trace(self.model, "Jump", "Bound", OUTPUT.partition("2 states")[0].strip())
+
+    def test_exact_inventory(self):
+        for cases in ([], self.rows[:1], self.rows*2):
+            with self.assertRaises(RuntimeError):
+                corpus.validate_rows(self.suite, cases)
+        for key, bad in (("args", [5]), ("action", "Unknown"), ("source", [7, 0, 7, 1]),
+                         ("state", {"n": 2}), ("state", {"n": 2, "done": None})):
+            cases = deepcopy(self.rows)
+            cases[0]["steps"][1][key] = bad
+            with self.subTest(field=key), self.assertRaises(RuntimeError):
+                corpus.validate_rows(self.suite, cases)
+
+    def test_nested_values(self):
+        value = corpus.Value(r'<<FALSE, -4, {1, 2}, 1..3, [s |-> "quoted \"name\""]>>').parse()
+        self.assertEqual(value, {"tuple": [False, -4, {"set": [1, 2]}, {"interval": [1, 3]},
+                                          {"record": {"s": 'quoted "name"'}}]})
+        corpus.validate_value(value)
+        self.assertIn("s |->", trace_replay.expression(value))
+        for bad in ("null", "TRUE X", "1.5", "[a |-> 1, a |-> 2]", "<<1>", "{FALSE,}"):
+            with self.subTest(value=bad), self.assertRaises(RuntimeError):
+                corpus.Value(bad).parse()
+        for bad in (None, {}, {"set": [1, 1]}, {"record": {"1?": False}}, {"interval": [1, True]}):
+            with self.assertRaises(RuntimeError):
+                corpus.validate_value(bad)
+
+    def test_recovered_arguments(self):
+        before = {"log": {"record": {"a": {"tuple": []}, "b": {"tuple": []}}}}
+        after = deepcopy(before)
+        after["log"]["record"]["b"]["tuple"].append(5)
+        self.assertEqual(corpus.arguments("ReopenSuffix", "Sync", before, after), ["b", 5])
+        after["log"]["record"]["a"]["tuple"].append(3)
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+            corpus.arguments("ReopenSuffix", "Sync", before, after)
+
+    def event(self):
+        return json.loads(trace_spec.example(self.rows[1], trace_spec.descriptor(self.model)))
+
+    def projected(self, *entries):
+        return trace_spec.parse([corpus.compact(e).encode() for e in entries], self.suite)
+
+    def positional_stream(self):
+        # Minimal two-state semantics in a non-writer slot. Writer coordinates
+        # are independently checked with real states during the full run.
+        name="IdentityTokenMachine"
+        suite=catalog.Catalog({}, {}, {name:self.model})
+        return suite,[dict(t,model=name) for t in self.rows]
+
+    def test_positional(self):
+        suite,streams=self.positional_stream()
+        def parse(rows):
+            return kernel_trace.parse([corpus.compact(x).encode() for x in rows],suite)
+        sample=json.loads(kernel_trace.example(streams[1],suite))
+        self.assertEqual(len(sample),8)
+        self.assertEqual(kernel_trace.cbor(sample)[0],0x88)
+        self.assertEqual(parse([sample])[0]["steps"][1]["action"],"Advance")
+        self.assertEqual(kernel_trace.roundtrip(suite,streams),parse([sample]))
+        self.assertRaises(RuntimeError,kernel_trace.example,streams[0],suite)
+        self.assertEqual(parse([[1, 2**63-4, *sample[2:]]]), parse([sample]))
+        self.assertRaises(RuntimeError, parse, [[1, 2**63-3, *sample[2:]]])
+        for value in (sample[:-1],sample+[None],self.event()):
+            self.assertRaises(RuntimeError,parse,[value])
+        for i,bad in enumerate((True,2**63-2,0,"Absent",[1,"bad/id"],[2,"00"*48],sample[5],{})):
+            with self.subTest(field=i),self.assertRaises(RuntimeError):
+                parse([[*sample[:i],bad,*sample[i+1:]]])
+        for i,bad in ((5,[3,sample[5][1]]),(6,[0,sample[6][1]]),(5,[2,sample[5][1].upper()]),
+                      (4,[0,True]),(4,[2,"Advance"]),(4,[1,"Advance"]),(2,2),(2,False)):
+            with self.subTest(field=i),self.assertRaises(RuntimeError):
+                parse([[*sample[:i],bad,*sample[i+1:]]])
+        with self.assertRaisesRegex(ValueError,"Missing Ring 0 trace model"):
+            kernel_trace.summary(streams)
+
+    def test_interleaved_positional_streams_preserve_steps(self):
+        suite,streams=self.positional_stream()
+        name="BundleVerifyMachine"
+        suite.models[name]=self.model
+        for i in range(len(kernel_trace.REASONS)):
+            left=list(kernel_trace.fixtures(streams[1],suite,stutters=True,offset=i,algorithm=2))
+            right=list(kernel_trace.fixtures(dict(streams[1],model=name),suite,stutters=True,offset=i,algorithm=3))
+            self.assertEqual([e[4] for e in left],[[1,kernel_trace.REASONS[i]],[0,"Advance"],
+                                  [1,kernel_trace.REASONS[(i+1)%len(kernel_trace.REASONS)]]])
+            def interleaved(paths):
+                lines=[corpus.compact(e).encode() for group in zip(*paths,strict=True) for e in group]
+                return kernel_trace.parse(lines,suite)
+            paths=interleaved([left,right])
+            self.assertEqual(len(paths),2)
+            for path in paths:
+                self.assertEqual([s["state"]["n"] for s in path["steps"]],[0,0,1,1])
+            self.assertRaises(RuntimeError,interleaved,[left,left])
+
+    def test_lineage(self):
+        row=self.event()
+        after=row["abstract_projection"]["after"]
+        def sample(n,epoch):
+            return trace_spec.event("UnitTrace",epoch,n,"TelemetryFlush",[],after,after,
+                                    trace_spec.descriptor(self.model),stutter=True)
+        a,b,c=sample(1,1),sample(2,2),sample(2,2)
+        self.assertEqual(len(self.projected(row,a,b,c)[0]["steps"]),5)
+        for bad in (sample(0,1),sample(2,1),sample(2,3),sample(3,4),sample(5,0)):
+            with self.subTest(bad=bad),self.assertRaises(RuntimeError):
+                self.projected(row,a,b,bad)
+        self.assertEqual(trace_spec.coordinates("LogAppenderMachine",{"len":6,"epoch":2},1),(5,2))
+        self.assertEqual(trace_spec.coordinates("FailoverCheckpointMachine",{"len":3,"serving":True},1),(2,2))
+
+    def test_reverse_contract(self):
+        row = self.event()
+        self.assertEqual(self.projected(row)[0]["steps"][1]["action"], "Advance")
+        with self.assertRaises(RuntimeError):
+            trace_spec.example(self.rows[0], trace_spec.descriptor(self.model))
+        self.assertEqual(trace_spec.summary(trace_spec.adapt(self.suite, self.rows)),
+                         "PASS TraceSpec  1 Safe paths, 1 projected transitions")
+        for field in row:
+            broken = deepcopy(row)
+            del broken[field]
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.projected(broken)
+        for field, value in (("machine", "Elsewhere"), ("shard_id", "repo:"), ("shard_id", 1),
+                             ("shard_id", "repo:ds:2"), ("shard_id", "repo:a/b"),
+                             ("shard_id", "repo:é"), ("shard_id", "repo:"+"x"*129),
+                             ("ordinal", True), ("ordinal", -1),
+                             ("ordinal", 2**63-1), ("pre_state_digest", "wrong"),
+                             ("post_state_digest", "wrong"), ("mode", "Safe"),
+                             ("action_tag", "Next"), ("trace_kind", "Advance"),
+                             ("trace_kind", {}), ("trace_kind", {"Action": "Bound"}),
+                             ("trace_kind", {"Stutter": "CacheHit"}),
+                             ("trace_kind", {"Action": "Advance", "Stutter": "CacheHit"}),
+                             ("trace_kind", {"Action": []}), ("trace_kind", {"Stutter": None})):
+            with self.subTest(field=field, value=value), self.assertRaises(RuntimeError):
+                self.projected({**row, field: value})
+        for field, value in (("before", {}), ("after", {"n": 1}), ("args", [1]), ("extra", []),
+                             ("tla_sha256", "0"*64), ("cfg_sha256", "0"*64)):
+            broken = deepcopy(row)
+            broken["abstract_projection"][field] = value
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.projected(broken)
+        for stream in ([], [b""], [b"\xff"], [b'{"k":true,"k":false}'], [b'{"k":NaN}'],
+                       [b'{"k":0.0}'], [b'{"machine":true,'+corpus.compact(row).encode()[1:]]):
+            with self.subTest(raw=stream), self.assertRaises(RuntimeError):
+                trace_spec.parse(stream, self.suite)
+
+    def test_action_alphabet(self):
+        entry = self.event()
+        state = entry["abstract_projection"]["after"]
+        for label in ("IgnoreStaleReport", "InspectNotDue", "StaleCompare", "ReadOnlyQuery"):
+            step = trace_spec.event("UnitTrace", 1, 2, label, [], state, state,
+                                    trace_spec.descriptor(self.model))
+            with self.subTest(label=label), self.assertRaisesRegex(RuntimeError, "stuttering"):
+                self.projected(entry, step)
+
+    def test_reverse_continuity(self):
+        row = self.event()
+        row["ordinal"] = 1
+        after = row["abstract_projection"]["after"]
+        rest = trace_spec.event("UnitTrace", 1, 2, "CacheHit", [], after, after,
+                                trace_spec.descriptor(self.model), stutter=True)
+        reasons = ["CacheHit", "IdleHeartbeat", "IgnoredNoOpInput", "ReadOnlyQuery", "TelemetryFlush"]
+        self.assertEqual(sorted(trace_spec.STUTTER), reasons)
+        steps = self.projected(row, *[dict(rest, trace_kind={"Stutter": r}) for r in reasons])[0]["steps"]
+        self.assertEqual([s["action"] for s in steps if s.get("stutter")], reasons)
+        for tag in ({"Stutter": "cache"}, {"Stutter": "Advance"}, {"Action": "ReadOnlyQuery"}):
+            with self.assertRaises(RuntimeError):
+                self.projected(row, dict(rest, trace_kind=tag))
+        with self.assertRaises(RuntimeError):
+            self.projected(row, {**row, "shard_id": "repo:one"})
+        for bad in (row, {**rest, "ordinal": 0}, {**rest, "trace_kind": {"Action": "Advance"}}):
+            with self.assertRaises(RuntimeError):
+                self.projected(row, bad)
+
+    def test_reverse_safe_semantics(self):
+        try:
+            java, jar = tlc.tools()
+        except RuntimeError as err:
+            self.skipTest(str(err))
+        row = self.event()
+        after = row["abstract_projection"]["after"]
+        rest = trace_spec.event("UnitTrace", 1, 1, "TelemetryFlush", [], after, after,
+                                trace_spec.descriptor(self.model), stutter=True)
+        trace_replay.validate(java, jar, self.suite, self.projected(row, rest))
+        # Supply correct abstract digests even for impossible histories.
+        for change in ("before", "after", "disabled"):
+            bad = deepcopy(row)
+            if change == "disabled":
+                bad["trace_kind"] = {"Action": "Disabled"}
+                change = "after"
+                bad["abstract_projection"][change]["n"] = 3
+            else:
+                bad["abstract_projection"][change]["n"] = 2
+            field = "pre_state_digest" if change == "before" else "post_state_digest"
+            bad[field] = trace_spec.digest(bad["abstract_projection"][change])
+            with self.assertRaisesRegex(RuntimeError, "Replay failed"):
+                trace_replay.validate(java, jar, self.suite, self.projected(bad))
+        # A legal edge can still fail an invariant. This proves that
+        # reverse validation checks every state in addition to Next.
+        source = self.model.path.read_text().replace("Bound == n < 2", "Bound == n < 1")
+        self.model.path.write_text(source)
+        with self.assertRaisesRegex(RuntimeError, "Replay failed"):
+            trace_replay.validate(java, jar, self.suite, self.projected(self.event()))
+
+    def test_reverse_semantic_stutter(self):
+        try:
+            java, jar = tlc.tools()
+        except RuntimeError as err:
+            self.skipTest(str(err))
+        # Permuting a set changes the serialized digest, while TLA+
+        # still sees a stutter. A visible action must not claim it.
+        self.model.path.write_text(r"""---- MODULE UnitTrace ----
+EXTENDS Naturals
+CONSTANT Mode
+VARIABLES n, done
+v == <<n,done>>
+Init == n = {1,2} /\ done = FALSE
+Advance == n' = n /\ done' = done
+Next == Advance
+Spec == Init /\ [][Next]_v
+TypeOK == n = {1,2} /\ done \in BOOLEAN
+Bound == ~done
+NoFinish == ~done
+====
+""")
+        row = trace_spec.event("UnitTrace", 1, 0, "Advance", [],
+            {"n":{"set":[1,2]},"done":False}, {"n":{"set":[2,1]},"done":False},
+            trace_spec.descriptor(self.model))
+        with self.assertRaisesRegex(RuntimeError, "Replay failed"):
+            trace_replay.validate(java, jar, self.suite, self.projected(row))
+
+    def test_semantic_replay(self):
+        try:
+            java, jar = tlc.tools()
+        except RuntimeError as err:
+            self.skipTest(str(err))
+        trace_replay.replay(java, jar, self.model, self.rows)
+        for changed in ("initial", "action", "disabled", "outcome"):
+            rows = deepcopy(self.rows)
+            steps = rows[0]["steps"]
+            if changed == "initial":
+                steps[0]["state"]["n"] = 1
+            if changed in {"action", "disabled"}:
+                steps[1]["action"] = "Disabled"
+            if changed == "disabled":
+                # Satisfies Disabled but is unreachable via Next.
+                steps[1]["state"]["n"] = 3
+            if changed == "outcome":
+                rows[1]["predicate"] = "Bound"
+            with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, "Replay failed"):
+                trace_replay.replay(java, jar, self.model, rows)
+
+    @patch.object(kernel_trace,"summary",return_value="PASS KernelTraceEvent  unit")
+    def test_partial_or_reordered_report_cannot_mask_missing_evidence(self,_kernel_summary):
+        pins = review.load()
+        pending = review.Readiness(*({k: r[c] for k, r in pins["obligations"].items()
+                                      if r[c] != "Closed"} for c in ("spec", "impl")))
+        report = [
+            *record.interop.RESULT,kernel_trace.summary(self.rows),
+            record.language.SUCCESS, record.inventory(self.suite, pins), record.suite_summary(self.suite),
+            *record.graph_totals(self.suite),
+            "PASS UnitTrace  2 distinct states", *map(corpus.summary, self.rows),
+            "PASS Lean 0 audited declarations including combined imports",
+            *(f"PASS SQLite {fn.__name__}  {record.sqlite_scope(fn)} fixture" for fn in record.sqlite.CHECKS),
+            *record.traversal_lines(), *pending.report(), record.oracle.summary(), record.protocol.summary(pins),
+            record.lean.NATIVE, trace_spec.summary(self.rows), record.projection.summary(self.rows),
+            corpus.replay_summary(self.rows) + " in formal/traces/corpus.json",
+            f"{len(pins['changes'])} mapped RFC lines and "
+            f"{sum(map(len, pins['changes'].values()))} checked evidence links",
+        ]
+        record.validate_summary(report, self.suite, pins, self.rows)
+        repeated = report.copy()
+        idx = next(i for i, line in enumerate(report) if line.startswith("PASS SQLite "))
+        repeated[idx] = report[idx+1]
+        with self.assertRaisesRegex(RuntimeError, "SQLite evidence"):
+            record.validate_summary(repeated, self.suite, pins, self.rows)
+        wrong = report.copy()
+        expected = record.sqlite_scope(record.sqlite.CHECKS[0])
+        alternate = "auxiliary" if expected == "core" else "core"
+        wrong[idx] = wrong[idx].replace("  " + expected, "  " + alternate)
+        with self.assertRaisesRegex(RuntimeError, "SQLite evidence"):
+            record.validate_summary(wrong, self.suite, pins, self.rows)
+        with self.assertRaisesRegex(RuntimeError, "single-log scope"):
+            record.validate_summary(report + ["Single-log scope  extra"], self.suite, pins, self.rows)
+        with self.assertRaisesRegex(RuntimeError, "readiness"):
+            record.validate_summary(report + ["Spec Ring 0  21/21 Closed"], self.suite, pins, self.rows)
+        for prefix in ("PASS UnitTrace", "  control ", "  reachable ", "PASS Lean ", "PASS SQLite ",
+                       "PASS inventory ", "PASS protocol ", "PASS native terminology ", "PASS 1 bounded",
+                       "2 distinct states summed ", "0 configured temporal ", "PASS Alternate ",
+                       "PASS projections ", "PASS oracle ", "PASS native wvn-spec-oracle ",
+                       "PASS TraceSpec ", "PASS KernelTraceEvent ", "PASS single-log ", "PASS TLC replay ", "Spec Ring ", "Impl Ring "):
+            with self.subTest(prefix=prefix), self.assertRaises(RuntimeError):
+                record.validate_summary([x for x in report if not x.startswith(prefix)], self.suite,
+                                        pins, self.rows)
+        rows = deepcopy(self.rows)
+        rows[0]["steps"][1]["action"] = "Disabled"
+        with self.assertRaisesRegex(RuntimeError, "summaries differ"):
+            record.validate_summary(report, self.suite, pins, rows)
+
+    def test_install_failure_restores_both_outputs(self):
+        report, data = self.root / "RESULTS.txt", self.root / "corpus.json"
+        for exists in (True, False):
+            if exists:
+                report.write_bytes(b"previous")
+                data.write_bytes(b"old corpus")
+            else:
+                report.unlink()
+                data.unlink()
+            with (patch.object(record, "ROOT", self.root), patch.object(record, "RESULTS", report),
+                  patch.object(corpus, "FILE", data), patch.object(record, "current", return_value=True),
+                  patch.object(record, "check_stable"), patch.object(record, "checked_corpus",
+                  side_effect=RuntimeError("injected post-install failure"))):
+                with self.assertRaisesRegex(RuntimeError, "injected"):
+                    record.install({}, self.digest, self.suite, b"new report", b"new corpus")
+            if exists:
+                self.assertEqual((report.read_bytes(), data.read_bytes()), (b"previous", b"old corpus"))
+            else:
+                self.assertFalse(report.exists() or data.exists())
+            self.assertFalse(list(self.root.glob(".record-*")))
+
+
+class ReadinessTests(unittest.TestCase):
+    def test_two_independent_decisions(self):
+        for spec in (None, "Open", "Partial", "Conflict"):
+            for impl in (None, "Open", "Partial"):
+                value = review.Readiness({"S03": spec} if spec else {}, {"X01": impl} if impl else {})
+                self.assertEqual(value.ready(), spec is None)
+                self.assertEqual(value.ready(True), spec is None and impl is None)
+
+    def test_ring_one_is_local_except_conflicts(self):
+        for module,groups in kernel_trace.rings.MODULES.items():
+            for g in groups:
+                value=review.Readiness({g:"Partial"},{g:"Open"})
+                self.assertTrue(value.ready())
+                self.assertFalse(value.ready(True))
+                for name in kernel_trace.rings.MODULES:
+                    self.assertEqual(value.ready(True,name),module!=name)
+                self.assertFalse(review.Readiness({g:"Conflict"},{}).ready())
+        for g in kernel_trace.rings.RING0:
+            self.assertFalse(review.Readiness({g:"Partial"},{}).ready())
+            self.assertFalse(review.Readiness({},{g:"Open"}).ready(True,"wvn-git"))
+        self.assertTrue(review.Readiness({},{}).ready(True))
+
+    def test_impl_requires_reviewed_artifacts_for_each_layer(self):
+        missing = dict(spec="Closed", impl="Closed", layers="ABCD", evidence={"A": {}})
+        with self.assertRaisesRegex(RuntimeError, "layer evidence"):
+            review.implementation_evidence("X01", missing)
+        bogus = dict(spec="Closed", impl="Partial", layers="AD",
+                     evidence={"A": {"sources": {"GLOSSARY.md": "0"*64}, "report": {}}})
+        with self.assertRaisesRegex(RuntimeError, "Missing or stale"):
+            review.implementation_evidence("X01", bogus)
+
+
+if __name__ == "__main__":
+    unittest.main()

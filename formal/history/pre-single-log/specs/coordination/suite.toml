@@ -1,0 +1,429 @@
+title = "Claims, Resource leases, Tasks and rollback authority"
+
+[lean.AuthorityLog]
+namespace = "Wvn.AuthorityLog"
+audit = [
+    "appendFresh", "lateNoEffect", "resumeExact", "one", "extendsFold",
+    "invariant", "suffix", "stableMapping", "staleGeneration", "noOldReceipt",
+    "noOldSigner",
+]
+
+[lean.AuthoritySlots]
+namespace = "Wvn.AuthoritySlots"
+audit = [
+    "immutable", "stillValid", "colliding", "fresh", "noHole",
+    "refinement", "coherent", "unique", "delayed", "install",
+    "gap",
+]
+
+[lean.ClaimReplay]
+namespace = "Wvn.ClaimReplay"
+audit = [
+    "seenForever", "historical", "fresh", "exactRelease", "staleRelease",
+    "revokedToken", "delayedRetry", "mapped", "retryAfterTransfer",
+]
+
+[lean.Coordination]
+namespace = "Wvn.Coordination"
+audit = [
+    "provisional", "exclusive", "staleRelease", "sameOwner", "roundTrip",
+    "expiry", "noStaleHeartbeat", "safeIssue", "stable", "retry",
+    "rollbackReissues",
+]
+
+[lean.ResourceFence]
+namespace = "Wvn.ResourceFence"
+audit = [
+    "checked", "rejected", "staleAfterInstall", "staleAfterBarrier", "halfOpen",
+    "mismatch", "exclusive", "numericalFenceAlone", "liveExample",
+]
+
+[lean.Rollback]
+namespace = "Wvn.Rollback"
+audit = [
+    "init", "safe", "always", "increases", "retired",
+    "retained", "replay", "allocated", "restoredClaim", "floorAlone",
+]
+
+[lean.TaskJournal]
+namespace = "Wvn.TaskJournal"
+audit = ["merge", "noChoice", "resolve", "firstWriter", "stable", "linked", "durableLink"]
+
+[lean.JournalFrame]
+namespace = "Wvn.JournalFrame"
+audit = [
+    "signedExact", "plusExact", "storedSum", "onlineCursor", "beginExact",
+    "lastOnline", "reserved", "scheduleFits", "reserveEdge", "afterCollision",
+    "gated", "limits", "samePrefix", "syncConflict", "preservesChecks",
+    "commute", "singleOrdinal", "separate", "concurrent", "exact",
+    "delayed", "collision", "separateWrites", "fits", "tooLarge",
+    "lengthBound", "checkedAdd", "beforePut", "noOverflow", "exhaustion",
+    "lastWritable", "restoreBudget", "restoreExhausted", "readSharing", "writeConflict",
+    "signedBoundary", "unsignedBoundary",
+]
+
+[lean.Revocation]
+namespace = "Wvn.Revocation"
+audit = [
+    "newBeforeFinalize", "revalidate", "noEarlyAck", "covered", "exactOperation",
+    "noSecondFinalize", "interrupted", "mustResume", "frozenRosterFails", "ackCoverage",
+    "oneFinalize", "prepareOnly", "sameFrameRegistration", "allSettled",
+]
+
+[lean.ControlPrefix]
+namespace = "Wvn.ControlPrefix"
+audit = [
+    "exclusive", "createAlone", "length", "interval", "join",
+    "oneFrame", "noCoFrame", "distinctFinals", "catchUp", "noGap",
+    "beginAlone", "openIff", "preciseBudget", "mustRescan", "groupedCount",
+]
+
+[lean.FrameDecision]
+namespace = "Wvn.FrameDecision"
+audit = [
+    "independent", "pairwise", "openIff", "validates", "admission",
+    "normal", "restore", "online", "repoOnline", "repoRecovery",
+    "fromPrefix", "fromScan", "computedCount", "addIff",
+]
+
+[lean.ReserveSchedule]
+namespace = "Wvn.ReserveSchedule"
+audit = [
+    "reachable", "weakRefusal", "weakInterrupted", "minimal", "protectedSchedule",
+    "exactPost", "fixedCap", "refusals", "repoStops", "single",
+    "ordinary", "restore", "snoc", "realize", "exactCount",
+    "cursorOnlyRefusal", "repoProgress", "repoEnd", "currentGuard", "rejectsCursorOnly",
+    "interruptedControl", "interruptedRepo", "exactRepo",
+]
+
+[lean.RecoveryBudget]
+namespace = "Wvn.RecoveryBudget"
+audit = [
+    "fitsExact", "bounded", "exactPost", "controlExact", "repoExact",
+    "ordinal", "controlRoom", "controlBoundary", "repoBoundary",
+]
+
+[lean.InheritedSync]
+namespace = "Wvn.InheritedSync"
+audit = [
+    "positive", "prior", "inherited", "noActive", "legalFinal",
+    "noneOpen", "priorEntries", "beforeBegin", "clean", "oneOpen",
+    "singleFrame", "add", "acceptUnrelated", "freshOp", "opening",
+    "closing", "paidPairs", "created", "sealedPrefix", "sealedOpen",
+    "accounts", "pairAccepted", "createAccepted", "fill", "capacity",
+    "minimumFrames", "refused", "backfillExhaustion", "eligible", "backfillRefuses",
+    "createdAt", "finalAt", "authenticated", "creditedCut", "missingIsOpen",
+    "creditedRoom",
+]
+
+[lean.OpenOperations]
+namespace = "Wvn.OpenOperations"
+audit = [
+    "consumed", "remaining", "exact", "update", "distinctCost",
+]
+
+[lean.ControlHistory]
+namespace = "Wvn.ControlHistory"
+audit = [
+    "allPrior", "started", "finished", "subsetMap", "subscan",
+    "uniqueOps", "uniqueScan", "consumeUnique", "projected", "appendUnique",
+    "rescan", "contiguous", "scanned", "uniqueHistory", "boundBegin",
+    "winCount", "room", "canBegin", "roomAfter",
+]
+
+[lean.CreditedRestore]
+namespace = "Wvn.CreditedRestore"
+audit = [
+    "finalCoverage", "exact", "sparse", "sufficient", "accounting",
+    "completed", "coupled",
+]
+
+[lean.RecoverySet]
+namespace = "Wvn.RecoverySet"
+audit = [
+    "member", "cut", "sub", "later", "retain",
+    "exact", "planned", "credited", "offered", "barrier",
+    "progress", "noInherited", "join", "remaining", "finish",
+]
+
+[lean.RecoveryRounds]
+namespace = "Wvn.RecoveryRounds"
+audit = ["origin", "consumeIDs", "smaller", "keep", "invariant", "room"]
+
+[lean.RecoveryRoster]
+namespace = "Wvn.RecoveryRoster"
+audit = ["counted", "control", "fence", "affordable", "fanout", "schedule"]
+
+[lean.RecoveryFrame]
+namespace = "Wvn.RecoveryFrame"
+audit = [
+    "exact", "bounded", "classified", "transition", "coupled",
+    "preserves", "scope", "construct",
+]
+
+[lean.FrameWire]
+namespace = "Wvn.FrameWire"
+audit = [
+    "canonical", "shape", "single", "repoSpace", "controlSpace",
+    "noReserved", "beginOrdinal", "paidClock", "noCut", "genesisOnly",
+    "atMostOne", "contextual", "initialTime", "jobOrigin", "chainZero",
+    "chainStep", "scopeNull", "scopeRepo",
+]
+
+[lean.Footprints]
+namespace = "Wvn.Footprints"
+audit = [
+    "symmetric", "same", "roster", "barrier", "controlBarrier",
+    "taintEpoch", "separate", "allPairs", "atIndices", "sharedWrite",
+    "relied", "project", "frame", "oneRevokeWriter", "mixed",
+    "noCoFrame", "abortConflict",
+]
+
+[lean.IdentityBatch]
+namespace = "Wvn.IdentityBatch"
+audit = [
+    "sharedKey", "sharedRunner", "nonvacuous", "allowed", "preserves",
+    "monotone", "noRevival",
+]
+
+[lean.ActorReplay]
+namespace = "Wvn.ActorReplay"
+audit = [
+    "collision", "differentActors", "missingActor", "oneOrdinal", "extendsOne",
+    "extendsAll", "sameReply", "cut", "exclusion",
+]
+
+[lean.WireAtoms]
+namespace = "Wvn.WireAtoms"
+audit = ["nil", "cons", "faithful", "names", "bytes"]
+
+[lean.FrameKeys]
+namespace = "Wvn.FrameKeys"
+audit = [
+    "selected", "adminClash", "revokeRole", "repeated", "sharedKey",
+    "sharedRunner", "crossKind", "scopeNeeded", "actorFromWire", "noCaller",
+    "importClash", "denyCaller", "noCommitHints", "actorClash", "tokenWins",
+    "issuerWins",
+]
+
+[lean.FrameAdmission]
+namespace = "Wvn.FrameAdmission"
+audit = [
+    "derived", "sizes", "scope", "atMostOne", "valid",
+    "controlBudget", "repoBudget", "source", "stronger", "prefixAgreement",
+    "nonReuse", "historyPreserved", "replayContext",
+]
+
+[lean.SequenceFrame]
+namespace = "Wvn.SequenceFrame"
+audit = [
+    "extras", "ready", "fromSelectors", "perm", "tailReady",
+    "one", "commit", "sameState", "serializable", "append",
+    "distinct", "prefixSurvives", "twoOutputs",
+]
+
+[lean.AdminFrame]
+namespace = "Wvn.AdminFrame"
+audit = ["samePrefix", "singleRemoval", "liveAfter", "witnessClash", "controlCreation"]
+
+[lean.PrefixExample]
+namespace = "Wvn.PrefixExample"
+audit = ["prefixMismatch", "bounds", "structural", "contiguous", "noSkip", "binds"]
+
+[lean.GrantFootprint]
+namespace = "Wvn.GrantFootprint"
+audit = ["fenced", "sponsor", "omission", "issue", "conflict", "orderMatters", "shape"]
+
+[lean.ShardAppender]
+namespace = "Wvn.ShardAppender"
+audit = [
+    "proposal", "noSkip", "collision", "survives", "singleWinner",
+    "authenticated", "links", "acquired", "singleFlight", "parallel",
+]
+
+[lean.ReplayDomain]
+namespace = "Wvn.ReplayDomain"
+audit = ["firstSubmit", "current", "durable", "coframe", "collision", "sharedOrigin"]
+
+[lean.FrameGraph]
+namespace = "Wvn.FrameGraph"
+audit = ["roundtrip", "projectAfterCrash", "onState"]
+
+[lean.InstallGraph]
+namespace = "Wvn.InstallGraph"
+audit = ["roundtrip", "credit", "onState"]
+
+[lean.AppenderGraph]
+namespace = "Wvn.AppenderGraph"
+audit = ["roundtrip", "lateCollision", "onState"]
+
+[lean.RecoveryGraph]
+namespace = "Wvn.RecoveryGraph"
+audit = ["roundtrip", "noInheritedCharge", "noRestartCharge", "onState"]
+
+[lean.LeaseDrain]
+namespace = "Wvn.LeaseDrain"
+audit = [
+    "accepted", "live", "equalDeadline", "stale", "expired",
+    "blocked", "liveBlocks", "acquired", "fresh", "takeover",
+    "noLive", "preserved", "noRestart",
+]
+
+[lean.DrainGraph]
+namespace = "Wvn.DrainGraph"
+audit = ["roundtrip", "locked", "onState"]
+
+[lean.ClaimBook]
+namespace = "Wvn.ClaimBook"
+audit = ["base", "one", "all", "cut", "permanent", "noAlias", "noDuplicate"]
+
+[tlc.AuthorityRace]
+scope = "One allocator, a delayed old allocation, two different request keys, a barrier and a further recovery."
+states = 28
+progress = ["Terminates"]
+witnesses = ["NoRace", "NoLateWrite", "NoOldSuccess"]
+[tlc.AuthorityRace.controls]
+KeyHashPaths = "Injective"
+IgnoreCollision = "Injective"
+DropRetryMap = "Recovery"
+
+[tlc.Broadcast]
+scope = "Two Repository shards, one new Repository before, during or after a broadcast, one checked Landing per shard, delayed conditional writes, local projection and a restart."
+states = 598
+progress = ["Completes"]
+witnesses = ["NoCollision", "NoBefore", "NoLateCreate", "NoRecovered", "NoMiddleCreate"]
+invariants = ["AllAtAck", "NoLateUse"]
+[tlc.Broadcast.controls]
+NoCreate = "ClosedRoster"
+FrozenAtBegin = "AllAtAck"
+NoInherit = "Inherited"
+ChooseLateSlot = "NoLateUse"
+ForgetOnRestart = "NoEarlyServe"
+AckOnWin = "DurableSync"
+
+[tlc.FrameBatch]
+scope = "Two independent shards, one optional collision on each shard, 0/1/2/32/33 entries, read/write interference, fresh retry and crash between win and projection."
+states = 182
+progress = ["Ends"]
+witnesses = ["NoMax", "NoSolo", "NoPair", "NoBoth", "NoRetry", "NoLoss", "NoRestart"]
+invariants = ["Prefix", "Clock"]
+[tlc.FrameBatch.controls]
+Empty = "Bound"
+Oversized = "Bound"
+Stale = "Prefix"
+IgnoreRead = "Independent"
+Foreign = "Local"
+ClockDrift = "Clock"
+SkipCheck = "EveryEntry"
+CountEntries = "Atomic"
+HalfApply = "Atomic"
+ReplayTwice = "ExactlyOnce"
+
+[tlc.ControlAdmission]
+scope = "Phase and arithmetic tests before typed admission. Single or paired entries, online limit 4, reserve 5, retry allowance 1, open cap 2 and a collision. Multiple open-set writers are excluded by FrameAdmission."
+states = 6003
+progress = ["Completes"]
+witnesses = ["NoLast","NoRoomLeft","NoBatch","NoBegin","NoClock","NoFinal","NoBoundary","NoRecheck","NoRecovery","NoMixed","NoCapRefusal","NoTwoClosed","NoUnpaid"]
+invariants = ["Projected"]
+[tlc.ControlAdmission.controls]
+Inclusive = "Writable"
+Blind = "Writable"
+NoRoom = "Reserve"
+LateClock = "Clock"
+MixedCreate = "Creation"
+MixedBegin = "BeginOnly"
+SameOrdinal = "PriorRevoke"
+SpendReserve = "Normal"
+IgnoreCount = "Reserve"
+StaleCount = "Recount"
+NoMatch = "Matches"
+DropCap = "Post"
+PerFrame = "Post"
+OpenAtSeal = "Resolved"
+MultipleSeals = "OneSeal"
+
+[tlc.RestoreBudget]
+scope = "Arithmetic stress up to two revocations before open-set exclusion. Cap 2, two interruptions, bound 12 and at most two missing sync frames in Repository recovery."
+states = 650
+progress = ["Terminates"]
+witnesses = ["NoLast","NoBoundary","NoRepoLast","NoRetry"]
+invariants = ["Fits"]
+[tlc.RestoreBudget.controls]
+CursorOnly = "OpenCap"
+Stale = "OpenCap"
+Current = "Protected"
+ForgetMargin = "Protected"
+Inclusive = "Protected"
+DoublePay = "Protected"
+
+[tlc.InheritedReplay]
+scope = "One Repository, eight inherited denials, two open operations, prior local coverage, width two, bound ten and one restart. The reserve charges distinct missing operations."
+states = 3707
+projection = { edges = 4228, compared = 4228, cases = 25038, sha256 = "2670717f4789987ae62f69b9df6bf9182c9662d851ebf7fc59fd4439e6884be6" }
+progress = ["Terminates"]
+witnesses = ["NoInheritedCut","NoCredited","NoPrior","NoBatched","NoRescan"]
+invariants = ["Fits","Protected"]
+[tlc.InheritedReplay.controls]
+Backfill = "NoBackfill"
+Repay = "Charged"
+Forget = "Preserved"
+Early = "Covered"
+ChargeAll = "Budget"
+
+[tlc.RetryInstall]
+scope = "One projected Repository, two open operations and up to two failures. Covers partial payment, post-finalization failure, independent clock and generation boundaries."
+states = 798
+projection = { edges = 882, compared = 882, cases = 5714, sha256 = "6f8f791e69c976f22db92016ed99637e07526b0593b0a3c605534dacb34de508" }
+progress = ["Terminates"]
+witnesses = ["NoDouble","NoPartial","NoInterrupted","NoGenerationStop","NoClockStop","NoInitialCredit"]
+invariants = ["Room"]
+[tlc.RetryInstall.controls]
+ThirdControl = "Charged"
+SecondFence = "PerRepo"
+LosePrior = "NoRepeat"
+SkipPayment = "Paid"
+OpenAtSeal = "Closed"
+WideGeneration = "GenFits"
+WideClock = "ClockFits"
+HeaderOnly = "Fresh"
+
+[tlc.Coframe]
+scope = "Two enrollments, sequences or Claims at one prefix. Tests global non-reuse and actor-qualified replay with an entry index. Controls drop the global and per-actor selectors."
+states = 168
+projection = { edges = 144, compared = 144, cases = 958, sha256 = "148236be78d92a1882b36043e67953e280d7cf29fabe20653c894dfefb5209a0" }
+progress = ["Terminates"]
+witnesses = ["NoEnrolled","NoPair","NoSingle","NoClaim","NoLocal","NoRunner"]
+[tlc.Coframe.controls]
+LocalSigner = "Signer"
+MissingRunner = "Runner"
+ScopedSequence = "SeqKey"
+ClaimTaskOnly = "ClaimKey"
+OrdinalOnly = "Lossless"
+OmitActor = "Once"
+
+[tlc.ShardIO]
+scope = "Two contenders on a Repository, a concurrent control write, one prior-process PUT, predecessor identity, projection lag and ordinal collision."
+states = 69
+projection = { edges = 120, compared = 120, cases = 575, sha256 = "3075227d955df93420824764478830585ece044981bee095e38b49233877ab21" }
+progress = ["Complete"]
+witnesses = ["NoParallel","NoPending","NoLateWin","NoLateLose","NoJoin","NoReverse","NoGap"]
+[tlc.ShardIO.controls]
+SkipBusy = "OneLive"
+NoProject = "Projected"
+SkipCursor = "Cursor"
+LateSlot = "Exact"
+WrongLink = "Chain"
+LostOutcome = "Reply"
+
+[tlc.DrainRace]
+scope = "One Environment, a single fixture, two authority generations, two owners and ticks 1–4. A heartbeat or acquisition competes with restore, revocation and drain through the end of one Deployment."
+states = 232
+progress = ["Completed"]
+witnesses = ["NoExpiry","NoFresh","NoRenew","NoReset","NoRevoked"]
+projection = { edges = 451, compared = 451, cases = 1601, sha256 = "b4f604cc7c64a8b998c29310fea4f3b467929e279eac99598140a1c9c8221819" }
+[tlc.DrainRace.controls]
+IgnoreDenial = "Authorized"
+OldLineage = "Authorized"
+ClosedInterval = "Authorized"
+ReopenAfterWait = "Held"
+SkipWait = "Separated"

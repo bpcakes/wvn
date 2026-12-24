@@ -1,0 +1,61 @@
+title = "Scope expansion, canonical pages and prospective lanes"
+
+[lean.ChargedPages]
+namespace = "Wvn.ChargedPages"
+audit = ["measured", "total", "reorder", "selected", "admission", "reused"]
+
+[lean.ColumnBytes]
+namespace = "Wvn.ColumnBytes"
+audit = ["done", "more", "many", "short", "nat", "tag", "bytes", "flag", "text", "nonePath", "castLen", "digest", "file", "link", "git", "entry", "names", "listing"]
+
+[lean.ColumnShape]
+namespace = "Wvn.ColumnShape"
+audit = ["leafExact", "fileExact", "names", "parentExact", "dirExact", "lengths", "computed", "layout"]
+
+[lean.GreedyBound]
+namespace = "Wvn.GreedyBound"
+audit = ["header", "small", "takeRows", "splitPage", "existsLayout", "paid", "potential", "atMost", "sufficient"]
+
+[lean.OccurrenceCharge]
+namespace = "Wvn.OccurrenceCharge"
+audit = ["initial", "skip", "includeFile", "shiftedFiles", "shiftedDirs", "allBills", "allNames", "nameCount", "liftPath", "includeDir", "selection"]
+
+[lean.PageAdmission]
+namespace = "Wvn.PageAdmission"
+audit = ["append", "totals", "array", "invariant", "measured", "addRows", "totalEq", "exact", "each", "full", "checked", "noEmpty", "loopSize", "dataSize", "monotoneHeader", "sumAppend", "smaller", "prefixEqual", "determined", "boundary"]
+
+[lean.ScopeCapacity]
+namespace = "Wvn.ScopeCapacity"
+audit = ["count", "separated", "lengths", "enough", "dirCount", "dirNames"]
+
+[lean.ScopeCharge]
+namespace = "Wvn.ScopeCharge"
+audit = ["leafCost", "file", "names", "short", "shortNames", "directory", "aggregate", "within", "pagesFit"]
+
+[lean.ScopeColumns]
+namespace = "Wvn.ScopeColumns"
+audit = ["head", "base", "wildcard", "literal", "correct", "compute", "size", "agree", "selection"]
+
+[lean.ScopeGlob]
+namespace = "Wvn.ScopeGlob"
+audit = ["sound", "complete", "exactMatch", "wholeTree", "lastRule", "absorb", "suffixMiss"]
+
+[lean.ScopeLimit]
+namespace = "Wvn.ScopeLimit"
+audit = ["entryStop", "dirStop", "transfer", "potential", "fortyEight", "covers"]
+
+[lean.ScopeListing]
+namespace = "Wvn.ScopeListing"
+audit = ["exact", "coverage", "alwaysRoot", "separation", "needsAncestors", "exactSelected", "noUnselected", "siblingChanged", "across"]
+
+[lean.ScopeMaterial]
+namespace = "Wvn.ScopeMaterial"
+audit = ["selected", "member", "directory", "pageData", "source", "untainted"]
+
+[lean.ScopePaging]
+namespace = "Wvn.ScopePaging"
+audit = ["fits", "boundedPages", "population", "smallDAG", "cannotEncode", "layout", "complete", "locate", "uneven", "uncompressed", "aggregateBytes", "cascade", "pairs", "pathCount", "differentPaths", "twoLevelLimit"]
+
+[lean.ScopeStability]
+namespace = "Wvn.ScopeStability"
+audit = ["stable", "leafDisjoint", "listingSensitive", "dataOnly", "bothReadRoot"]

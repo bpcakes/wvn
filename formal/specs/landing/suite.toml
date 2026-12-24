@@ -1,0 +1,225 @@
+title = "Atomic landing, PolicyCut, approval and carry-forward"
+
+[lean.Approval]
+namespace = "Wvn.Approval"
+audit = ["lineage", "auditSound", "parentHistory", "directOnly", "sameTip", "exactReview", "residualBound", "forbidden", "signedAndPinned", "lockIntent"]
+
+[lean.ApprovalAuthority]
+namespace = "Wvn.ApprovalAuthority"
+audit = ["distinct", "interval", "authorizes", "member", "ancestry", "authenticated"]
+
+[lean.ApprovalDecision]
+namespace = "Wvn.ApprovalDecision"
+audit = ["locksIff", "decodedLock", "siteIff", "approveIff", "unchanged", "wrongBase", "coverage", "directApproval", "authorization"]
+
+[lean.ApprovalTrail]
+namespace = "Wvn.ApprovalTrail"
+audit = ["walk", "path", "ancestor", "authors", "sponsors", "internal", "atBothCuts"]
+
+[lean.BranchCommit]
+namespace = "Wvn.BranchCommit"
+audit = ["finalItem", "winning", "member", "outside", "indivisible", "noPartial", "parserFree"]
+
+[lean.BranchEvidence]
+namespace = "Wvn.BranchEvidence"
+audit = ["protectedAt", "credential"]
+
+[lean.BranchProtection]
+namespace = "Wvn.BranchProtection"
+audit = ["newest", "replaced", "initial", "selected", "missing", "stable", "latest", "onlyPrimary", "noDowngrade", "sameGenerator", "counted", "noGhost", "admin", "enforces", "mandatory"]
+
+[lean.CanonicalHunks]
+namespace = "Wvn.CanonicalHunks"
+audit = ["sizes", "insert", "delete", "both", "coalesce", "ready"]
+
+[lean.CarryAudit]
+namespace = "Wvn.CarryAudit"
+audit = ["complete", "protectedDriver", "preserved", "manifest", "covered", "tied", "verified"]
+
+[lean.CarryJob]
+namespace = "Wvn.CarryJob"
+audit = ["anchored", "protectedJob", "path", "graphs"]
+
+[lean.FirstLanding]
+namespace = "Wvn.FirstLanding"
+audit = ["ownerRequired", "many", "firstOwner", "regular", "commentOnly", "deterministic", "bare", "noTextOnly", "fixedBootstrap", "configured", "fallback", "absent", "anchored"]
+
+[lean.FrameApproval]
+namespace = "Wvn.FrameApproval"
+audit = ["prior", "winner", "item", "each", "soleCandidate", "forkBasis"]
+
+[lean.LandingApproval]
+namespace = "Wvn.LandingApproval"
+audit = ["binding", "independent", "delegated", "fromApproved", "projected", "lockConfinement"]
+
+[lean.LandingCut]
+namespace = "Wvn.LandingCut"
+audit = ["fromLog", "replay", "atDecision", "perRevision", "oneWinner"]
+
+[lean.LandingDecision]
+namespace = "Wvn.LandingDecision"
+audit = ["winning", "every", "authority", "origin", "policySolo", "policies", "approvals"]
+
+[lean.LandingGroup]
+namespace = "Wvn.LandingGroup"
+audit = ["implicitFork", "livePolicy", "explicitPolicy", "fork", "occupied", "approved", "succession", "lastItem", "slot", "all", "installed", "outside", "atom", "anyStale", "oneGroup", "revisionOf", "firstBase", "support"]
+
+[lean.LandingPolicy]
+namespace = "Wvn.LandingPolicy"
+audit = ["fork", "absent", "dual", "role", "coverage", "oldOwners", "bootstrap", "signedCut", "required", "initialAdministrator"]
+
+[lean.LineClusters]
+namespace = "Wvn.LineClusters"
+audit = ["consumed", "complete", "editsPresent", "first", "separator", "separated", "agreement", "reject"]
+
+[lean.LineEdits]
+namespace = "Wvn.LineEdits"
+audit = ["covers", "later", "ordered", "copy", "reconstruct", "faithful"]
+
+[lean.LineMerge]
+namespace = "Wvn.LineMerge"
+audit = ["splice", "agreed", "both", "consensus", "unchanged", "decision"]
+
+[lean.LiveAttempt]
+namespace = "Wvn.LiveAttempt"
+audit = ["admitted", "configured", "bound", "periodProof", "livePass", "unreadable", "matchStep", "removes", "atomic"]
+
+[lean.LockEndpoint]
+namespace = "Wvn.LockEndpoint"
+audit = ["digit", "digits", "noColon", "splitNumber", "longer", "splitText", "exactLength", "uniqueField", "injective"]
+
+[lean.LockGraphs]
+namespace = "Wvn.LockGraphs"
+audit = ["required", "absent", "live", "atRole", "physical", "signed", "four", "member"]
+
+[lean.LockReach]
+namespace = "Wvn.LockReach"
+audit = ["one", "reached", "links", "exactSet", "necessary", "unreachableCycle"]
+
+[lean.LockTier]
+namespace = "Wvn.LockTier"
+audit = ["origin", "identity", "external", "tier", "discharged"]
+
+[lean.LockWitness]
+namespace = "Wvn.LockWitness"
+audit = ["absent", "sorted", "noOrphans", "git", "endpoints", "obligations", "removals", "verified", "widths", "four"]
+
+[lean.Lockfile]
+namespace = "Wvn.Lockfile"
+audit = ["confined", "modeChange", "localNode", "localOrigin", "sourcePinned", "unknownEdge", "requiredRemoval", "droppedUpgrade", "locals"]
+
+[lean.MarkdownGuard]
+namespace = "Wvn.MarkdownGuard"
+audit = ["opened", "longEnough", "unchanged", "testSuffix", "forbidden", "macroLine", "closing", "stillOpen", "throughEnd", "fenced"]
+
+[lean.MatchingBlock]
+namespace = "Wvn.MatchingBlock"
+audit = ["tie", "distance", "onLine", "extendsPath", "inside", "next", "valid", "sound"]
+
+[lean.MyersBudget]
+namespace = "Wvn.MyersBudget"
+audit = ["probed", "rowOK", "levelOK", "result", "correct", "reject", "shared", "middleOK", "alignment", "equivalent", "edits", "clean", "transfer", "noApproval", "binaryConflict", "trivial", "nontrivial", "refinesMerge"]
+
+[lean.MyersCost]
+namespace = "Wvn.MyersCost"
+audit = ["noPairs", "lower", "total", "quadratic", "squares", "beyond", "absent", "noAnchors", "stripped", "fallback", "disjoint", "repeatedBound"]
+
+[lean.PairedApproval]
+namespace = "Wvn.PairedApproval"
+audit = ["liveEvidence", "checked", "afterCreation", "noRevival", "roles", "revokedAtLanding", "liveOnly", "priorOrLive"]
+
+[lean.PatienceAlignment]
+namespace = "Wvn.PatienceAlignment"
+audit = ["shrink", "selected", "increasing", "certificate", "empty", "replace"]
+
+[lean.PolicyAdmission]
+namespace = "Wvn.PolicyAdmission"
+audit = ["fresh", "onlyDraft", "published", "mandatory", "wire"]
+
+[lean.PolicyConfiguration]
+namespace = "Wvn.PolicyConfiguration"
+audit = ["decoded", "exactName", "resolved", "bound", "oneField", "outside", "add", "stable"]
+
+[lean.PolicyCut]
+namespace = "Wvn.PolicyCut"
+audit = ["impliesReceipt", "preservesChecks"]
+
+[lean.PolicyDecision]
+namespace = "Wvn.PolicyDecision"
+audit = ["exactBranch", "exactPolicy", "monotone", "insertedOnly", "oneBranch", "bindsDefinition", "reduces", "undeclared"]
+
+[lean.PolicyDocument]
+namespace = "Wvn.PolicyDocument"
+audit = ["bareDriver", "tableDriver", "every", "exact", "checked", "tableFields", "names", "resolution", "specification", "missingCheck", "declares", "priorOpening", "omitted"]
+
+[lean.PolicySource]
+namespace = "Wvn.PolicySource"
+audit = ["exactField", "rejects", "unique", "installed"]
+
+[lean.PolicyVotes]
+namespace = "Wvn.PolicyVotes"
+audit = ["quorum", "noReplay", "humanOwner", "neverCandidate", "introduction", "risk", "leadAlone", "exempt", "staleWaiver"]
+
+[lean.PrefixSearch]
+namespace = "Wvn.PrefixSearch"
+audit = ["halve", "adjacent", "guarded", "broken", "inconclusive", "flake", "baseMatters", "notFirst"]
+
+[lean.ProseGuard]
+namespace = "Wvn.ProseGuard"
+audit = ["basename", "exact", "excluded", "nonprose", "driverPath"]
+
+[lean.QualifiedLanding]
+namespace = "Wvn.QualifiedLanding"
+audit = ["once", "anchor", "witness", "assurance", "candidate", "original", "eleven", "differentTree", "elected", "waiver", "applied"]
+
+[lean.QueueDependencies]
+namespace = "Wvn.QueueDependencies"
+audit = ["exact", "admitted", "requiresParent", "noSelf", "stopped"]
+
+[lean.RegeneratedCut]
+namespace = "Wvn.RegeneratedCut"
+audit = ["generator", "protectedJob", "output", "differentName", "complete"]
+
+[lean.RestackTrees]
+namespace = "Wvn.RestackTrees"
+audit = ["whole", "material", "live", "total", "unchangedTarget", "untouched", "both", "bound"]
+
+[lean.RevertEvidence]
+namespace = "Wvn.RevertEvidence"
+audit = ["onLog", "localEvent", "mappedSource", "fromInventory", "present", "later", "atOrBefore", "missing", "exactMerge", "conflict", "onlySkip", "oneSlot", "inDeltas", "onMedia", "archivalSkip"]
+
+[lean.RevertPoint]
+namespace = "Wvn.RevertPoint"
+audit = ["soloInverse", "sameTip", "exactRollback", "forms", "selective", "forward", "progress", "point", "untouched", "touched", "fixForward", "modeConflict", "intermediate", "exactMerge", "laterOnly", "confirmed", "preFrame"]
+
+[lean.RevertShape]
+namespace = "Wvn.RevertShape"
+audit = ["accepted", "exclusive", "idempotent", "first", "entire", "interval", "prefixOfInterval", "stable", "retainsFix", "retainsAdmission", "erasureWitness"]
+
+[lean.ReviewHistory]
+namespace = "Wvn.ReviewHistory"
+audit = ["separate", "ancestor", "atSlot", "notWithdrawn", "noReuse", "afterLanding", "named", "authorizedCut", "withdrawnCut"]
+
+[lean.RevisionBasis]
+namespace = "Wvn.RevisionBasis"
+audit = ["indexed", "absent", "original", "landing"]
+
+[lean.TextLines]
+namespace = "Wvn.TextLines"
+audit = ["invariant", "lineCount", "bounded", "lossless", "injective", "crlf", "unterminated"]
+
+[lean.TierThree]
+namespace = "Wvn.TierThree"
+audit = ["slot", "excludes", "staticBlock", "loggedBlock", "linked", "replacement", "stopped", "unknown"]
+
+[lean.VerifiedRestack]
+namespace = "Wvn.VerifiedRestack"
+audit = ["deterministic", "fresh", "built", "noCarry", "fourRoles", "evidence", "reviewed"]
+
+[lean.WaiverEvidence]
+namespace = "Wvn.WaiverEvidence"
+audit = ["grant", "signed", "duties", "qualified", "scope", "advisoryOnly", "distinct", "quorum"]
+
+[lean.WindowChecks]
+namespace = "Wvn.WindowChecks"
+audit = ["both", "onTip", "waived", "noBypass"]

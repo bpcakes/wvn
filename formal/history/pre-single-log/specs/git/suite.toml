@@ -1,0 +1,33 @@
+title = "Git authority, export and rollback"
+
+[lean.ExportCut]
+namespace = "Wvn.ExportCut"
+audit = [
+    "boundary", "oversized", "lfsRoundTrip", "skipped", "required",
+    "failClosed", "mainOnly",
+]
+
+[lean.GitAdmission]
+namespace = "Wvn.GitAdmission"
+audit = ["width", "longId", "alias", "parents", "allowed"]
+
+[tlc.Handover]
+scope = "Heads, tags, task journal, a bypass writer, independent evidence, canary outcome, expected tips, journaled authority in both directions and interrupted export."
+states = 67944
+progress = ["Settles"]
+witnesses = ["NoRollback", "NoPartial", "NoHeld", "NoDiagnostic", "NoBypass"]
+invariants = []
+[tlc.Handover.controls]
+BranchesOnly = "Exclusive"
+ProbeOnly = "Exclusive"
+SkipTags = "Exclusive"
+ForgetBypass = "Exclusive"
+NoAttestation = "Attested"
+IgnoreProbe = "Attested"
+LocalAuthority = "Journaled"
+LocalRollback = "Journaled"
+SkipExpected = "ExpectedTips"
+LiftEarly = "FrozenUntilExport"
+VolatileBarrier = "FrozenUntilExport"
+IgnoreLoss = "ReadyForGit"
+SkipFlush = "ReadyForGit"

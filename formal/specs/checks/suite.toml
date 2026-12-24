@@ -1,0 +1,85 @@
+title = "Check satisfaction, signed evidence and scope qualification"
+
+[lean.CheckDecision]
+namespace = "Wvn.CheckDecision"
+audit = ["underIff", "minimumIff", "correct", "anyRow", "reuse", "singleRow", "sameInputs"]
+
+[lean.CheckHistory]
+namespace = "Wvn.CheckHistory"
+audit = ["decoded", "projected", "original", "anchored", "append", "sum", "snapshot", "stale"]
+
+[lean.CheckResolution]
+namespace = "Wvn.CheckResolution"
+audit = ["threeCuts", "earlier", "guards", "result", "covered", "invalidated", "cross", "boundSlot", "configured", "cohort"]
+
+[lean.ConfiguredCheck]
+namespace = "Wvn.ConfiguredCheck"
+audit = ["evidence", "singleRow", "beforeReuse", "cross"]
+
+[lean.ConsumerCheck]
+namespace = "Wvn.ConsumerCheck"
+audit = ["standalone", "sibling", "exactTip", "sameRow", "minimum", "bothEndpoints", "ordinary"]
+
+[lean.EnvironmentMatch]
+namespace = "Wvn.EnvironmentMatch"
+audit = ["iffApproved", "sameRecord", "clear", "mapRequired", "redacted"]
+
+[lean.EnvironmentReplay]
+namespace = "Wvn.EnvironmentReplay"
+audit = ["evidence", "erasedLater", "bytes", "fingerprint", "live", "checked", "attested", "historical", "singleRow"]
+
+[lean.Evidence]
+namespace = "Wvn.Evidence"
+audit = ["futureInOriginal", "ageAgreement", "exactDecision", "changedBase", "wholeTree", "freshness", "taintBlocks", "noFuture", "generation", "discovery", "wrongCheck", "tierBound"]
+
+[lean.EvidenceClosure]
+namespace = "Wvn.EvidenceClosure"
+audit = ["ambiguous", "selected", "reached", "supported", "shallow", "allInputs", "allOutputs", "footprintComplete", "idem", "artifactBound", "countRole", "dictionaryExcluded", "materialized", "assembled"]
+
+[lean.IndexedCheck]
+namespace = "Wvn.IndexedCheck"
+audit = ["indexRequired", "siblingMissing", "sameRow", "revoke", "noRedaction"]
+
+[lean.NegativeControl]
+namespace = "Wvn.NegativeControl"
+audit = ["substring", "saltedText", "wholeBlob", "compatible", "authenticated", "required"]
+
+[lean.QualificationEvidence]
+namespace = "Wvn.QualificationEvidence"
+audit = ["atAdmission", "components", "liveReceipt", "controlled", "diagnosticBytes", "revoked", "preFrame", "distinctFixture"]
+
+[lean.ReceiptBytes]
+namespace = "Wvn.ReceiptBytes"
+audit = ["upstreamFields", "noLiteral", "named", "slotInput", "sameBytes", "both", "canonical"]
+
+[lean.ReceiptCut]
+namespace = "Wvn.ReceiptCut"
+audit = ["authorizedMap", "expansion", "additionsOnly", "isolated", "threeRoles", "allPages", "verified", "unavailable"]
+
+[lean.ReceiptIndex]
+namespace = "Wvn.ReceiptIndex"
+audit = ["projection", "complete", "sound", "inspected", "readable", "blocked", "decisions", "allEligible", "prior"]
+
+[lean.ReceiptRule]
+namespace = "Wvn.ReceiptRule"
+audit = ["count", "boundEleven", "eleven", "sameRow", "binding", "ownCheck", "crossTree", "taintBound", "revoke", "safeDrivers"]
+
+[lean.Recovery]
+namespace = "Wvn.Recovery"
+audit = ["sameEffect", "required", "external", "hermetic", "signedExternal", "projected", "one", "dispatch", "externalClose", "externalBound", "ordinaryBound"]
+
+[lean.RetractEpoch]
+namespace = "Wvn.RetractEpoch"
+audit = ["hit", "exact", "progress", "grows", "forever", "unseen"]
+
+[lean.RetractionRange]
+namespace = "Wvn.RetractionRange"
+audit = ["scopeCut", "single", "bounded", "noList", "short", "global", "allScopes", "endpoints", "disagreement"]
+
+[lean.ScopeInputs]
+namespace = "Wvn.ScopeInputs"
+audit = ["changedEntry", "newMember", "rawBytes", "projectedOnly", "sameBundle", "driverBound", "noninterference"]
+
+[lean.UpstreamCommit]
+namespace = "Wvn.UpstreamCommit"
+audit = ["enrolled", "exactInput", "runner", "independent", "badLength"]

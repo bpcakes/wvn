@@ -1,0 +1,403 @@
+title = "Approval, Landing policy and requalification"
+
+[lean.LandingProof]
+namespace = "Wvn.Land"
+audit = ["exact", "prefixSafety", "split", "competing", "rejectsUnapprovedWeakening"]
+
+[lean.Lockfile]
+namespace = "Wvn.Lockfile"
+audit = [
+    "confined", "modeChange", "localNode", "sourcePinned", "unknownEdge",
+    "requiredRemoval", "droppedUpgrade", "locals",
+]
+
+[lean.PolicyCut]
+namespace = "Wvn.PolicyCut"
+audit = [
+    "impliesReceipt", "preservesChecks", "independent", "ownerRequired", "stalePolicy",
+    "policyEdit", "unchanged", "otherEdit", "environmentFixed",
+    "rotation", "removal", "expansion", "ageTransition",
+]
+
+[lean.QualifiedLanding]
+namespace = "Wvn.QualifiedLanding"
+audit = [
+    "sameTransition", "qualified", "evidence", "crossing", "transition",
+    "qualificationKey", "missing", "badControl", "acceptedControl", "wrongControl",
+    "zeroDiscovery", "splitRuns", "required", "guarded", "chosen",
+    "committed", "narrowValid", "fullValid", "successful", "independentRecord",
+    "granted", "transitionNeedsParity", "minimumRequired", "beforeParity", "afterParity",
+]
+
+[lean.Approval]
+namespace = "Wvn.Approval"
+audit = [
+    "lineage", "auditSound", "parentHistory", "directOnly", "sameTip",
+    "exactReview", "residualBound", "forbidden", "signedAndPinned", "lockIntent",
+]
+
+[lean.ApprovalCases]
+namespace = "Wvn.ApprovalCases"
+audit = [
+    "historySafe", "chainedRejected", "oneThenRegenerate", "wrongTip", "proseAllowed",
+    "proseRejected", "exclusions", "rotationRejected", "shorterAge", "addCheck",
+]
+
+[lean.PrefixSearch]
+namespace = "Wvn.PrefixSearch"
+audit = [
+    "halve", "adjacent", "guarded", "broken", "inconclusive",
+    "flake", "baseMatters", "notFirst",
+]
+
+[lean.Queue]
+namespace = "Wvn.Queue"
+audit = [
+    "immediate", "bound", "boundary", "firstDepends", "repair",
+    "noLongerQueued", "stack", "noTear", "unaffected", "retryMayKeepQueue",
+    "exactFailure", "staleOrPass", "pendingRetry", "lateTrial", "descendants",
+    "shrinking",
+]
+
+[lean.Window]
+namespace = "Wvn.Window"
+audit = [
+    "multi", "reviewed", "ancestry", "noRevokedSponsor", "tipOnly",
+    "bothPolicies", "crossTree", "decisionSnapshot", "protectedBudget", "refuseExhaustion",
+    "mustResample", "retryExpired", "lostPrefix", "revisionOrder", "coupledSolo",
+    "oneRecord", "checkedOrdinal", "appliedState", "afterReplay",
+]
+
+[lean.PolicyDecision]
+namespace = "Wvn.PolicyDecision"
+audit = [
+    "inverse", "same", "inserted", "mapped", "reduces",
+    "exactPolicy",
+]
+
+[lean.ApprovalDecision]
+namespace = "Wvn.ApprovalDecision"
+audit = [
+    "locksIff", "decodedLock", "siteIff", "approveIff", "unchanged",
+    "wrongBase", "coverage", "directApproval", "authorization",
+]
+
+[lean.QueueAdmission]
+namespace = "Wvn.QueueAdmission"
+audit = [
+    "exact", "stale", "mixed", "monotone", "positive",
+    "issuedValid", "neverReused", "exhaustion",
+]
+
+[lean.ReservationSweep]
+namespace = "Wvn.ReservationSweep"
+audit = [
+    "bounded", "exactTime", "noBlind", "abortFirst", "commitFirst",
+    "projected", "requiresProjection", "stale", "refuses", "rebind",
+    "resampled",
+]
+
+[lean.QueueCodec]
+namespace = "Wvn.QueueCodec"
+audit = [
+    "decimal", "characters", "width", "exact", "roundTrip",
+    "canonical", "distinct", "ends",
+]
+
+[lean.QueueJournal]
+namespace = "Wvn.QueueJournal"
+audit = [
+    "origin", "applied", "advances", "sound", "splitCut",
+    "durable", "anyCut", "retryAfterRestore", "laterAdmission", "rebuild",
+    "disjoint",
+]
+
+[lean.FailureSet]
+namespace = "Wvn.FailureSet"
+audit = ["exact", "stale", "duplicated", "consumed"]
+
+[lean.QueueDependencies]
+namespace = "Wvn.QueueDependencies"
+audit = [
+    "exactOwner", "agree", "checked", "uniqueOwner", "parent",
+    "path", "advance", "loop", "distinctLoop", "distinct",
+    "exact", "derived",
+]
+
+[lean.WireSettlement]
+namespace = "Wvn.WireSettlement"
+audit = [
+    "bindingRound", "originRound", "reportRound", "positionExact", "distinctPayloads",
+    "reads", "fieldsOf", "bindInverse", "originInverse", "optInverse",
+    "inverse", "canonical", "unwrap", "exact", "independent",
+    "boundKey",
+]
+
+[lean.CommitWire]
+namespace = "Wvn.CommitWire"
+audit = [
+    "exact", "oneTip", "consumerBoundary", "parentBytes", "snapshotCap",
+    "window", "solo", "epoch", "inlineOrder",
+]
+
+[lean.AttemptLedger]
+namespace = "Wvn.AttemptLedger"
+audit = [
+    "matched", "passing", "unique", "stored", "duplicate",
+    "stale", "lateFailure", "missingBase", "onPass", "observed",
+    "persists", "evicts", "differentAttempts", "subset", "threshold",
+    "compiled",
+]
+
+[lean.PassLifetime]
+namespace = "Wvn.PassLifetime"
+audit = [
+    "neverCount", "veto", "fresh", "firstPass", "expired",
+    "later", "stuck", "finiteRetries",
+]
+
+[lean.ProseGuard]
+namespace = "Wvn.ProseGuard"
+audit = ["exact", "excluded", "nonprose", "driverPath"]
+
+[lean.DeliveryGraph]
+namespace = "Wvn.DeliveryGraph"
+audit = ["roundtrip", "staleAdmission", "onState"]
+
+[lean.PrefixGraph]
+namespace = "Wvn.PrefixGraph"
+audit = ["roundtrip", "projected", "noSpill", "onState"]
+
+[lean.ExpiryGraph]
+namespace = "Wvn.ExpiryGraph"
+audit = ["roundtrip", "freshPeriod", "onState"]
+
+[lean.AttemptGraph]
+namespace = "Wvn.AttemptGraph"
+audit = ["roundtrip", "receiptOnly", "onState"]
+
+[lean.QueueGraph]
+namespace = "Wvn.QueueGraph"
+audit = ["roundtrip", "cutsClear", "onState"]
+
+[lean.LiveAttempt]
+namespace = "Wvn.LiveAttempt"
+audit = [
+    "included", "keys", "noPass", "restart", "different",
+    "advance", "duplicate", "retained", "veto", "stale",
+    "counted", "fires", "exactWave", "progress", "exampleAfterExpiry",
+    "neverCount", "exactEviction", "signedEffect", "quiet", "projected",
+]
+
+[lean.PolicyWire]
+namespace = "Wvn.PolicyWire"
+audit = ["noSelf", "environments", "noInvention"]
+
+[lean.IssuedCheck]
+namespace = "Wvn.IssuedCheck"
+audit = ["sameHead", "ambiguity", "signatures", "retired", "distinct", "resets"]
+
+[lean.OwnerVotes]
+namespace = "Wvn.OwnerVotes"
+audit = ["signed", "recorded", "quorum", "rechecked"]
+
+[lean.LockBinding]
+namespace = "Wvn.LockBinding"
+audit = ["git", "checksum", "shape", "exact", "edgeIdentity", "sameEdge", "underdetermined"]
+
+[lean.LockFacts]
+namespace = "Wvn.LockFacts"
+audit = [
+    "reach", "injective", "atRank", "tier", "additions",
+    "removals", "union", "manifest",
+]
+
+[lean.ReviewGrant]
+namespace = "Wvn.ReviewGrant"
+audit = ["eligible", "separate", "admission", "binding", "clean", "threadGap"]
+
+[lean.PolicyProjection]
+namespace = "Wvn.PolicyProjection"
+audit = ["sameBody", "assigned", "selected", "guarded", "ownerRequired"]
+
+[lean.DualChecks]
+namespace = "Wvn.DualChecks"
+audit = ["single", "candidate", "cannotWaive", "solo", "exceptionOnly"]
+
+[tlc.Landing]
+scope = "One L1 decision, ten Revisions, up to two heads, two policies, six Receipt scenarios and six ages. Transfer is relative to the direct approved projection."
+states = 316800
+progress = ["EventuallyDecided"]
+witnesses = ["NoLandingWitness", "NoProse"]
+invariants = []
+[tlc.Landing.controls]
+SameTree = "ExactRevision"
+StaleTip = "CurrentBase"
+TicketOnly = "CurrentBase"
+AllowConflict = "ConflictFree"
+LastStep = "ApprovedLineage"
+EmptyChain = "ApprovedLineage"
+ChainRestacks = "ApprovedLineage"
+IgnoreRegenTip = "ApprovedLineage"
+OldTTL = "FreshForBoth"
+DigestOnly = "FreshForBoth"
+RefuseFresh = "AcceptEligible"
+SingleReceipt = "AcceptEligible"
+
+[tlc.LandingJournal]
+scope = "One durable L1 reservation, a conflicting edit, one competing ordinal, lost L2 reply, same-ordinal abort, L3 WAL failure and an older database with a restore Barrier."
+states = 102
+progress = ["Settles"]
+witnesses = [
+    "NoReject", "NoAbortRace", "NoRetrySuccess", "NoCrashSuccess", "NoRevokedRefusal",
+    "NoLostRace",
+]
+invariants = ["NoSplit"]
+[tlc.LandingJournal.controls]
+AppendFirst = "NoRejectedRecord"
+Unlock = "Frozen"
+ChooseLateSlot = "CurrentSigner"
+SkipRevalidation = "CurrentSigner"
+UnfencedAbort = "NoLateCommit"
+AckBeforeWAL = "DurableReply"
+IgnoreCommit = "Restored"
+OldWriter = "BeforeBarrier"
+
+[tlc.PrefixBisect]
+projection = { edges = 936, compared = 936, cases = 6246, sha256 = "22a9830f935b3491e811d4acbc2598cf243896085f20a7ee60800179a5acdddb" }
+scope = "Four Changes, arbitrary nonmonotone test results, a fresh base, one retry, a late failure after Landing, and two levels of descendants returning to Approved with BlockedOnParentStack."
+states = 1128
+progress = ["Terminates"]
+witnesses = ["NoLaterBoundary", "NoFirst", "NoBroken", "NoFlake", "NoUncertain", "NoStack", "NoRelative", "NoGrandchild", "NoLate"]
+invariants = ["Adjacent", "NoSpill"]
+[tlc.PrefixBisect.controls]
+WrongHalf = "Bracket"
+AssumeBase = "FreshBase"
+OldFailure = "CurrentBase"
+InfraAsFail = "Determinate"
+NoRetry = "Retries"
+StackRepair = "Blocked"
+DirectOnly = "Transitive"
+LateReport = "CurrentEntry"
+
+[tlc.WindowTrain]
+scope = "An idle arrival and a burst of three queued Changes, a dependency on the previous Change, policy edit or revert, one invalidation, one crash and full-frame replay."
+states = 2669
+progress = ["Settled"]
+witnesses = ["NoBurst", "NoQueue", "NoPolicy", "NoRecover", "NoStopped", "NoSolo", "NoRejected"]
+invariants = ["Bounded", "Lineage"]
+[tlc.WindowTrain.controls]
+WaitIdle = "Immediate"
+Mixed = "Boundary"
+OldHeads = "Frozen"
+SkipParent = "Ordered"
+SplitCommit = "OneFrame"
+TipEvery = "TipMarker"
+LoseOnCrash = "Restored"
+DigestOnly = "Qualified"
+DeltaOnly = "PolicyPair"
+NoPin = "Speculative"
+Unlock = "Frozen"
+
+[tlc.DecisionTime]
+scope = "One required downstream Repository and Branch, three clocks, two independent changes to the consumer shard and a colliding local ordinal. Age, grant and consumer facts are sampled at L1."
+states = 1190
+progress = ["Resolved"]
+witnesses = ["NoReceiptDelay", "NoGrantDelay", "NoConsumerDelay", "NoRefresh", "NoRetryStop", "NoStaleTime"]
+[tlc.DecisionTime.controls]
+OldReceipt = "TimelyAtL1"
+ExpiredGrant = "LiveAtL1"
+StaleConsumer = "ConsumerAtL1"
+BlindRetry = "Captured"
+Restamp = "Decision"
+ReuseClock = "NewTime"
+ReuseTip = "NewTip"
+
+[tlc.QueueReplay]
+scope = "Fixed Branch, three Changes and actual base. Zero or one same or changed head re-entry after stack withdrawal. Three fresh Repository allocations per stack, one or two failure attempts and duplicate delivery."
+states = 77
+projection = { edges = 76, compared = 76, cases = 491, sha256 = "ad9f6c0dda5f79b702a61ba720d450d030f96e9ceecc9dd5310a7a97769b5773" }
+progress = ["Terminates"]
+witnesses = ["NoOld","NoForwarded","NoFresh","NoGone","NoWithdraw"]
+invariants = ["Atomic"]
+[tlc.QueueReplay.controls]
+Reuse = "Fresh"
+AfterExit = "Left"
+WrongEntry = "Exact"
+Short = "Exact"
+Mixed = "Exact"
+StaleHead = "Exact"
+Notify = "Once"
+Twice = "Once"
+LeaveChild = "Withdrawn"
+ReuseChild = "StackIDs"
+
+[tlc.SweepRace]
+scope = "Two ordinals, ReserveL1, ownership, boot, expiry, retry counts 0, 7 and 8, projection, stale work and delayed PUTs. Rebind requires a live owner before expiry. A delayed timer may see a new checked ordinal."
+states = 1654
+projection = { edges = 3036, compared = 3036, cases = 44238, sha256 = "3c8f6f0ba3ee5334346337badcb1ee9ea40774ddb1b1ea61f7c6edd12be6ed55" }
+progress = ["Terminates"]
+witnesses = ["NoAbort","NoWin","NoStale","NoCollision","NoRetry","NoBarrier","NoReject","NoRenewal","NoExpired","NoOrphan","NoBootOther","NoCap","NoLast"]
+invariants = ["Frozen","NoStaleAbort"]
+[tlc.SweepRace.controls]
+Early = "Timely"
+Blind = "Projected"
+Stale = "Projected"
+LostCAS = "Projected"
+WrongWin = "Projected"
+Overwrite = "Permanent"
+SkipReplay = "Rebound"
+SkipCheck = "Rebound"
+OldDeadline = "Rebound"
+OldSample = "Rebound"
+PutFirst = "BeforePut"
+ResumeBoot = "Owned"
+ResumeOrphan = "Owned"
+LateResume = "Fresh"
+Exhausted = "Bounded"
+
+[tlc.QueueRestore]
+scope = "One Repository, two Branches and three legal identifiers. Lose a projected or unprojected Issue, restore all cuts, replay the retry map, re-enter and reject an old signed failure before exhaustion."
+states = 52
+projection = { edges = 53, compared = 53, cases = 353, sha256 = "22a9af4a6ddf252680dc990757437d0cea80cc43bbc4c45a3a56bdbb1df8bc1c" }
+progress = ["Terminates"]
+witnesses = ["NoGap","NoCut","NoOther","NoSame","NoFull"]
+invariants = ["Once"]
+[tlc.QueueRestore.controls]
+SkipSuffix = "Complete"
+LostLedger = "Complete"
+Resurrect = "EmptyQueue"
+Readmit = "EmptyQueue"
+Reuse = "Fresh"
+Zero = "Fresh"
+Wrap = "Bounded"
+IgnoreAdmission = "SafeDelivery"
+
+[tlc.AttemptRace]
+scope = "sharded MUT-QUE-03, sharded PROJ-05. All orders of 2 failures, a duplicate, a Pass, two stale deliveries and external CheckSatisfied. One retry and two descendants. Each Pass remains eligible for this race."
+states = 284
+projection = { edges = 864, compared = 864, cases = 3254, sha256 = "e8632de9c9240ed1aab9d95b54a0564753c6d4b0bf103bab50f57c7e9fadb7c6" }
+progress = ["Terminates"]
+witnesses = ["NoEvict","NoNoRows","NoFlake","NoPass","NoReverse","NoReplay","NoVeto","NoPassedFirst"]
+invariants = ["Correct"]
+[tlc.AttemptRace.controls]
+CountDuplicate = "Once"
+WrongBase = "Base"
+OldQueue = "Admission"
+MissPass = "PassVeto"
+OmitReuse = "ReceiptVeto"
+Short = "Retries"
+DropDescendant = "Atomic"
+Notify = "Quiet"
+
+[tlc.PassExpiry]
+scope = "One current-base Pass and two later deterministic failures. The live Receipt lands, or two fresh failures after expiry, taint or generation change evict."
+states = 28
+projection = { edges = 24, compared = 24, cases = 169, sha256 = "ef85eb1737135984a6d4e03b0b5b161e6e707f87a2e116bde00589c3cb9e0832" }
+progress = ["Drains"]
+witnesses = ["NoLive","NoExpired","NoRecovery","NoTaint","NoGeneration"]
+invariants = ["Observation"]
+[tlc.PassExpiry.controls]
+TrustPassed = "Eligibility"
+PermanentVeto = "Veto"
+CountInfra = "NoInfra"

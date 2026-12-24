@@ -1,0 +1,424 @@
+wvn v0.11 formal verification record
+RFC SHA-256 36fba6f0c2c4540d886ca517ec60cd90b94dddb7b5ab3178eed2e1066238ec2a
+Glossary SHA-256 cc67b5569322c3da5f2199df012bec88efac011f6effe781fe4efd8377e810ab
+Input SHA-256 77eb9f70d8bb53ee6266e740009a16e512dc5df590ce845883d97744b4d3416c
+Recorded 2026-12-20 15:17:50 UTC
+Architecture decision    HOLD
+24 unresolved groups of 24 reviewed
+65 mapped RFC lines and 254 checked evidence links
+
+Reproduce with python3 -B formal/check.py --record
+Check freshness with python3 -B formal/check.py --status
+See formal/COVERAGE.md for assumptions and formal/STORAGE.md for failure schedules.
+Positive models include candidate rules. Finite checks do not prove the entire RFC.
+
+Python 3.15.2, SQLite 3.54.1, leanprover/lean4:v4.22.0
+400,665 distinct states summed over 28 separate positive model graphs per traversal
+29 configured temporal properties
+Tool Java openjdk version "25.0.5.1" 2026-11-17 LTS
+Tool tla2tools.jar SHA-256 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+Tool Lean (version 4.22.0, arm64-apple-darwin23.6.0, commit ba2cbbf09d4978f416e0ebd1fceeebc2c4138c05, Release)
+PASS Primary   TLC workers 1, fingerprint 0, seed 1
+PASS Alternate   TLC workers 2, fingerprint 7, seed 7411
+Both traversals passed the same SQLite, model, control, witness and Lean checks.
+The following paths are from the primary traversal. Trace choices can differ.
+
+PASS native terminology in glossary, architecture and formal documentation
+PASS inventory  12 areas, 82 Lean files, 28 bounded models, 24 obligation groups
+PASS SQLite Reader pin renewal before, at and after expiry
+PASS SQLite WAL  32 items, failed item rollback, reader snapshots, group abort
+PASS SQLite snapshot  retired Pack can disappear, active Pack remains
+PASS SQLite Online Backup  pinned Branch, Packs and applied ordinal across two WAL writes
+PASS SQLite installation  main file stale before checkpoint, exact after checkpoint
+PASS Hydration  493 distinct states
+  control OneRestoreTransaction  NoIOUnderLock  Sanitize -> ReadIndex
+  control ClientStore  OnlyServer  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch
+  control SkipClosure  Verified  Sanitize -> ReadIndex -> Verify
+  control RawPack  Projected  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Finish -> Stream
+  control FirstCaller  Projected  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Finish -> Authorize -> Stream
+  control StaleGrant  Projected  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Finish -> Revoke -> Stream
+  control WholeHost  HostProjection  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Finish -> Stream -> Authorize -> Stream -> Release
+  control NoRecheck  HostProjection  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Finish -> Stream -> Revoke -> Release
+  control NoCoalescing  SingleFlight  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Fetch
+  reachable  NoShared  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Finish -> Stream -> Release -> Authorize -> Stream -> Release -> Authorize
+  reachable  NoJoin  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Authorize
+  reachable  NoRejected  Sanitize -> ReadIndex -> Verify
+  reachable  NoRevoked  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Finish -> Stream -> Authorize -> Stream -> Release -> Revoke -> Release
+  reachable  NoEarlierRelease  Sanitize -> ReadIndex -> Verify -> Authorize -> Fetch -> Finish -> Stream -> Release -> Revoke
+PASS Slots  27 distinct states
+  control TrustRelease  Quarantine  Stop -> Inspect -> Prepare
+  control TrustStat  Clean  Stop -> Inspect -> Prepare -> Scan
+  reachable  NoLateWriterWitness  Stop -> Inspect -> Prepare -> Scan -> DelayedWrite
+  reachable  NoResetWitness  Stop -> Inspect -> Prepare -> Scan -> Reset -> Scan
+PASS Heads  11 distinct states
+  control BlindReplace  NoLostEdit  Read -> Arrive -> Reconcile
+  control ReplaceMerge  NoLostEdit  Read -> Reconcile -> Arrive
+  reachable  NoRetryWitness  Read -> Arrive -> Reconcile -> Read -> Reconcile
+  reachable  NoDivergenceWitness  Read -> Reconcile -> Arrive
+PASS ArtifactPin  45 distinct states
+  control OffLockOnly  Available  Preflight -> Mark -> Swap -> Store
+  control NoRescue  Available  Preflight -> Mark -> Store -> Swap
+  control ForgetDictionary  Available  Preflight -> Mark -> Store -> Swap
+  control SkipMark  Available  Preflight -> Store -> Mark -> Swap
+  control EarlyRelease  Pinned  Preflight -> Store
+  reachable  NoRescued  Preflight -> Mark -> Store -> Swap -> Publish
+  reachable  NoRefusal  Preflight -> Mark -> Swap -> Store
+  reachable  NoPriorPin  Preflight -> Store -> Mark -> Swap -> Publish
+PASS Dispatch  37 distinct states
+  control LeaseFirst  Recorded  Dispatch -> Lease
+  control ForgotDispatch  Uncertain  Dispatch -> Lease -> Restore
+  control AssumeLost  RetryAuthorized  Dispatch -> Lease -> Restore -> Decide
+  control RevocationOnly  NoOverlap  Dispatch -> Lease -> Start -> Restore -> Revoke -> Decide
+  control NonterminalNever  NoOverlap  Dispatch -> Lease -> Restore -> RecoverJob -> Start -> Decide
+  control ExitOnly  CleanEnough  Dispatch -> Lease -> Start -> Exit -> Restore -> RecoverJob
+  control WrongAttempt  ExactAnswer  Dispatch -> Lease -> Restore -> RecoverJob
+  reachable  NoDelayed  Dispatch -> Lease -> Restore
+  reachable  NoSignedNever  Dispatch -> Lease -> Restore -> RecoverJob -> Decide
+  reachable  NoCleanRetry  Dispatch -> Lease -> Start -> Exit -> Clean -> Restore -> RecoverJob -> Decide
+  reachable  NoFenceRetry  Dispatch -> Lease -> Restore -> Revoke -> Fence -> Decide
+  reachable  NoBlocked  Dispatch -> Lease -> Start -> Restore -> Revoke -> Decide
+  reachable  NoReplaySettled  Dispatch -> Lease -> Start -> Exit -> Clean -> Settle -> Restore -> Decide
+PASS JobRecovery  344 distinct states
+  control AssumeLost  NoUnsafeRetry  Resolve
+  control NoCleanup  NoUnsafeRetry  Run -> Exit -> Resolve
+  control WrongKey  NoUnsafeRetry  Resolve
+  control ForgetReservation  NoUnsafeRetry  Crash -> Restart
+  control ForeignReply  ExactResult  Resolve -> Settle
+  control WrongBinding  ExactResult  Resolve -> Settle
+  reachable  NoClean  Run -> Exit -> Cleanup -> Crash -> Restart -> Resolve -> Settle
+  reachable  NoCertified  Run -> Resolve
+  reachable  NoReject  Run -> Resolve -> Settle
+PASS RevertCommit  103 distinct states
+  control LocalOnly  Eligibility  Send -> Deliver -> Project -> Reply -> Interrupt -> Fence -> Rebuild -> Settle -> Test
+  control RootOnly  Eligibility  Send -> Deliver -> Project -> Reply -> Interrupt -> Fence -> Rebuild -> Settle -> Test
+  control SkipRoot  Eligibility  Send -> Interrupt -> Deliver -> Fence -> Rebuild -> Settle -> Test
+  control RevokeOnDispatch  Eligibility  Send -> Interrupt -> Fence -> Rebuild -> Settle -> Test
+  control Restamp  Eligibility  Send -> Interrupt -> Deliver -> Fence -> Rebuild -> Settle -> Test
+  control ReplyOnSend  DurableAck  Send
+  control SplitInverse  Together  Send -> Deliver -> Project
+  control LostInverse  RestartPair  Send -> Interrupt -> Deliver -> Fence -> Rebuild
+  control RestoreWithoutTip  RestoredTip  Send -> Interrupt -> Deliver -> Fence -> Rebuild
+  control IncrementAgain  RestartPair  Send -> Deliver -> Project -> Interrupt -> Fence -> Rebuild
+  control LateWinner  FinalWinner  Send -> Interrupt -> Fence -> Deliver
+  reachable  NoLostReply  Send -> Deliver -> Project -> Interrupt -> Fence -> Rebuild -> Settle -> Test
+  reachable  NoExternalOnly  Send -> Interrupt -> Deliver -> Fence -> Rebuild -> Settle -> Test
+  reachable  NoCancelled  Send -> Interrupt -> Fence -> Rebuild -> Deliver -> Settle -> Test
+  reachable  NoLateReceipt  Send -> Deliver -> Project -> Reply -> Interrupt -> Fence -> Rebuild -> Settle -> Test
+  reachable  NoEarlyReceipt  Send -> Settle -> Deliver -> Project -> Reply -> Interrupt -> Fence -> Rebuild -> Test
+  reachable  NoAcknowledgedRestart  Send -> Deliver -> Project -> Reply -> Interrupt -> Fence -> Rebuild -> Settle -> Test
+PASS CatchUp  2,800 distinct states
+  control OpaqueReuse  Confirmed  Open -> Publish
+  control OmitChunk  Confirmed  Open -> HaveCheck
+  control NoRescue  Readable  PutMain -> PinArtifact -> Swap
+  control IgnoreCurrent  Readable  Open -> PutMain -> HaveCheck -> Swap
+  control StaleValidation  Readable  PutMain -> PinArtifact -> CaptureDelta -> PutCompanion -> PinArtifact -> Swap
+  control RetireAtLimit  Readable  PutMain -> PinArtifact -> CaptureDelta -> PutCompanion -> PinArtifact -> CaptureDelta -> PutCompanion -> PinArtifact -> Swap
+  control SkipCompanions  Readable  PutMain -> PinArtifact -> CaptureDelta -> PutCompanion -> Swap
+  control TargetAsReplacement  Readable  PutMain -> Swap
+  control MissTemporary  Readable  PutMain -> AddTemporary -> Swap
+  control VolatileRescue  Readable  PutMain -> PinArtifact -> Crash -> Restart -> Swap
+  reachable  NoTwoRounds  PutMain -> PinArtifact -> CaptureDelta -> PutCompanion -> PinArtifact -> PinArtifact -> CaptureDelta -> PutCompanion -> Swap
+  reachable  NoLimitAbort  PutMain -> PinArtifact -> CaptureDelta -> PutCompanion -> PinArtifact -> CaptureDelta -> PutCompanion -> PinArtifact -> Limit
+  reachable  NoDuringUpload  PutMain -> PinArtifact -> CaptureDelta -> PinArtifact
+  reachable  NoCancel  Open -> PutMain -> CancelDrain
+  reachable  NoTTL  PutMain -> AddTemporary -> CaptureDelta -> PutCompanion -> Swap
+PASS DeleteRestore  211 distinct states
+  control OnlyAfterTimeout  Counted  Log -> Send -> InstallOldCut -> Replay
+  control OneReplyClears  Counted  Log -> Mirror -> Send -> Complete -> Log -> Mirror -> Send -> Record
+  control LocalOnly  Counted  Log -> Mirror -> Send -> InstallOldCut -> Replay
+  control ReusedKey  Fresh  Log -> Mirror -> Send -> InstallOldCut -> Replay -> Upload -> Complete
+  reachable  NoDelayed  Log -> Mirror -> Send -> Log -> Mirror -> Send -> Complete -> Record -> InstallOldCut -> Replay -> Upload
+  reachable  NoAmbiguous  Log -> Mirror -> Send -> Complete -> Timeout -> InstallOldCut -> Replay -> Upload
+  reachable  NoDrained  Log -> Mirror -> Send -> Complete -> Record -> Log -> Mirror -> Send -> Complete -> Record -> InstallOldCut -> Replay -> Upload
+PASS Plans  47 distinct states
+  control StaleCheck  Singleton  Observe -> Admit -> Admit
+  control Volatile  Singleton  Admit -> Crash -> Restart -> Admit
+  reachable  NoRecoveryWitness  Admit -> Crash -> Restart -> Admit -> Recover -> Close
+PASS Reclamation  56 distinct states
+  control CheckThenDelete  Durable  ListOld -> ClaimDelete -> Reserve -> PutIfAbsent -> ApplyDelete -> Register
+  control IgnorePending  Durable  ListOld -> Reserve -> ClaimDelete -> PutIfAbsent -> ApplyDelete -> FinishDelete -> Register
+  control VolatileFence  Durable  ListOld -> ClaimDelete -> Crash -> Restart -> Reserve -> PutIfAbsent -> ApplyDelete -> Register
+  control StaleOwner  Durable  ListOld -> Reserve -> PutIfAbsent -> ExpireOwner -> ClaimDelete -> ApplyDelete -> Register
+  reachable  NoReuse  Reserve -> PutIfAbsent -> Register
+  reachable  NoAfterDelete  ListOld -> ClaimDelete -> Crash -> Restart -> ApplyDelete -> FinishDelete -> Reserve -> PutIfAbsent -> Register
+PASS Supersession  42 distinct states
+  control CurrentOnly  CutClosure  Build -> Win -> Swap -> Scrub -> Install
+  control LocalPinsOnly  Custody  Build -> Win -> Interrupt
+  control ClearOnAbort  NoMissingJournal  Build -> Pin -> Win -> Interrupt -> Scrub
+  control ReuseOriginal  AfterRepack  Build -> Win -> Swap -> Scrub -> Install
+  control NoRescue  LiveAfterSwap  Build -> Pin -> Win -> Swap
+  reachable  NoLateAbort  Build -> Pin -> Win -> Interrupt -> Scrub -> Install
+  reachable  NoInterruption  Build -> Win -> Interrupt -> Scrub -> Install
+  reachable  NoInstall  Build -> Win -> Swap -> Scrub -> Install
+  reachable  NoSecondUpload  Build -> Pin -> Win -> Companion -> Swap -> Scrub -> Install
+PASS AuthorityRace  28 distinct states
+  control KeyHashPaths  Injective  Recover -> Scan -> Barrier -> Reconcile -> RequestB -> Ack -> CompleteOld -> AnotherRestore
+  control IgnoreCollision  Injective  Recover -> Scan -> CompleteOld -> Barrier -> Reconcile -> RequestB -> Ack -> AnotherRestore
+  control DropRetryMap  Recovery  Recover -> CompleteOld -> Scan -> Barrier -> Reconcile -> RequestB -> Ack -> AnotherRestore
+  reachable  NoRace  Recover -> Scan -> CompleteOld -> Barrier -> Scan -> Barrier -> Reconcile -> RequestB -> Ack -> AnotherRestore
+  reachable  NoLateWrite  Recover -> Scan -> Barrier -> Reconcile -> RequestB -> Ack -> CompleteOld -> AnotherRestore
+  reachable  NoOldSuccess  Recover -> CompleteOld -> Scan -> Barrier -> Reconcile -> RequestB -> Ack -> AnotherRestore
+PASS Residency  469 distinct states
+  control RetryFailed  CallBound  Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Repeat
+  control DropCancelled  CallBound  Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Repeat
+  control ForgetTail  CallBound  Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Repeat
+  control EarlyEvict  ClearedSafely  Start -> Finish -> Repeat -> Clear
+  control SkipBackoff  ClearedSafely  Start -> Finish -> Repeat -> Leave -> Clear
+  control DuplicateFlight  SingleFlight  Start -> Join
+  reachable  NoCold  Start -> Join -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Repeat -> Leave -> Leave -> Cooldown -> Clear
+  reachable  NoTombstone  Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Repeat -> Leave -> Leave -> Cooldown -> Clear
+  reachable  NoCancel  Start -> Join -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Start -> Finish -> Repeat -> Leave -> Cooldown -> Clear
+  reachable  NoTailFailure  Start -> Finish -> Repeat -> Leave -> Cooldown -> Clear
+PASS Handover  67,944 distinct states
+  control BranchesOnly  Exclusive  Freeze -> Admit
+  control ProbeOnly  Exclusive  Freeze -> Admit
+  control SkipTags  Exclusive  Freeze -> Admit
+  control ForgetBypass  Exclusive  Freeze -> Admit
+  control NoAttestation  Attested  Freeze -> Admit
+  control IgnoreProbe  Attested  Freeze -> Admit
+  control LocalAuthority  Journaled  Freeze -> Admit
+  control LocalRollback  Journaled  Freeze -> Admit -> Drain -> Export
+  control SkipExpected  ExpectedTips  RemoteChange -> Freeze -> Admit
+  control LiftEarly  FrozenUntilExport  Freeze -> Admit -> Drain
+  control VolatileBarrier  FrozenUntilExport  Freeze -> Admit -> Drain -> Crash -> Restart
+  control IgnoreLoss  ReadyForGit  Freeze -> Admit -> Drain -> Export -> Release
+  control SkipFlush  ReadyForGit  Freeze -> Admit -> NativeEdit -> Drain -> Export -> Release
+  reachable  NoRollback  Freeze -> Admit -> NativeEdit -> Drain -> Crash -> Restart -> Export -> Release
+  reachable  NoPartial  Freeze -> Admit
+  reachable  NoHeld  Freeze -> Admit -> NativeEdit -> Drain -> Export
+  reachable  NoDiagnostic  Freeze -> Admit
+  reachable  NoBypass  Freeze -> Admit
+PASS Lifecycle  616 distinct states
+  control ReleaseEarly  CurrentReadable  Open -> HaveCheck -> Put -> Collect -> Publish
+  control ClearOtherOwner  CurrentReadable  Open -> HaveCheck -> Put -> Main -> Capture -> Companion -> Finish -> Collect -> Publish
+  control LosePending  CurrentReadable  Main -> Crash -> Restart -> Finish
+  control MissRescue  CurrentReadable  Open -> HaveCheck -> Put -> Publish -> Main -> Finish
+  control DropImage  ImageSafe  Main -> Backup -> Finish -> Collect
+  control ResumeStalePlan  Sanitized  Open -> HaveCheck -> Main -> Capture -> Backup -> Companion -> Finish -> Restore -> Enable
+  control BypassPin  Pinned  Open -> HaveCheck -> Main -> Finish
+  reachable  NoRecoveredBackup  Open -> HaveCheck -> Put -> Publish -> Main -> Capture -> Backup -> Companion -> Finish -> Crash -> Restart -> Reply -> Restore -> Enable
+  reachable  NoOlderCut  Open -> HaveCheck -> Put -> Main -> Capture -> Companion -> Backup -> Publish -> Finish -> Crash -> Restart -> Reply
+  reachable  NoRetired  Open -> HaveCheck -> Put -> Publish -> Reply -> Main -> Capture -> Companion -> Finish -> Backup -> Collect -> Restore -> Enable
+PASS Storage  6,819 distinct states
+  control Literal  RootReadable  Mark -> OpenSession -> Stage -> Seal -> Publish -> Copy -> FinishPlan
+  control EarlyCommit  DurableAtCommit  OpenSession -> Stage -> Publish
+  control ReplayWrite  OnePublication  OpenSession -> Stage -> Seal -> Publish -> Crash -> Restart -> Retry
+  control ForgetRescue  RootReadable  Mark -> OpenSession -> Stage -> Seal -> Publish -> Crash -> Restart -> Copy -> FinishPlan
+  control StrictEpoch  LeaseReadable  Mark -> OpenSession -> Copy -> FinishPlan
+  control InclusiveEpoch  LeaseReadable  OpenSession -> OtherPublish -> Mark -> Refresh -> Copy -> FinishPlan
+  control SkipOpaque  LeaseReadable  Mark -> OpenSession -> Copy -> FinishPlan
+  control Unregistered  RootReadable  Mark -> OpenSession -> Stage -> Seal -> Publish -> Copy -> FinishPlan
+  reachable  NoSwapWitness  OpenSession -> Mark -> Stage -> Seal -> Publish -> Reply -> Copy -> FinishPlan
+  reachable  NoRescueWitness  Mark -> OpenSession -> Stage -> Seal -> Publish -> Copy -> FinishPlan
+  reachable  NoAbortWitness  Mark -> OpenSession -> Copy -> AbortPlan
+PASS Landing  316,800 distinct states
+  control SameTree  ExactRevision  Replace -> Decide
+  control StaleTip  CurrentBase  Advance -> Decide
+  control TicketOnly  CurrentBase  Decide
+  control AllowConflict  ConflictFree  Decide
+  control LastStep  ApprovedLineage  Decide
+  control EmptyChain  ApprovedLineage  Decide
+  control ChainRestacks  ApprovedLineage  Decide
+  control IgnoreRegenTip  ApprovedLineage  Decide
+  control OldTTL  FreshForBoth  Tick -> Tick -> Decide
+  control DigestOnly  FreshForBoth  Decide
+  control RefuseFresh  AcceptEligible  Decide
+  control SingleReceipt  AcceptEligible  Decide
+  reachable  NoLandingWitness  Tick -> Decide
+PASS LandingJournal  102 distinct states
+  control AppendFirst  NoRejectedRecord  Edit -> Reserve
+  control Unlock  Frozen  Reserve -> Edit
+  control ChooseLateSlot  CurrentSigner  Reserve -> Compete -> Send -> Deliver
+  control SkipRevalidation  CurrentSigner  Reserve -> Compete -> Send -> Deliver -> Retry -> Send -> Deliver
+  control UnfencedAbort  NoLateCommit  Reserve -> Send -> Abort -> Deliver
+  control AckBeforeWAL  DurableReply  Reserve -> Send -> Deliver -> Project
+  control IgnoreCommit  Restored  Reserve -> Send -> Offline -> Deliver -> Barrier -> Restore
+  control OldWriter  BeforeBarrier  Reserve -> Send -> Offline -> Barrier -> Deliver
+  reachable  NoReject  Edit -> Reserve -> Offline -> Barrier -> Restore
+  reachable  NoAbortRace  Reserve -> Send -> Abort
+  reachable  NoRetrySuccess  Reserve -> Compete -> Send -> Deliver -> Retry -> Send -> Deliver -> Project -> Reply -> Offline -> Barrier -> Restore
+  reachable  NoCrashSuccess  Reserve -> Send -> Deliver -> Offline -> Barrier -> Restore
+  reachable  NoRevokedRefusal  Reserve -> Compete -> Abort -> Offline -> Barrier -> Restore
+  reachable  NoLostRace  Reserve -> Offline -> Barrier -> Restore
+PASS PendingOwner  644 distinct states
+  control SessionOnly  Coupled  Refresh
+  control KnownSessionOnly  Coupled  Refresh
+  control RefreshOpaque  Deadlines  Refresh
+  control StaleOwner  NoRevival  Tick -> Refresh
+  control LateRenewal  Deadlines  Refresh
+  control PlanIdOnly  LiveAtUse  Verify -> Restart -> Decide
+  control IgnoreKey  LiveAtUse  Verify -> Restart -> Decide
+  control EarlyOrphan  OldEnough  Tick -> Reserve
+  control ExpiringPlan  PlanProtected  Restart
+  reachable  NoOpaqueActivation  Tick -> Verify -> Decide
+  reachable  NoKnownActivation  Refresh -> Tick -> Verify -> Restart -> Decide
+  reachable  NoPlanActivation  Tick -> Verify -> Restart -> Decide
+  reachable  NoAtExpiry  Verify -> Tick -> Decide
+  reachable  NoKnownExpiry  Refresh -> Verify -> Tick -> Decide
+  reachable  NoOrphan  Tick -> Reserve -> Drain
+  reachable  NoGapRefusal  Verify -> Restart -> Decide
+PASS WriteActor  116 distinct states
+  control ReplyEarly  DurableReply  Begin -> Apply
+  control PreflightOnly  OneEvent  Begin -> Apply -> Apply -> Commit
+  control DropEvent  OneEvent  Begin -> Apply -> Commit
+  control IgnoreDigest  SecondCorrect  Begin -> Apply -> Apply -> Commit
+  control SessionFirst  SecondCorrect  Begin -> Apply -> Apply -> Commit
+  reachable  NoGroup  Begin -> Apply -> Apply
+  reachable  NoReplay  Begin -> Apply -> Commit -> Crash -> Restart -> Begin -> Apply -> Commit -> Reply
+  reachable  NoConflict  Begin -> Apply -> Commit -> Crash -> Restart -> Begin -> Apply -> Commit -> Reply
+PASS Backup  101 distinct states
+  control RowOnly  CompleteOnlyWithContinuousPin  Pin -> Snapshot -> Renew -> Copy -> Expire -> Renew
+  control EqualEpoch  PinProtectsSnapshot  Pin -> Snapshot -> Swap -> Reap
+  control AllListed  PinProtectsSnapshot  Swap -> Pin -> Snapshot -> Reap
+  reachable  NoBackupWitness  Pin -> Snapshot -> Renew -> Swap -> Copy -> Renew -> Reap
+PASS InstallHold  58 distinct states
+  control BackupIdOnly  Protected  Acquire -> LateCleanup -> Expire
+  control AlwaysStartOver  Protected  Acquire -> Prepare -> Commit -> Release -> Expire -> Restart
+  control SkipCommit  Installed  Acquire -> Prepare -> Open
+  reachable  NoLostReply  Acquire -> Prepare -> Commit -> Release -> Expire -> Restart
+  reachable  NoLateAttempt  Acquire -> Prepare -> LateCleanup -> Expire
+  reachable  NoCleanRestart  Acquire -> Expire -> Restart -> Prepare -> Commit -> Release -> Open
+PASS InstallMarker  22 distinct states
+  control PairOnly  Newest  Barrier -> Restart -> Release
+  control StagedAsLive  Newest  Barrier -> Stage -> Restart -> Release
+  control DropMarker  MarkerMatches  Barrier -> Stage -> Install -> Mark -> Release
+  control ReleaseAtBarrier  HoldUntilLive  Barrier
+  reachable  NoOldPair  Barrier -> Restart
+  reachable  NoPendingMarker  Barrier -> Stage -> Install -> Restart
+  reachable  NoFinalCleanup  Barrier -> Stage -> Restart -> Install -> Mark -> Release
+  reachable  NoResume  Barrier -> Stage -> Install -> Mark -> Restart -> Release
+PASS ManifestCut  36 distinct states
+  control EveryManifest  CompleteFiles  RestoreA -> UploadManifest -> ScanAndFence -> Reconcile
+  control BothFiles  NoMissingPack  RestoreA -> ScanAndFence -> Reconcile -> UploadDB -> UploadManifest -> Scrub
+  control NoBarrier  CommittedPinned  UploadDB -> UploadManifest -> Propose -> RestoreA -> ScanAndFence -> Reconcile -> Complete
+  control IgnoreSeal  CommittedPinned  UploadDB -> UploadManifest -> Propose -> RestoreA -> Complete -> ScanAndFence -> Reconcile
+  reachable  NoRestoredB  UploadDB -> UploadManifest -> Propose -> Complete -> Commit -> RestoreA -> ScanAndFence -> Reconcile
+  reachable  NoLateSeal  UploadDB -> UploadManifest -> Propose -> RestoreA -> ScanAndFence -> Reconcile -> Complete -> Scrub
+  reachable  NoStagedOnly  RestoreA -> ScanAndFence -> Reconcile -> UploadDB -> UploadManifest -> Scrub
+  reachable  NoUnacknowledged  UploadDB -> UploadManifest -> Propose -> RestoreA -> Complete -> ScanAndFence -> Reconcile
+PASS ProjectionCut  46 distinct states
+  control RemoteTip  NoSkippedPrefix  Win -> Book
+  control StartAtZero  Once  Win -> Win -> Project -> Book -> Copy -> Recover -> Replay -> Replay -> Install
+  control LoseKeys  ExactPacks  Win -> Win -> Project -> Book -> Copy -> Recover -> Replay -> Install
+  control FreshReader  CutMatches  Win -> Book -> Project -> Copy
+  control EarlyPrefix  Once  Win -> Win -> Project -> Project -> Book -> Copy -> Recover -> Install
+  control UseHeadAtRecovery  CompleteReplay  Win -> Win -> Book -> Copy -> Recover -> Install
+  reachable  NoProjectionLag  Win -> Win -> Book
+  reachable  NoBefore  Win -> Win -> Book -> Copy -> Recover -> Replay -> Replay -> Install
+  reachable  NoMiddle  Win -> Win -> Project -> Book -> Copy -> Recover -> Replay -> Install
+  reachable  NoAfter  Win -> Win -> Project -> Project -> Book -> Copy -> Recover -> Install
+PASS RestoreOrder  39 distinct states
+  control LockedGeneration  NoLockedIO  Hold -> Sanitize -> Scan -> Persist
+  control LockedRelease  NoLockedIO  Hold -> Sanitize -> Scan -> Persist -> Commit -> Release
+  control OnlyLocalGeneration  Fenced  Hold -> Sanitize -> Scan -> Persist -> Commit -> Release
+  control OpenBeforeCommit  OnlyReady  Hold -> Sanitize -> Scan -> Persist
+  control ReleaseBeforeCommit  Protected  Hold -> Sanitize -> Scan -> Persist
+  control OnlyReleaseExpired  NoLeakedHold  Hold -> Sanitize -> Scan -> Persist -> Commit -> Release
+  control SkipTaintLedger  NoOldReceipt  Hold -> Sanitize -> Scan -> Persist -> Commit -> Release
+  control SkipSignerLedger  NoRevivedSigner  Hold -> Sanitize -> Scan -> Persist -> Commit -> Release
+  control DropExternalObligation  Replay  Hold -> Sanitize -> Scan -> Persist -> Commit -> Release
+  reachable  NoRetry  Hold -> Sanitize -> Scan -> Persist -> Restart -> Sanitize -> Scan -> Persist -> Commit -> Release
+  reachable  NoLateInstall  Hold -> Restart -> Sanitize -> Scan -> Persist -> Commit -> Expire -> Release
+  reachable  NoImmediate  Hold -> Sanitize -> Scan -> Persist -> Commit -> Release
+PASS Retention  2,609 distinct states
+  control SkipEquality  ExactManifest  Book -> Publish -> Vacuum -> Verify -> UploadDB -> UploadManifest -> Seal
+  control NoFinalExpiry  AdmissibleSeal  Book -> Vacuum -> Verify -> UploadDB -> UploadManifest -> Expire -> Seal
+  control IgnoreBackup  Restorable  Publish -> Book -> Vacuum -> Swap -> Verify -> UploadDB -> UploadManifest -> Seal -> Reap
+  control OldDatabaseOnly  Restorable  Publish -> Book -> Vacuum -> Verify -> UploadDB -> UploadManifest -> Seal -> RestoreA -> Reap
+  control UseBookedRoots  Metadata  Book -> Reuse -> Vacuum -> Verify -> UploadDB -> UploadManifest -> Seal
+  control SkipDB  CompleteUpload  Book -> Vacuum -> Verify -> UploadManifest -> Seal
+  control LoseRestoreHold  RestoreProtected  Publish -> Book -> Vacuum -> Swap -> Verify -> UploadDB -> UploadManifest -> Seal -> BeginB -> Expire -> Reap
+  reachable  NoLaterBackup  Publish -> Book -> Vacuum -> Verify -> UploadDB -> UploadManifest -> Seal -> Crash -> Restart -> RestoreA
+  reachable  NoDiscard  Book -> Publish -> Vacuum -> Verify
+  reachable  NoAfterExpiry  Publish -> Book -> Vacuum -> Swap -> Verify -> UploadDB -> UploadManifest -> Seal -> Expire -> Reap
+  reachable  NoReuseCut  Book -> Reuse -> Vacuum -> Verify -> UploadDB -> UploadManifest -> Seal
+  reachable  NoProtectedInstall  Publish -> Book -> Vacuum -> Verify -> UploadDB -> UploadManifest -> Seal -> RestoreA -> BeginB -> Expire
+  reachable  NoInstalledB  Publish -> Book -> Vacuum -> Verify -> UploadDB -> UploadManifest -> Seal -> RestoreA -> BeginB -> FinishB
+PASS Lean Authority  5 axiom reports
+PASS Lean Publication  8 axiom reports
+PASS Lean SlotSafety  6 axiom reports
+PASS Lean Closure  6 axiom reports
+PASS Lean Projections  7 axiom reports
+PASS Lean Evidence  12 axiom reports
+PASS Lean FrameAssembly  6 axiom reports
+PASS Lean Compaction  6 axiom reports
+PASS Lean Custody  4 axiom reports
+PASS Lean Coordination  11 axiom reports
+PASS Lean Savepoints  8 axiom reports
+PASS Lean Delivery  8 axiom reports
+PASS Lean PackLayout  7 axiom reports
+PASS Lean Capabilities  9 axiom reports
+PASS Lean Batch  8 axiom reports
+PASS Lean Evolog  7 axiom reports
+PASS Lean Catalog  4 axiom reports
+PASS Lean MergeSearch  5 axiom reports
+PASS Lean Taint  9 axiom reports
+PASS Lean ClockCeiling  8 axiom reports
+PASS Lean Reaper  10 axiom reports
+PASS Lean Rollback  10 axiom reports
+PASS Lean TaskJournal  7 axiom reports
+PASS Lean Capacity  7 axiom reports
+PASS Lean IndexBounds  8 axiom reports
+PASS Lean Sponsor  10 axiom reports
+PASS Lean OfflineHeads  10 axiom reports
+PASS Lean Approval  7 axiom reports
+PASS Lean CatchUpProgress  6 axiom reports
+PASS Lean StorageSafety  8 axiom reports
+PASS Lean ScopeInputs  11 axiom reports
+PASS Lean DeleteFence  11 axiom reports
+PASS Lean ReaderPins  9 axiom reports
+PASS Lean AuthorityLog  11 axiom reports
+PASS Lean Windows  8 axiom reports
+PASS Lean PackBytes  12 axiom reports
+PASS Lean LandingProof  5 axiom reports
+PASS Lean Lockfile  8 axiom reports
+PASS Lean StoreExample  4 axiom reports
+PASS Lean Merkle  4 axiom reports
+PASS Lean PublicationSafety  3 axiom reports
+PASS Lean CopyBackup  4 axiom reports
+PASS Lean RetentionSafety  3 axiom reports
+PASS Lean DeleteLedger  7 axiom reports
+PASS Lean JobBinding  16 axiom reports
+PASS Lean AuthoritySlots  11 axiom reports
+PASS Lean ClaimReplay  9 axiom reports
+PASS Lean ResourceFence  9 axiom reports
+PASS Lean Lineage  7 axiom reports
+PASS Lean CacheEpoch  7 axiom reports
+PASS Lean PackDirectory  12 axiom reports
+PASS Lean DecisionSafety  1 axiom reports
+PASS Lean Sessions  12 axiom reports
+PASS Lean Snapshot  7 axiom reports
+PASS Lean ExportCut  7 axiom reports
+PASS Lean PackFormat  7 axiom reports
+PASS Lean DecisionExample  7 axiom reports
+PASS Lean Install  6 axiom reports
+PASS Lean Restore  6 axiom reports
+PASS Lean PackUnique  4 axiom reports
+PASS Lean PhysicalKey  11 axiom reports
+PASS Lean Service  10 axiom reports
+PASS Lean BackupExample  4 axiom reports
+PASS Lean PackCatalog  7 axiom reports
+PASS Lean ReadPath  6 axiom reports
+PASS Lean Continuity  5 axiom reports
+PASS Lean ServiceExample  5 axiom reports
+PASS Lean UploadCommit  11 axiom reports
+PASS Lean Companion  7 axiom reports
+PASS Lean Dictionary  4 axiom reports
+PASS Lean Bundles  11 axiom reports
+PASS Lean VerifiedCut  6 axiom reports
+PASS Lean SlotBoundary  6 axiom reports
+PASS Lean RecoveryCut  15 axiom reports
+PASS Lean PolicyCut  13 axiom reports
+PASS Lean PackRecognition  20 axiom reports
+PASS Lean ApprovalCases  7 axiom reports
+PASS Lean QualifiedLanding  25 axiom reports
+PASS Lean JournalProjection  19 axiom reports
+PASS Lean CutCoverage  5 axiom reports
+PASS Lean Reservation  9 axiom reports
+PASS Lean LandingCommit  11 axiom reports
+PASS Lean 672 audited declarations including combined imports
+PASS 28 bounded models, 174 negative controls, 102 reachability witnesses, 82 Lean files
+HOLD  24 unresolved architecture obligations in formal/COVERAGE.md
+  Conflict  A02, S05, S06
+  Partial  A01, S01, S02, S03, S04, S07, S08, V01, V02, V03, C01, C02, C03, C04, C05, T01, T02, G01, D01, D02, X01
+Record SHA-256 13b7208aed0e0a523ac08e2b65a2d7d22e5dde6f1aaf6883f5d1a67d454f50f7
