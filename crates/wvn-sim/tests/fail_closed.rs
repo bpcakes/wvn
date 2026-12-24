@@ -3,18 +3,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use wvn_cas::{
-    MemberKind, PackFooter, PackKind, WVNPACK_FOOTER_LEN, build_raw_pack,
+    MemberKind, PackFooter, PackKind, WVNPACK_FOOTER_LEN, ZstdCodec, build_raw_pack,
     decode_local_nibble_segment, encode_local_nibble_segment, parse_and_verify_pack,
 };
 use wvn_core::{
-    BoundedSqlInt, CborValue, Digest, FixedUlid, HashAlg, PositiveSqlInt, QueueAdmissionId,
+    BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, PositiveSqlInt, QueueAdmissionId,
     SegmentId, blake3_hash, cbor_encode, clean_auto_restack_3way, digest_bytes, domain_digest,
     domains, extract_markdown_code_fences, is_prose_guard_path,
 };
 use wvn_kernel::{
     ChangeRecord, ChangeStatus, CommitLandingItem, CredentialStatus, EnqueueParams, EnqueuedBy,
-    FrameHeader, MergeTrainState, RepoCommitLanding, compute_disclosed_entry_commitments,
-    compute_entries_root, entry_leaf, verify_projected_bundle_frame,
+    FrameHeader, MergeTrainState, RepoCommitLanding, TokenChainGrantLink,
+    compute_disclosed_entry_commitments, compute_entries_root, delegated_caller_grant_reads,
+    entry_leaf, verify_projected_bundle_frame,
 };
 
 const B3: HashAlg = HashAlg::Blake3_256;
@@ -103,7 +104,7 @@ fn live_admission_keeps_its_caller_until_it_leaves_the_queue() {
     revoked.revoked_principals.insert("usr_bob".into());
     assert_eq!(
         train
-            .commit_landing_group(&landing(true, &[("chg", d(1))]), &revoked, 0)
+            .commit_landing_group(&landing(true, &[("chg", d(1))]), &revoked, 6_000, 0)
             .unwrap_err()
             .code(),
         Some("ERR_QUEUE_CALLER_REVOKED")
@@ -154,7 +155,7 @@ fn landing_requires_the_sole_head_of_a_known_change() {
     ] {
         let before = train.clone();
         let err = train
-            .commit_landing_group(&landing(false, &items), &CredentialStatus::default(), 0)
+            .commit_landing_group(&landing(false, &items), &CredentialStatus::default(), 6_000, 0)
             .unwrap_err();
         assert_eq!(err.code(), Some(code));
         assert_eq!(train, before, "a rejected landing must not change state");
@@ -162,9 +163,79 @@ fn landing_requires_the_sole_head_of_a_known_change() {
 
     let mut train = approved();
     train
-        .commit_landing_group(&landing(false, &[("chg", d(1))]), &CredentialStatus::default(), 0)
+        .commit_landing_group(&landing(false, &[("chg", d(1))]), &CredentialStatus::default(), 6_000, 0)
         .unwrap();
-    assert!(train.changes.values().next().unwrap().is_head_landed());
+    let landed = train.changes.values().next().unwrap();
+    assert!(landed.is_head_landed());
+    // Approvals signed up to the landing frame's clock are spent, not just those up to `landed_at_ms`.
+    assert_eq!(landed.last_landed_ms, 6_000);
+
+    for clock in [0, 4_999] {
+        let result = approved().commit_landing_group(
+            &landing(false, &[("chg", d(1))]),
+            &CredentialStatus::default(),
+            clock,
+            0,
+        );
+        assert!(matches!(result, Err(CoreError::BoundsViolation(_))), "clock {clock}");
+    }
+}
+
+#[test]
+fn publish_revision_bounds_heads_and_status() {
+    use ChangeStatus::{Abandoned, Approved, Divergent, Landed, NeedsRepair, Queued, Ready, Wip};
+    let publish = |heads: u8, status, autonomous| {
+        let mut train = train_with_approved_change();
+        let before = train.clone();
+        let result = train.on_publish_revision(
+            "acme",
+            if autonomous { "chg" } else { "new" },
+            &[d(1)],
+            (0..heads).map(|h| d(100 + h)).collect(),
+            status,
+            autonomous,
+        );
+        assert!(result.is_ok() || train == before, "a rejected publication must not change state");
+        result
+    };
+    for (heads, status) in [(1, Wip), (1, Ready), (2, Wip), (2, Ready), (2, Divergent), (16, Ready)] {
+        assert!(publish(heads, status, false).is_ok(), "{heads} heads, {status:?}");
+    }
+    for (heads, status) in [(0, Ready), (17, Ready), (1, Divergent)] {
+        assert!(publish(heads, status, false).is_err(), "{heads} heads, {status:?}");
+    }
+    for status in [Approved, Queued, Landed, NeedsRepair, Abandoned] {
+        for autonomous in [false, true] {
+            assert!(publish(1, status, autonomous).is_err(), "{status:?}");
+        }
+        assert!(publish(2, status, false).is_err(), "{status:?}");
+    }
+    assert!(publish(1, Ready, true).is_ok());
+}
+
+#[test]
+fn abandon_drops_every_head() {
+    let mut train = train_with_approved_change();
+    train.on_abandon("acme", "chg").unwrap();
+    let change = train.changes.values().next().unwrap();
+    assert_eq!((change.heads.as_slice(), change.status), (&[][..], ChangeStatus::Abandoned));
+}
+
+#[test]
+fn delegated_token_chains_hold_one_to_nine_links() {
+    let link = TokenChainGrantLink {
+        token_id: [1; 16],
+        ancestor_token_ids: vec![],
+        actor_id: "agt".into(),
+        issuer_key_id: d(1),
+        enrolled_issuer_id: Some("iss".into()),
+        holder_key_id: None,
+    };
+    for (links, accepted) in [(0, false), (1, true), (9, true), (10, false)] {
+        let chain = vec![link.clone(); links];
+        let reads = delegated_caller_grant_reads(Some("acme"), "usr_bob", &[], &chain);
+        assert_eq!(reads.is_ok(), accepted, "{links} links");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -178,6 +249,63 @@ fn one_member_pack(kind: MemberKind, id: Digest, body: &[u8]) -> Vec<u8> {
     build_raw_pack(&repo, kind.pack_kind(), alg, &ulid, &[(id, kind, body)])
         .unwrap()
         .0
+}
+
+/// Decodes the stand-in "zstd" frames below: a real RFC 8878 header, then the member repeated from one byte.
+struct RepeatCodec;
+
+impl ZstdCodec for RepeatCodec {
+    fn decompress(&self, frame: &[u8], len: usize, _dict: Option<&[u8]>) -> wvn_core::Result<Vec<u8>> {
+        Ok(vec![frame[9]; len])
+    }
+}
+
+/// A pack holding `len` copies of `z`, compressed to exactly `stored` bytes after the 3-byte frame header.
+fn compressed_pack(len: usize, stored: usize, with_dict: bool) -> Vec<u8> {
+    let dict = b"dictionary";
+    let dict_id = digest_bytes(B3, dict);
+    let body = vec![b'z'; len];
+    let mut frame = if with_dict { dict_id.bytes().to_vec() } else { Vec::new() };
+    frame.extend_from_slice(b"\x28\xb5\x2f\xfd\xa0"); // single segment, 4-byte Frame_Content_Size
+    frame.extend_from_slice(&(len as u32).to_le_bytes());
+    frame.resize(stored, b'z');
+
+    // Build the pack around a raw member of the stored length, then relabel it as compressed.
+    let repo = SegmentId::parse("acme").unwrap();
+    let ulid = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 1).unwrap();
+    let id = digest_bytes(B3, &body);
+    let (mut pack, footer, ..) = build_raw_pack(
+        &repo,
+        PackKind::DataPack,
+        B3,
+        &ulid,
+        &[(id.clone(), MemberKind::WholeBlob, &frame), (dict_id.clone(), MemberKind::RawDict0, dict)],
+    )
+    .unwrap();
+    let row = usize::from(id.bytes() > dict_id.bytes());
+    let record = footer.index_offset as usize + 1024 + 2 * 32 + row * 17;
+    let offset = u64::from_le_bytes(pack[record..record + 8].try_into().unwrap()) as usize;
+    pack[offset + 1] = if with_dict { 0x03 } else { 0x01 };
+    pack[record + 12..record + 16].copy_from_slice(&(len as u32).to_le_bytes());
+    reseal(&mut pack);
+    pack
+}
+
+#[test]
+fn compressed_members_must_be_over_64_bytes_and_shrink() {
+    for (len, stored, with_dict, accepted) in [
+        (65, 64, false, true),
+        (65, 65, false, false),
+        (65, 66, false, false),
+        (64, 20, false, false),
+        (300, 299, true, true), // the 32-byte dictionary ID counts towards the stored size
+        (300, 300, true, false),
+        (64, 50, true, false),
+    ] {
+        let pack = compressed_pack(len, stored, with_dict);
+        let result = parse_and_verify_pack(&pack, Some(&RepeatCodec), &BTreeMap::new());
+        assert_eq!(result.is_ok(), accepted, "{len} B stored as {stored}, dict {with_dict}: {result:?}");
+    }
 }
 
 /// Rewrite the footer checksum, so only the member's content ID can reveal the edit.

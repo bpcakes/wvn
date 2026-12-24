@@ -19,6 +19,9 @@ use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{FixedUlid, QueueAdmissionId, validate_segment_id, validate_slash_id};
 use wvn_core::merge::clean_auto_restack_3way;
 
+/// Maximum live heads of one Change (`PS-WIRE-LOG-03`).
+const MAX_CHANGE_HEADS: usize = 16;
+
 /// `ChangeStatus` wire discriminants (`PS-WIRE-LOG-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -691,6 +694,8 @@ impl MergeTrainState {
     /// Crucially per `v0.33`: non-`WriterAutonomous` `PublishRevision` clears `auto_enq_blocked`
     /// and removes `(repo_id, *, change_id)` from `queue_entries`, while **NEVER clearing
     /// `constrained_auto_enq_blocked`**!
+    ///
+    /// `new_status` is the status claimed on the wire: `Wip` or `Ready`, plus `Divergent` with several heads.
     pub fn on_publish_revision(
         &mut self,
         repo_id: &str,
@@ -700,6 +705,21 @@ impl MergeTrainState {
         new_status: ChangeStatus,
         is_writer_autonomous: bool,
     ) -> Result<()> {
+        if !(1..=MAX_CHANGE_HEADS).contains(&new_heads.len()) {
+            return Err(CoreError::BoundsViolation(
+                "PublishRevision new_heads must hold 1..=16 heads",
+            ));
+        }
+        let status_allowed = match new_status {
+            ChangeStatus::Wip | ChangeStatus::Ready => true,
+            ChangeStatus::Divergent => new_heads.len() > 1,
+            _ => false,
+        };
+        if !status_allowed {
+            return Err(CoreError::BoundsViolation(
+                "PublishRevision new_status must be Wip or Ready, or Divergent with several heads",
+            ));
+        }
         let ch_key = (repo_id.to_owned(), change_id.to_owned());
         if is_writer_autonomous {
             if prev_heads.len() != 1 || new_heads.len() != 1 {
@@ -797,6 +817,8 @@ impl MergeTrainState {
     }
 
     /// Apply `ChangeLifecycle::Abandon` (`tag = 11`, action `1`), enforcing `is_head_landed` protection.
+    ///
+    /// Drops every head, so a later `PublishRevision` starts from `expected_heads == []`.
     pub fn on_abandon(&mut self, repo_id: &str, change_id: &str) -> Result<()> {
         let ch_key = (repo_id.to_owned(), change_id.to_owned());
         let ch = self.changes.get_mut(&ch_key).ok_or_else(|| {
@@ -808,6 +830,7 @@ impl MergeTrainState {
                 "ChangeLifecycle::Abandon is forbidden whenever is_head_landed(Change) holds",
             ));
         }
+        ch.heads.clear();
         ch.status = ChangeStatus::Abandoned;
         self.queue_entries
             .retain(|(r, _b, c), _| !(r == repo_id && c == change_id));
@@ -816,10 +839,14 @@ impl MergeTrainState {
 
     /// Validate and commit a co-framed group of `CommitLanding` windows sharing `landing_group_id`
     /// (`withheld_count` is `0` in a full store or `>= expected_repos - 1` in a filtered bundle).
+    ///
+    /// `frame_clock_ms` is the frame's `journal_clock_ms`. It becomes `last_landed_ms`, so an approval
+    /// signed before this frame can never authorize a later landing.
     pub fn commit_landing_group(
         &mut self,
         windows: &[RepoCommitLanding],
         creds: &CredentialStatus,
+        frame_clock_ms: u64,
         withheld_count: usize,
     ) -> Result<()> {
         if windows.is_empty() || windows.len() > 16 {
@@ -853,6 +880,11 @@ impl MergeTrainState {
         for w in windows {
             let mut newly_landed_changes_in_window: BTreeSet<&str> = BTreeSet::new();
             for item in &w.items {
+                if !(1..=frame_clock_ms).contains(&item.landed_at_ms) {
+                    return Err(CoreError::BoundsViolation(
+                        "landed_at_ms must be in 1..=frame journal_clock_ms",
+                    ));
+                }
                 let qkey = (w.repo_id.clone(), w.branch.clone(), item.change_id.clone());
                 let qentry = self.queue_entries.get(&qkey);
 
@@ -1038,7 +1070,7 @@ impl MergeTrainState {
                 let ch_key = (w.repo_id.clone(), item.change_id.clone());
                 let ch = self.changes.get_mut(&ch_key).expect("validated in phase 1");
                 ch.landed_revs.insert(item.revision_id.clone());
-                ch.last_landed_ms = ch.last_landed_ms.max(item.landed_at_ms);
+                ch.last_landed_ms = frame_clock_ms;
                 ch.status = ChangeStatus::Landed;
             }
         }

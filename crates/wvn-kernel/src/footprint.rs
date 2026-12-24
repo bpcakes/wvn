@@ -178,6 +178,9 @@ pub fn assert_frame_disjoint(slots: &[EntryFootprint]) -> Result<()> {
     Ok(())
 }
 
+/// Maximum links in a `SignedTokenChain`, root `T_0` to leaf `T_8` (`PS-WIRE-TOK-01`).
+const MAX_TOKEN_CHAIN_LINKS: usize = 9;
+
 /// One link in a delegated `SignedTokenChain` used to derive `CallerGrantReads` (`PS-MUT-00`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenChainGrantLink {
@@ -222,7 +225,7 @@ pub fn delegated_caller_grant_reads(
     required_roles: &[RoleId],
     chain: &[TokenChainGrantLink],
 ) -> Result<Vec<FootprintKey>> {
-    if chain.is_empty() {
+    if !(1..=MAX_TOKEN_CHAIN_LINKS).contains(&chain.len()) {
         return Err(CoreError::InvalidSignature(
             "DelegatedToken chain must have 1..=9 links".into(),
         ));

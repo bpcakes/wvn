@@ -16,6 +16,9 @@ pub const WVNPACK_FOOTER_LEN: usize = 64;
 pub const WIDX_FANOUT_BYTES: usize = 1024;
 pub const WIDX_RECORD_BYTES: usize = 17;
 
+/// Members up to this uncompressed size must be stored raw (`PS-WIRE-PACK-01`).
+const RAW_ONLY_MAX_BYTES: u32 = 64;
+
 /// Pack kind discriminant (`1 = TreePack`, `2 = DataPack`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -600,6 +603,17 @@ pub fn parse_and_verify_pack(
         let frame = &pre[off..off + e.compressed_len as usize];
         if frame.len() < 3 || frame[0] != 1 || frame[2] != e.kind as u8 {
             return Err(CoreError::InvalidPack("WVNPACK1 frame header version/kind mismatch".into()));
+        }
+        // Compression is allowed only where it pays: everything after the 3-byte frame header, including
+        // a dictionary ID, must be smaller than the member itself. This keeps the encoding canonical.
+        if matches!(frame[1], 0x01 | 0x03)
+            && (e.uncompressed_len <= RAW_ONLY_MAX_BYTES
+                || frame.len() - 3 >= e.uncompressed_len as usize)
+        {
+            return Err(CoreError::InvalidPack(format!(
+                "{:?} member of {} B must use uncompressed flags=0x00",
+                e.kind, e.uncompressed_len
+            )));
         }
         let body = match frame[1] {
             0x00 => frame[3..].to_vec(),

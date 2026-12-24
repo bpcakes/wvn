@@ -926,6 +926,7 @@ fn v033_merge_train_constrained_auto_enqueue_coland_retract_and_evict_conflict()
                 }],
             }],
             &revoked_creds,
+            5_000,
             0,
         )
         .expect_err("revoked sponsor blocks autonomous landing");
@@ -1006,6 +1007,7 @@ fn v033_merge_train_constrained_auto_enqueue_coland_retract_and_evict_conflict()
                 }],
             }],
             &live_creds,
+            6_000,
             0,
         )
         .expect_err("solo landing of co-land pair must fail");
@@ -1041,6 +1043,7 @@ fn v033_merge_train_constrained_auto_enqueue_coland_retract_and_evict_conflict()
                 },
             ],
             &live_creds,
+            6_000,
             0,
         )
         .expect("atomic 2-repo co-landing succeeds");
