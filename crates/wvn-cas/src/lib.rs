@@ -10,8 +10,8 @@ pub use bundle::{
 };
 pub use fastcdc::{ChunkManifest, MASK_L, MASK_S, fastcdc_cut, gear_table};
 pub use pack::{
-    MemberKind, PackFooter, PackKind, WVNPACK_FOOTER_LEN, WVNPACK_MAGIC, WidxEntry, ZstdCodec,
-    build_raw_pack, decode_local_nibble_segment, encode_local_nibble_segment,
-    parse_and_verify_pack, parse_pack_physical_key, parse_raw_widx_directory,
-    verify_rfc8878_header,
+    MemberKind, PackFooter, PackFrameEnvelope, PackKind, WVNPACK_FOOTER_LEN, WVNPACK_MAGIC,
+    WidxEntry, ZSTD_MAX_WINDOW_BYTES, ZstdCodec, build_raw_pack, decode_local_nibble_segment,
+    encode_local_nibble_segment, parse_and_verify_pack, parse_pack_frame_envelope,
+    parse_pack_physical_key, parse_raw_widx_directory, verify_rfc8878_header,
 };

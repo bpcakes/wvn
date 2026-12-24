@@ -3,19 +3,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use wvn_cas::{
-    ChunkManifest, MemberKind, PackFooter, PackKind, WVNPACK_FOOTER_LEN, ZstdCodec, build_raw_pack,
-    decode_local_nibble_segment, encode_local_nibble_segment, parse_and_verify_pack,
+    ChunkManifest, MemberKind, PackFooter, PackKind, WVNPACK_FOOTER_LEN, ZSTD_MAX_WINDOW_BYTES,
+    ZstdCodec, build_raw_pack, decode_local_nibble_segment, encode_local_nibble_segment,
+    parse_and_verify_pack, parse_pack_frame_envelope, parse_pack_physical_key,
+    verify_rfc8878_header,
 };
 use wvn_core::{
-    BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, PositiveSqlInt,
+    BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, M_SQL_MAX, PositiveSqlInt,
     QueueAdmissionId, SegmentId, blake3_hash, cbor_encode, clean_auto_restack_3way, digest_bytes,
     domain_digest, domains, extract_markdown_code_fences, is_prose_guard_path,
 };
 use wvn_kernel::{
-    ChangeRecord, ChangeStatus, CommitLandingItem, CredentialStatus, EnqueueParams, EnqueuedBy,
-    FrameHeader, MergeTrainState, ReadFreshness, ReadLeaseState, RepoCommitLanding,
-    TokenChainGrantLink, compute_disclosed_entry_commitments, compute_entries_root,
-    delegated_caller_grant_reads, entry_leaf, verify_projected_bundle_frame,
+    ChangeRecord, ChangeStatus, CoLandGroupSpec, CommitLandingItem, CredentialStatus,
+    EnqueueParams, EnqueuedBy, FrameHeader, MergeTrainState, ReadFreshness, ReadLeaseState,
+    RepoCommitLanding, TokenChainGrantLink, compute_coland_group_commit, compute_coland_member_tag,
+    compute_disclosed_entry_commitments, compute_entries_root, delegated_caller_grant_reads,
+    entry_leaf, verify_projected_bundle_frame,
 };
 
 const B3: HashAlg = HashAlg::Blake3_256;
@@ -854,6 +857,8 @@ fn prose_guard_excludes_drivers_and_agent_files_at_every_depth() {
         "docs/cases.md",
         "skill.md/guide.md",
         "docs/AGENTS.md/guide.md",
+        "docs/AGENTS\nnotes.md",
+        "docs/claude\nrules.md",
         "docs/\u{17f}kill.md/guide.md", // U+017F folds to `s`
         "docs/Tests/guide.md",
     ] {
@@ -973,4 +978,307 @@ fn withheld_slots_need_the_filter_seed_and_the_frame_hash_algorithm() {
         let frame = projected_frame(vec![withheld(tag, body)], &[leaf]);
         assert!(verify_projected_bundle_frame(&frame, Some("acme"), &seeds()).is_err());
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Regression tests: mixed-alg co-landings, zstd 8 MiB single-segment window, boundary guards
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn mixed_algorithm_coland_group_uses_each_partners_own_algorithm() {
+    let gid = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 988).unwrap();
+    let members = [
+        ("team0", HashAlg::Blake3_256, "main", "c0", [0x11u8; 32]),
+        ("team1", HashAlg::Sha384, "main", "c1", [0x22u8; 32]),
+        ("team2", HashAlg::Sha512, "main", "c2", [0x33u8; 32]),
+    ];
+
+    // Each partner computes its own MemberTag using THAT partner's own repo hash algorithm.
+    let tags: Vec<Digest> = members
+        .iter()
+        .map(|(repo, alg, branch, chg, nonce)| {
+            compute_coland_member_tag(*alg, nonce, repo, branch, chg).unwrap()
+        })
+        .collect();
+
+    let mut train = MergeTrainState::new();
+    let mut windows = Vec::new();
+    for (idx, (repo, alg, branch, chg, nonce)) in members.iter().enumerate() {
+        let rev = Digest::new(*alg, vec![(idx + 1) as u8; alg.width()]).unwrap();
+        train.changes.insert(
+            ((*repo).into(), (*chg).into()),
+            ChangeRecord::new_with_head(rev.clone(), ChangeStatus::Approved),
+        );
+        let group_commit = compute_coland_group_commit(*alg, &gid, &tags).unwrap();
+        train
+            .enqueue(EnqueueParams {
+                repo_id: (*repo).into(),
+                branch: (*branch).into(),
+                change_id: (*chg).into(),
+                qadm_id: QueueAdmissionId::new(PositiveSqlInt::ONE),
+                expected_rev: rev.clone(),
+                depends_on_change: None,
+                co_land_group: Some(CoLandGroupSpec {
+                    group_id: gid.clone(),
+                    member_nonce: *nonce,
+                    expected_repos: 3,
+                    group_commit,
+                }),
+                is_writer_autonomous: false,
+                auto_enqueue_enabled: true,
+                auto_base_chain_landed: true,
+                enqueued_by: Some(bob()),
+            })
+            .unwrap();
+        windows.push(RepoCommitLanding {
+            repo_id: (*repo).into(),
+            repo_alg: *alg,
+            branch: (*branch).into(),
+            is_writer_autonomous: false,
+            auto_land_enabled: true,
+            items: vec![CommitLandingItem {
+                change_id: (*chg).into(),
+                revision_id: rev,
+                landed_at_ms: 5_000,
+            }],
+        });
+    }
+
+    // Valid mixed-algorithm atomic co-landing must succeed cleanly.
+    train
+        .commit_landing_group(&windows, &CredentialStatus::default(), 6_000, 0)
+        .unwrap();
+    assert!(train.landed_co_land_groups.contains(&gid));
+
+    // Enqueue must reject a CoLandGroupSpec whose group_commit algorithm disagrees with repo_alg.
+    let mut bad_alg_train = MergeTrainState::new();
+    let rev_b3 = Digest::new(HashAlg::Blake3_256, vec![1; 32]).unwrap();
+    bad_alg_train.changes.insert(
+        ("team0".into(), "c0".into()),
+        ChangeRecord::new_with_head(rev_b3.clone(), ChangeStatus::Approved),
+    );
+    let wrong_commit = compute_coland_group_commit(HashAlg::Sha384, &gid, &tags).unwrap();
+    let err = bad_alg_train
+        .enqueue(EnqueueParams {
+            repo_id: "team0".into(),
+            branch: "main".into(),
+            change_id: "c0".into(),
+            qadm_id: QueueAdmissionId::new(PositiveSqlInt::ONE),
+            expected_rev: rev_b3,
+            depends_on_change: None,
+            co_land_group: Some(CoLandGroupSpec {
+                group_id: gid.clone(),
+                member_nonce: [0x11; 32],
+                expected_repos: 3,
+                group_commit: wrong_commit,
+            }),
+            is_writer_autonomous: false,
+            auto_enqueue_enabled: true,
+            auto_base_chain_landed: true,
+            enqueued_by: Some(bob()),
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), Some("ERR_COLAND_GROUP_MISMATCH"));
+
+    // Computing all partner tags with m_i.repo_alg instead of m_j.repo_alg must fail verification.
+    let mut wrong_tags_train = MergeTrainState::new();
+    for (idx, (repo, alg, branch, chg, nonce)) in members.iter().enumerate() {
+        let rev = Digest::new(*alg, vec![(idx + 1) as u8; alg.width()]).unwrap();
+        wrong_tags_train.changes.insert(
+            ((*repo).into(), (*chg).into()),
+            ChangeRecord::new_with_head(rev.clone(), ChangeStatus::Approved),
+        );
+        let hom_tags: Vec<Digest> = members
+            .iter()
+            .map(|(r, _, b, c, n)| compute_coland_member_tag(*alg, n, r, b, c).unwrap())
+            .collect();
+        let bad_commit = compute_coland_group_commit(*alg, &gid, &hom_tags).unwrap();
+        wrong_tags_train
+            .enqueue(EnqueueParams {
+                repo_id: (*repo).into(),
+                branch: (*branch).into(),
+                change_id: (*chg).into(),
+                qadm_id: QueueAdmissionId::new(PositiveSqlInt::ONE),
+                expected_rev: rev,
+                depends_on_change: None,
+                co_land_group: Some(CoLandGroupSpec {
+                    group_id: gid.clone(),
+                    member_nonce: *nonce,
+                    expected_repos: 3,
+                    group_commit: bad_commit,
+                }),
+                is_writer_autonomous: false,
+                auto_enqueue_enabled: true,
+                auto_base_chain_landed: true,
+                enqueued_by: Some(bob()),
+            })
+            .unwrap();
+    }
+    let err = wrong_tags_train
+        .commit_landing_group(&windows, &CredentialStatus::default(), 6_000, 0)
+        .unwrap_err();
+    assert_eq!(err.code(), Some("ERR_COLAND_GROUP_MISMATCH"));
+}
+
+#[test]
+fn zstd_single_segment_and_window_descriptor_enforce_8_mib_cap() {
+    let cap = ZSTD_MAX_WINDOW_BYTES as u32;
+
+    // Single-segment (fhd = 0xA0: FCS_Flag=2, Single_Segment=1) sets Window_Size = Frame_Content_Size.
+    let single_frame = |ulen: u32, trailing: usize| {
+        let mut z = Vec::new();
+        z.extend_from_slice(b"\x28\xb5\x2f\xfd\xa0");
+        z.extend_from_slice(&ulen.to_le_bytes());
+        z.resize(z.len() + trailing, 0);
+        z
+    };
+
+    // Exact 8 MiB passes, 8 MiB + 1 is rejected even for a 50 MiB-capable Tree member.
+    let ok_single = single_frame(cap, 3);
+    verify_rfc8878_header(&ok_single, cap as usize).unwrap();
+    let mut env_ok = vec![1, 0x01, MemberKind::Tree as u8];
+    env_ok.extend_from_slice(&ok_single);
+    assert!(
+        parse_pack_frame_envelope(PackKind::TreePack, B3, MemberKind::Tree, cap, &env_ok).is_ok()
+    );
+
+    let bad_single = single_frame(cap + 1, 3);
+    assert!(matches!(
+        verify_rfc8878_header(&bad_single, (cap + 1) as usize),
+        Err(CoreError::InvalidPack(_))
+    ));
+    let mut env_bad = vec![1, 0x01, MemberKind::Tree as u8];
+    env_bad.extend_from_slice(&bad_single);
+    assert!(matches!(
+        parse_pack_frame_envelope(PackKind::TreePack, B3, MemberKind::Tree, cap + 1, &env_bad),
+        Err(CoreError::InvalidPack(_))
+    ));
+
+    // A non-single-segment frame (fhd = 0x80) with explicit 8 MiB window descriptor (0x68: exp=13, man=0)
+    // CAN carry a 50 MiB-capable Tree payload > 8 MiB, while window > 8 MiB (0x69: 9 MiB) is rejected.
+    let multi_frame = |win_byte: u8, ulen: u32| {
+        let mut z = vec![0x28, 0xb5, 0x2f, 0xfd, 0x80, win_byte];
+        z.extend_from_slice(&ulen.to_le_bytes());
+        z.extend_from_slice(&[0x01, 0x00, 0x00]);
+        z
+    };
+    verify_rfc8878_header(&multi_frame(0x68, cap + 1), (cap + 1) as usize).unwrap();
+    assert!(matches!(
+        verify_rfc8878_header(&multi_frame(0x69, cap + 1), (cap + 1) as usize),
+        Err(CoreError::InvalidPack(_))
+    ));
+
+    // Header-only frames with fewer than 3 trailing block-header bytes fail closed (`ZstdHeader.parse`).
+    for trailing in [0usize, 1, 2] {
+        assert!(matches!(
+            verify_rfc8878_header(&single_frame(256, trailing), 256),
+            Err(CoreError::InvalidPack(_))
+        ));
+    }
+
+    // FastCdcChunk (`kind = 4`) forbids 0-byte members (`CorePack.rowAt`).
+    let empty_chunk_env = [1u8, 0x00, MemberKind::FastCdcChunk as u8];
+    assert!(matches!(
+        parse_pack_frame_envelope(
+            PackKind::DataPack,
+            B3,
+            MemberKind::FastCdcChunk,
+            0,
+            &empty_chunk_env,
+        ),
+        Err(CoreError::InvalidPack(_))
+    ));
+}
+
+#[test]
+fn enqueue_counter_exhaustion_leaves_block_sets_unchanged() {
+    let mut train = train_with_approved_change();
+    let key = ("acme".to_owned(), "main".to_owned(), "chg".to_owned());
+    train.auto_enq_blocked.insert(key.clone());
+    train.constrained_auto_enq_blocked.insert(key);
+    train.next_qadm_id.insert("acme".into(), M_SQL_MAX - 1);
+
+    let before = train.clone();
+    let res = train.enqueue(enqueue("main", M_SQL_MAX - 1, Some(bob())));
+    assert!(matches!(res, Err(CoreError::BoundsViolation(_))));
+    assert_eq!(
+        train, before,
+        "counter exhaustion on Enqueue must not partially mutate auto_enq block sets"
+    );
+}
+
+#[test]
+fn pack_physical_key_and_builder_reject_epoch_at_i64_max() {
+    // `3ZZZZZZZZZZZZG000000000001` decodes to (epoch = i64::MAX = M_SQL_MAX, seq = 1), which is
+    // outside the legal writer epoch range `1 <= epoch < M_SQL_MAX` (`IncarnationCode.validFor`).
+    let ulid_at_max = FixedUlid::parse("3ZZZZZZZZZZZZG000000000001").unwrap();
+    assert_eq!(ulid_at_max.decode_epoch_seq().unwrap(), (M_SQL_MAX, 1));
+
+    let repo = SegmentId::parse("acme").unwrap();
+    let body = b"hello";
+    let id = digest_bytes(B3, body);
+    assert!(matches!(
+        build_raw_pack(
+            &repo,
+            PackKind::DataPack,
+            B3,
+            &ulid_at_max,
+            &[(id.clone(), MemberKind::WholeBlob, body)]
+        ),
+        Err(CoreError::InvalidPack(_))
+    ));
+
+    let p_b3 = [0xABu8; 32];
+    let bad_key = format!(
+        "packs/acme/data/{}-{}.wdpack",
+        wvn_core::hex_encode(&p_b3),
+        ulid_at_max.as_str()
+    );
+    assert!(matches!(
+        parse_pack_physical_key(&bad_key, "acme", PackKind::DataPack, &p_b3),
+        Err(CoreError::InvalidPack(_))
+    ));
+
+    // One below M_SQL_MAX (`M_SQL_MAX - 1`, seq = 1) is the maximum legal writer epoch.
+    let max_legal =
+        FixedUlid::from_epoch_seq(PositiveSqlInt::new(M_SQL_MAX - 1).unwrap(), 1).unwrap();
+    let (_, footer, key, _) = build_raw_pack(
+        &repo,
+        PackKind::DataPack,
+        B3,
+        &max_legal,
+        &[(id, MemberKind::WholeBlob, body)],
+    )
+    .unwrap();
+    let (parsed_ulid, ep, seq) =
+        parse_pack_physical_key(&key, "acme", PackKind::DataPack, &footer.pack_blake3_32).unwrap();
+    assert_eq!(
+        (parsed_ulid.as_str(), ep, seq),
+        (max_legal.as_str(), M_SQL_MAX - 1, 1)
+    );
+}
+
+#[test]
+fn canonical_cbor_enforces_u17_nfc_and_exact_depth_32_limit() {
+    // Non-NFC UTF-8 ("a" + U+0308 combining diaeresis) must be rejected on both decode and encode.
+    let nfd = "a\u{0308}";
+    let raw_nfd = [0x63u8, b'a', 0xCC, 0x88];
+    assert!(wvn_core::cbor_decode(&raw_nfd).is_err());
+    assert!(cbor_encode(&CborValue::Text(nfd.into())).is_err());
+    // NFC precomposed "ä" (U+00E4) is accepted.
+    let nfc = "\u{00E4}";
+    let encoded = cbor_encode(&CborValue::Text(nfc.into())).unwrap();
+    assert_eq!(
+        wvn_core::cbor_decode(&encoded).unwrap(),
+        CborValue::Text(nfc.into())
+    );
+
+    // 31 nested arrays wrapping a scalar (32 total levels) is the exact maximum; 32 nested arrays fails.
+    let mut depth_31 = vec![0x81u8; 31];
+    depth_31.push(0x01);
+    assert!(wvn_core::cbor_decode(&depth_31).is_ok());
+
+    let mut depth_32 = vec![0x81u8; 32];
+    depth_32.push(0x01);
+    assert!(wvn_core::cbor_decode(&depth_32).is_err());
 }

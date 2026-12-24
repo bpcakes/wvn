@@ -63,14 +63,13 @@ impl CoLandGroupSpec {
     }
 }
 
-/// Compute `MemberTag_j = Digest(alg, "wvn-coland-v1\0" || "M" || member_nonce_j || encode([r_j, b_j, c_j]))`.
-pub fn compute_coland_member_tag(
-    alg: HashAlg,
+/// Build the exact domain-separated `MemberTag` preimage (`PS-WIRE-LOG-05`, `QueueCohort.input`).
+pub fn coland_member_tag_preimage(
     member_nonce: &[u8; 32],
     repo_id: &str,
     branch: &str,
     change_id: &str,
-) -> Result<Digest> {
+) -> Result<Vec<u8>> {
     validate_segment_id(repo_id)?;
     validate_slash_id(branch)?;
     validate_segment_id(change_id)?;
@@ -79,19 +78,31 @@ pub fn compute_coland_member_tag(
         CborValue::Text(branch.to_owned()),
         CborValue::Text(change_id.to_owned()),
     ]))?;
-    Ok(domain_digest_parts(
-        alg,
-        domains::COLAND,
-        &[b"M", member_nonce, &triple],
-    ))
+    let mut pre = Vec::with_capacity(domains::COLAND.len() + 1 + member_nonce.len() + triple.len());
+    pre.extend_from_slice(domains::COLAND);
+    pre.push(b'M');
+    pre.extend_from_slice(member_nonce);
+    pre.extend_from_slice(&triple);
+    Ok(pre)
 }
 
-/// Compute `group_commit = Digest(alg, "wvn-coland-v1\0" || "G" || encode([group_id, sorted_by_cbor(member_tags)]))`.
-pub fn compute_coland_group_commit(
+/// Compute `MemberTag_j = Digest(alg, "wvn-coland-v1\0" || "M" || member_nonce_j || encode([r_j, b_j, c_j]))`.
+pub fn compute_coland_member_tag(
     alg: HashAlg,
+    member_nonce: &[u8; 32],
+    repo_id: &str,
+    branch: &str,
+    change_id: &str,
+) -> Result<Digest> {
+    let pre = coland_member_tag_preimage(member_nonce, repo_id, branch, change_id)?;
+    Ok(domain_digest_parts(alg, &[], &[&pre]))
+}
+
+/// Build the exact domain-separated `group_commit` preimage (`PS-WIRE-LOG-05`, `QueueCohort.groupInput`).
+pub fn coland_group_commit_preimage(
     group_id: &FixedUlid,
     member_tags: &[Digest],
-) -> Result<Digest> {
+) -> Result<Vec<u8>> {
     if !(2..=16).contains(&member_tags.len()) {
         return Err(CoreError::protocol(
             "ERR_INVALID_COLAND_GROUP",
@@ -112,7 +123,21 @@ pub fn compute_coland_group_commit(
         CborValue::Text(group_id.as_str().to_owned()),
         CborValue::Array(sorted_cbor),
     ]))?;
-    Ok(domain_digest_parts(alg, domains::COLAND, &[b"G", &payload]))
+    let mut pre = Vec::with_capacity(domains::COLAND.len() + 1 + payload.len());
+    pre.extend_from_slice(domains::COLAND);
+    pre.push(b'G');
+    pre.extend_from_slice(&payload);
+    Ok(pre)
+}
+
+/// Compute `group_commit = Digest(alg, "wvn-coland-v1\0" || "G" || encode([group_id, sorted_by_cbor(member_tags)]))`.
+pub fn compute_coland_group_commit(
+    alg: HashAlg,
+    group_id: &FixedUlid,
+    member_tags: &[Digest],
+) -> Result<Digest> {
+    let pre = coland_group_commit_preimage(group_id, member_tags)?;
+    Ok(domain_digest_parts(alg, &[], &[&pre]))
 }
 
 /// Snapshot of caller credentials captured on caller-authenticated `Enqueue` (`PS-WIRE-LOG-05`).
@@ -584,6 +609,12 @@ impl MergeTrainState {
 
         if let Some(ref grp) = p.co_land_group {
             grp.validate()?;
+            if grp.group_commit.alg() != p.expected_rev.alg() {
+                return Err(CoreError::protocol(
+                    "ERR_COLAND_GROUP_MISMATCH",
+                    "CoLandGroupSpec.group_commit algorithm must match repository hash algorithm",
+                ));
+            }
             if self.landed_co_land_groups.contains(&grp.group_id) {
                 return Err(CoreError::protocol(
                     "ERR_COLAND_GROUP_ALREADY_LANDED",
@@ -610,6 +641,9 @@ impl MergeTrainState {
             }
         }
 
+        // Validate fallible admission-counter increment before mutating any state.
+        let next_id = PositiveSqlInt::new(expected_qadm)?.checked_succ()?.get();
+
         // Update auto_enq_blocked / constrained_auto_enq_blocked per v0.33 rules.
         if !p.is_writer_autonomous {
             self.auto_enq_blocked.remove(&key);
@@ -621,7 +655,6 @@ impl MergeTrainState {
             }
         }
 
-        let next_id = PositiveSqlInt::new(expected_qadm)?.checked_succ()?.get();
         self.next_qadm_id.insert(p.repo_id.clone(), next_id);
 
         let entry = QueueEntry {
@@ -1042,6 +1075,12 @@ impl MergeTrainState {
                         "mismatched expected_repos across co-land group members",
                     ));
                 }
+                if m.spec.group_commit.alg() != m.repo_alg {
+                    return Err(CoreError::protocol(
+                        "ERR_COLAND_GROUP_MISMATCH",
+                        "CoLandGroupSpec.group_commit algorithm must match repository hash algorithm",
+                    ));
+                }
                 if !distinct_repos.insert(m.repo_id) {
                     return Err(CoreError::protocol(
                         "ERR_COLAND_GROUP_DUPLICATE_REPO",
@@ -1061,18 +1100,20 @@ impl MergeTrainState {
                         ),
                     ));
                 }
-                // Verify each member's hash-agile `group_commit` against all disclosed partners.
+                // Compute each partner's MemberTag under THAT partner's own repository hash algorithm
+                // (`PS-WIRE-LOG-05`, `QueueCohort.member`), then verify each member's `group_commit`
+                // under its own repository algorithm (`QueueCohort.digest`).
+                let mut tags = Vec::with_capacity(members.len());
+                for m_j in members {
+                    tags.push(compute_coland_member_tag(
+                        m_j.repo_alg,
+                        &m_j.spec.member_nonce,
+                        m_j.repo_id,
+                        m_j.branch,
+                        m_j.change_id,
+                    )?);
+                }
                 for m_i in members {
-                    let mut tags = Vec::with_capacity(members.len());
-                    for m_j in members {
-                        tags.push(compute_coland_member_tag(
-                            m_i.repo_alg,
-                            &m_j.spec.member_nonce,
-                            m_j.repo_id,
-                            m_j.branch,
-                            m_j.change_id,
-                        )?);
-                    }
                     let computed = compute_coland_group_commit(m_i.repo_alg, gid, &tags)?;
                     if computed != m_i.spec.group_commit {
                         return Err(CoreError::protocol(

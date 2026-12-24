@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use wvn_core::bounds::{MAX_PACK_ENTRIES, MAX_PACK_PAYLOAD_BYTES};
+use wvn_core::bounds::{MAX_PACK_ENTRIES, MAX_PACK_PAYLOAD_BYTES, PositiveSqlInt};
 use wvn_core::cbor::decode as cbor_decode;
 use wvn_core::crypto::{
     Digest, HashAlg, blake3_hash, digest_bytes, domain_digest, domains, hex_encode,
@@ -18,6 +18,9 @@ pub const WIDX_RECORD_BYTES: usize = 17;
 
 /// Members up to this uncompressed size must be stored raw (`PS-WIRE-PACK-01`).
 const RAW_ONLY_MAX_BYTES: u32 = 64;
+
+/// Maximum RFC 8878 zstd `Window_Size` permitted in `WVNPACK1` frames (`8 MiB`, `CoreEnvelope.zipped`).
+pub const ZSTD_MAX_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Pack kind discriminant (`1 = TreePack`, `2 = DataPack`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -106,6 +109,15 @@ impl MemberKind {
         match self {
             Self::WholeBlob | Self::FastCdcChunk | Self::RawDict0 => PackKind::DataPack,
             _ => PackKind::TreePack,
+        }
+    }
+
+    /// Minimum uncompressed byte length for this member kind (`CorePack.rowAt`).
+    #[must_use]
+    pub const fn min_uncompressed_bytes(self) -> u32 {
+        match self {
+            Self::FastCdcChunk => 1,
+            _ => 0,
         }
     }
 
@@ -327,6 +339,7 @@ fn parse_directory(
         if offset != cursor
             || kind.pack_kind() != pack_kind
             || compressed_len < 3
+            || uncompressed_len < kind.min_uncompressed_bytes()
             || uncompressed_len > kind.max_uncompressed_bytes()
         {
             return Err(CoreError::InvalidPack(
@@ -362,7 +375,8 @@ pub trait ZstdCodec {
     ) -> Result<Vec<u8>>;
 }
 
-/// Verify strict RFC 8878 zstd single-frame header (`<= 8 MiB` window, explicit `Frame_Content_Size`).
+/// Verify strict RFC 8878 zstd single-frame header (`<= 8 MiB` effective window, explicit `Frame_Content_Size`,
+/// `>= 3` trailing bytes for the first block header per `ZstdHeader.parse` & `CoreEnvelope.zipped`).
 pub fn verify_rfc8878_header(zbytes: &[u8], expected_ulen: usize) -> Result<()> {
     if zbytes.len() < 6 || &zbytes[0..4] != b"\x28\xb5\x2f\xfd" {
         return Err(CoreError::InvalidPack("invalid RFC 8878 zstd magic".into()));
@@ -385,7 +399,7 @@ pub fn verify_rfc8878_header(zbytes: &[u8], expected_ulen: usize) -> Result<()> 
         let mantissa = u64::from(win_byte & 0x07);
         let win_base = 1u64 << (10 + exponent);
         let win_size = win_base + (win_base >> 3) * mantissa;
-        if win_size > 8 * 1024 * 1024 {
+        if win_size > ZSTD_MAX_WINDOW_BYTES {
             return Err(CoreError::InvalidPack(format!(
                 "zstd Window_Size {win_size} exceeds 8 MiB cap"
             )));
@@ -410,9 +424,9 @@ pub fn verify_rfc8878_header(zbytes: &[u8], expected_ulen: usize) -> Result<()> 
             ));
         }
     };
-    if pos + fcs_len > zbytes.len() {
+    if pos + fcs_len + 3 > zbytes.len() {
         return Err(CoreError::InvalidPack(
-            "truncated zstd Frame_Content_Size".into(),
+            "truncated zstd frame header or missing block header".into(),
         ));
     }
     let mut fcs_val = 0u64;
@@ -425,7 +439,98 @@ pub fn verify_rfc8878_header(zbytes: &[u8], expected_ulen: usize) -> Result<()> 
             "zstd Frame_Content_Size {fcs_val} != uncompressed_len {expected_ulen}"
         )));
     }
+    if single_segment != 0 && fcs_val > ZSTD_MAX_WINDOW_BYTES {
+        return Err(CoreError::InvalidPack(format!(
+            "zstd single-segment Frame_Content_Size {fcs_val} exceeds 8 MiB Window_Size cap"
+        )));
+    }
     Ok(())
+}
+
+/// Parsed `WVNPACK1` member frame envelope (`PS-WIRE-PACK-01`, `CoreEnvelope.Envelope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackFrameEnvelope<'a> {
+    pub flags: u8,
+    pub dict_id: Option<&'a [u8]>,
+    pub data: &'a [u8],
+}
+
+/// Validate a single `WVNPACK1` member frame envelope independently of zstd payload decompression
+/// (`PS-WIRE-PACK-01`, `CoreEnvelope.parse`).
+pub fn parse_pack_frame_envelope(
+    pack_kind: PackKind,
+    hash_alg: HashAlg,
+    kind: MemberKind,
+    uncompressed_len: u32,
+    frame: &[u8],
+) -> Result<PackFrameEnvelope<'_>> {
+    if kind.pack_kind() != pack_kind
+        || frame.len() < 3
+        || frame.len() > MAX_PACK_PAYLOAD_BYTES
+        || uncompressed_len < kind.min_uncompressed_bytes()
+        || uncompressed_len > kind.max_uncompressed_bytes()
+    {
+        return Err(CoreError::InvalidPack(
+            "WVNPACK1 member kind or size out of bounds".into(),
+        ));
+    }
+    if frame[0] != 1 || frame[2] != kind as u8 {
+        return Err(CoreError::InvalidPack(
+            "WVNPACK1 frame header version/kind mismatch".into(),
+        ));
+    }
+    let flags = frame[1];
+    let data = &frame[3..];
+    if flags == 0x00 {
+        if data.len() != uncompressed_len as usize {
+            return Err(CoreError::InvalidPack(
+                "raw WVNPACK1 frame length does not match uncompressed_len".into(),
+            ));
+        }
+        return Ok(PackFrameEnvelope {
+            flags: 0x00,
+            dict_id: None,
+            data,
+        });
+    }
+    // Compression is allowed only where it pays: never on RawDict0, never on <= 64 B members, and
+    // everything after the 3-byte frame header (including any dictionary ID) must strictly shrink.
+    if kind == MemberKind::RawDict0
+        || uncompressed_len <= RAW_ONLY_MAX_BYTES
+        || data.len() >= uncompressed_len as usize
+    {
+        return Err(CoreError::InvalidPack(format!(
+            "{kind:?} member of {uncompressed_len} B must use uncompressed flags=0x00"
+        )));
+    }
+    match flags {
+        0x01 => {
+            verify_rfc8878_header(data, uncompressed_len as usize)?;
+            Ok(PackFrameEnvelope {
+                flags: 0x01,
+                dict_id: None,
+                data,
+            })
+        }
+        0x03 => {
+            let id_w = hash_alg.width();
+            if data.len() <= id_w {
+                return Err(CoreError::InvalidPack(
+                    "truncated flags=0x03 dict frame".into(),
+                ));
+            }
+            let (dict_id, zbytes) = data.split_at(id_w);
+            verify_rfc8878_header(zbytes, uncompressed_len as usize)?;
+            Ok(PackFrameEnvelope {
+                flags: 0x03,
+                dict_id: Some(dict_id),
+                data: zbytes,
+            })
+        }
+        fl => Err(CoreError::InvalidPack(format!(
+            "unsupported WVNPACK1 frame flags 0x{fl:02x}"
+        ))),
+    }
 }
 
 /// Build an uncompressed (`flags = 0x00`) `WVNPACK1` pack and return `(pack_bytes, footer, physical_key, widx_digest)`.
@@ -437,9 +542,9 @@ pub fn build_raw_pack(
     members: &[(Digest, MemberKind, &[u8])],
 ) -> Result<(Vec<u8>, PackFooter, String, Digest)> {
     let (ep, seq) = ulid.decode_epoch_seq()?;
-    if ep < 1 || seq < 1 {
+    if PositiveSqlInt::new(ep).is_err() || seq < 1 {
         return Err(CoreError::InvalidPack(
-            "pack incarnation_ulid must encode epoch >= 1 and seq >= 1".into(),
+            "pack incarnation_ulid must encode 1 <= epoch < i64::MAX and seq >= 1".into(),
         ));
     }
     if members.is_empty() || members.len() > MAX_PACK_ENTRIES {
@@ -463,9 +568,11 @@ pub fn build_raw_pack(
                 "member digest HashAlg or PackKind mismatch".into(),
             ));
         }
-        if raw.len() > kind.max_uncompressed_bytes() as usize {
+        if raw.len() < kind.min_uncompressed_bytes() as usize
+            || raw.len() > kind.max_uncompressed_bytes() as usize
+        {
             return Err(CoreError::InvalidPack(
-                "member exceeds kind max_uncompressed_bytes".into(),
+                "member size outside kind uncompressed bounds".into(),
             ));
         }
         let off = payload.len() as u64;
@@ -651,58 +758,35 @@ pub fn parse_and_verify_pack(
         }
     }
 
-    let id_w = footer.hash_alg.width();
     let mut out = BTreeMap::new();
     for e in entries {
         let frame = e.frame(payload)?;
-        if frame.len() < 3 || frame[0] != 1 || frame[2] != e.kind as u8 {
-            return Err(CoreError::InvalidPack(
-                "WVNPACK1 frame header version/kind mismatch".into(),
-            ));
-        }
-        // Compression is allowed only where it pays: everything after the 3-byte frame header, including
-        // a dictionary ID, must be smaller than the member itself. This keeps the encoding canonical.
-        if matches!(frame[1], 0x01 | 0x03)
-            && (e.uncompressed_len <= RAW_ONLY_MAX_BYTES
-                || frame.len() - 3 >= e.uncompressed_len as usize)
-        {
-            return Err(CoreError::InvalidPack(format!(
-                "{:?} member of {} B must use uncompressed flags=0x00",
-                e.kind, e.uncompressed_len
-            )));
-        }
-        let body = match frame[1] {
-            0x00 => frame[3..].to_vec(),
+        let env = parse_pack_frame_envelope(
+            footer.pack_kind,
+            footer.hash_alg,
+            e.kind,
+            e.uncompressed_len,
+            frame,
+        )?;
+        let body = match env.flags {
+            0x00 => env.data.to_vec(),
             0x01 => {
-                let zbytes = &frame[3..];
-                verify_rfc8878_header(zbytes, e.uncompressed_len as usize)?;
                 let c = codec.ok_or_else(|| {
                     CoreError::InvalidPack("ZstdCodec required to decode flags=0x01 frame".into())
                 })?;
-                c.decompress(zbytes, e.uncompressed_len as usize, None)?
+                c.decompress(env.data, e.uncompressed_len as usize, None)?
             }
             0x03 => {
-                if frame.len() < 3 + id_w + 6 {
-                    return Err(CoreError::InvalidPack(
-                        "truncated flags=0x03 dict frame".into(),
-                    ));
-                }
-                let dict_id = &frame[3..3 + id_w];
-                let zbytes = &frame[3 + id_w..];
-                verify_rfc8878_header(zbytes, e.uncompressed_len as usize)?;
-                let dict_bytes = local_dicts.get(dict_id).ok_or_else(|| {
+                let did = env.dict_id.expect("flags=0x03 envelope includes dict_id");
+                let dict_bytes = local_dicts.get(did).ok_or_else(|| {
                     CoreError::InvalidPack("missing RawDict0 for flags=0x03 frame".into())
                 })?;
                 let c = codec.ok_or_else(|| {
                     CoreError::InvalidPack("ZstdCodec required to decode flags=0x03 frame".into())
                 })?;
-                c.decompress(zbytes, e.uncompressed_len as usize, Some(dict_bytes))?
+                c.decompress(env.data, e.uncompressed_len as usize, Some(dict_bytes))?
             }
-            fl => {
-                return Err(CoreError::InvalidPack(format!(
-                    "unsupported WVNPACK1 frame flags 0x{fl:02x}"
-                )));
-            }
+            _ => unreachable!("parse_pack_frame_envelope only returns 0x00, 0x01, or 0x03"),
         };
         verify_member_content(&e, footer.hash_alg, &body)?;
         out.insert((e.member_id, e.kind), body);
@@ -732,9 +816,9 @@ pub fn parse_pack_physical_key(
     }
     let ulid = &pkey[prefix.len()..pkey.len() - ext.len()];
     let (ep, seq) = decode_fixed_ulid(ulid)?;
-    if ep < 1 || seq < 1 {
+    if PositiveSqlInt::new(ep).is_err() || seq < 1 {
         return Err(CoreError::InvalidPack(format!(
-            "pack incarnation_ulid must encode (epoch>=1, seq>=1), got ({ep}, {seq})"
+            "pack incarnation_ulid must encode (1 <= epoch < i64::MAX, seq >= 1), got ({ep}, {seq})"
         )));
     }
     Ok((ulid.to_owned(), ep, seq))

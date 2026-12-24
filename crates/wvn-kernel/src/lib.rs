@@ -22,6 +22,6 @@ pub use trace::{KernelTraceEvent, TraceKind, machines};
 pub use train::{
     ChangeRecord, ChangeStatus, CoLandGroupSpec, CommitLandingItem, CredentialStatus,
     EnqueueParams, EnqueuedBy, MergeTrainState, QueueEntry, RepoCommitLanding, TreeFileVersion,
-    compute_coland_group_commit, compute_coland_member_tag, has_evict_merge_conflict,
-    retract_is_full_rollback,
+    coland_group_commit_preimage, coland_member_tag_preimage, compute_coland_group_commit,
+    compute_coland_member_tag, has_evict_merge_conflict, retract_is_full_rollback,
 };

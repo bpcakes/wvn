@@ -12,6 +12,7 @@
 
 use crate::bounds::{MAX_CBOR_CONTAINER_LEN, MAX_CBOR_DEPTH, MAX_CBOR_TEXT_BYTES};
 use crate::error::{CoreError, Result};
+use crate::unicode17::is_nfc_u17;
 
 /// Canonical Ring 0 CBOR value model (strict subset of RFC 8949 §4.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +113,7 @@ pub fn encode(value: &CborValue) -> Result<Vec<u8>> {
 }
 
 fn encode_into(value: &CborValue, depth: usize, out: &mut Vec<u8>) -> Result<()> {
-    if depth > MAX_CBOR_DEPTH {
+    if depth >= MAX_CBOR_DEPTH {
         return Err(CoreError::InvalidCbor(
             "CBOR nesting depth exceeds 32".into(),
         ));
@@ -128,6 +129,11 @@ fn encode_into(value: &CborValue, depth: usize, out: &mut Vec<u8>) -> Result<()>
             if b.len() > MAX_CBOR_TEXT_BYTES {
                 return Err(CoreError::InvalidCbor(
                     "CBOR text string exceeds 65,536 bytes".into(),
+                ));
+            }
+            if !is_nfc_u17(s) {
+                return Err(CoreError::InvalidCbor(
+                    "CBOR text string is not Unicode 17.0.0 NFC".into(),
                 ));
             }
             write_uint_header(out, 3, b.len() as u64);
@@ -261,7 +267,7 @@ fn read_uint_arg(data: &[u8], pos: &mut usize, ai: u8) -> Result<u64> {
 }
 
 fn decode_item(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue> {
-    if depth > MAX_CBOR_DEPTH {
+    if depth >= MAX_CBOR_DEPTH {
         return Err(CoreError::InvalidCbor(
             "CBOR nesting depth exceeds 32".into(),
         ));
@@ -308,8 +314,13 @@ fn decode_item(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborValue> 
                 return Err(CoreError::InvalidCbor("truncated CBOR text string".into()));
             }
             let s = core::str::from_utf8(&data[*pos..end])
-                .map_err(|_| CoreError::InvalidCbor("invalid UTF-8 in CBOR text string".into()))?
-                .to_owned();
+                .map_err(|_| CoreError::InvalidCbor("invalid UTF-8 in CBOR text string".into()))?;
+            if !is_nfc_u17(s) {
+                return Err(CoreError::InvalidCbor(
+                    "CBOR text string is not Unicode 17.0.0 NFC".into(),
+                ));
+            }
+            let s = s.to_owned();
             *pos = end;
             Ok(CborValue::Text(s))
         }
