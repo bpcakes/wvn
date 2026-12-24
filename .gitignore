@@ -1,6 +1,10 @@
 # Rust & Cargo build outputs
 /target/
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # macOS metadata
 .DS_Store
 

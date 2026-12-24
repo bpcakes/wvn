@@ -1,0 +1,17 @@
+//! `wvn-cas`: Ring 0 content-addressed storage, FastCDC 2020, `WVNPACK1`/`.widx`, and `WVNBNDL1` framing.
+
+pub mod bundle;
+pub mod fastcdc;
+pub mod pack;
+
+pub use bundle::{
+    BUNDLE_MAGIC, ParsedBundleStream, cbor_uint_hdr_len, parse_portable_bundle_stream,
+    partition_bundle_meta_pages,
+};
+pub use fastcdc::{ChunkManifest, MASK_L, MASK_S, fastcdc_cut, gear_table};
+pub use pack::{
+    MemberKind, PackFooter, PackKind, WVNPACK_FOOTER_LEN, WVNPACK_MAGIC, WidxEntry, ZstdCodec,
+    build_raw_pack, decode_local_nibble_segment, encode_local_nibble_segment,
+    parse_and_verify_pack, parse_pack_physical_key, parse_raw_widx_directory,
+    verify_rfc8878_header,
+};

@@ -1,0 +1,17 @@
+[package]
+name = "wvn-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Sans-IO Ring 0 state-machine kernel: SignedJournalFrame, ReadLease fencing, PS-MUT-00 footprint algebra, durable MergeTrain, and KernelTraceEvent"
+
+[features]
+default = []
+trace = []
+
+[dependencies]
+wvn-core = { path = "../wvn-core" }
+
+[lints]
+workspace = true

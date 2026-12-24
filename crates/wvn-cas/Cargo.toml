@@ -1,0 +1,13 @@
+[package]
+name = "wvn-cas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ring 0 content-addressed storage primitives: 1 MiB FastCDC 2020, WVNPACK1/.widx (kinds 1..16), LocalPackStore nibble encoding, and streamed WVNBNDL1 PortableBundle framing"
+
+[dependencies]
+wvn-core = { path = "../wvn-core" }
+
+[lints]
+workspace = true

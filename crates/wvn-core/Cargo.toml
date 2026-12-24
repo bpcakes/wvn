@@ -1,0 +1,10 @@
+[package]
+name = "wvn-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ring 0 permanent 2050 core primitives: deterministic CBOR, BLAKE3/SHA-384/SHA-512, A-PurePQC types, Unicode 17.0.0 NFC/casefold, identifiers, and CleanAutoRestack3Way"
+
+[lints]
+workspace = true

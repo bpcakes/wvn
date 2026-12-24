@@ -1,0 +1,17 @@
+[package]
+name = "wvn-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Ring 0 deterministic simulation, OpenSSL PQC test adapter, Lean wvn-spec-oracle client, and v0.33 conformance test suite"
+
+[dependencies]
+wvn-core = { path = "../wvn-core" }
+
+[dev-dependencies]
+wvn-cas = { path = "../wvn-cas" }
+wvn-kernel = { path = "../wvn-kernel", features = ["trace"] }
+
+[lints]
+workspace = true

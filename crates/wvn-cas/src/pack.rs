@@ -1,0 +1,647 @@
+//! `WVNPACK1` immutable pack format, binary `.widx` directory (`kinds 1..=16`), `RetiredWidx`,
+//! RFC 8878 zstd header verification, and `LocalPackStore` `a-p` nibble path encoding (`PS-WIRE-PACK-01..02`, `PS-WIRE-DEL-01`).
+
+use std::collections::BTreeMap;
+
+use wvn_core::bounds::{MAX_PACK_ENTRIES, MAX_PACK_PAYLOAD_BYTES};
+use wvn_core::crypto::{Digest, HashAlg, blake3_hash, domain_digest, domains, hex_encode};
+use wvn_core::error::{CoreError, Result};
+use wvn_core::ids::{FixedUlid, SegmentId, decode_fixed_ulid};
+
+pub const WVNPACK_MAGIC: &[u8; 8] = b"WVNPACK1";
+pub const WVNPACK_FOOTER_LEN: usize = 64;
+pub const WIDX_FANOUT_BYTES: usize = 1024;
+pub const WIDX_RECORD_BYTES: usize = 17;
+
+/// Pack kind discriminant (`1 = TreePack`, `2 = DataPack`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum PackKind {
+    TreePack = 1,
+    DataPack = 2,
+}
+
+impl PackKind {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            1 => Ok(Self::TreePack),
+            2 => Ok(Self::DataPack),
+            _ => Err(CoreError::InvalidPack(format!("unknown PackKind {v}"))),
+        }
+    }
+
+    #[must_use]
+    pub const fn subdir(self) -> &'static str {
+        match self {
+            Self::TreePack => "trees",
+            Self::DataPack => "data",
+        }
+    }
+
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::TreePack => ".wtpack",
+            Self::DataPack => ".wdpack",
+        }
+    }
+}
+
+/// Normative member kind discriminants (`1..=16`, `PS-WIRE-PACK-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum MemberKind {
+    Tree = 1,
+    ChunkManifest = 2,
+    WholeBlob = 3,
+    FastCdcChunk = 4,
+    RawDict0 = 5,
+    RevisionHeader = 6,
+    IntentRecord = 7,
+    SignedJobSettlement = 8,
+    SignedReceipt = 9,
+    ScopeManifest = 10,
+    CheckSpec = 11,
+    EnvFingerprint = 12,
+    PolicyConfig = 13,
+    ScopeManifestPage = 14,
+    FileChangePage = 15,
+    RetiredWidx = 16,
+}
+
+impl MemberKind {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Tree),
+            2 => Ok(Self::ChunkManifest),
+            3 => Ok(Self::WholeBlob),
+            4 => Ok(Self::FastCdcChunk),
+            5 => Ok(Self::RawDict0),
+            6 => Ok(Self::RevisionHeader),
+            7 => Ok(Self::IntentRecord),
+            8 => Ok(Self::SignedJobSettlement),
+            9 => Ok(Self::SignedReceipt),
+            10 => Ok(Self::ScopeManifest),
+            11 => Ok(Self::CheckSpec),
+            12 => Ok(Self::EnvFingerprint),
+            13 => Ok(Self::PolicyConfig),
+            14 => Ok(Self::ScopeManifestPage),
+            15 => Ok(Self::FileChangePage),
+            16 => Ok(Self::RetiredWidx),
+            _ => Err(CoreError::InvalidPack(format!("unknown pack member kind {v}"))),
+        }
+    }
+
+    /// Which `PackKind` is permitted to carry this member kind (`DataPack = {3, 4, 5}`, `TreePack = rest`).
+    #[must_use]
+    pub const fn pack_kind(self) -> PackKind {
+        match self {
+            Self::WholeBlob | Self::FastCdcChunk | Self::RawDict0 => PackKind::DataPack,
+            _ => PackKind::TreePack,
+        }
+    }
+
+    /// Maximum uncompressed byte length for this member kind (`PS-WIRE-PACK-01`).
+    #[must_use]
+    pub const fn max_uncompressed_bytes(self) -> u32 {
+        match self {
+            Self::Tree | Self::RevisionHeader => 52_428_800,
+            Self::ScopeManifestPage | Self::FileChangePage => 33_554_432,
+            Self::RetiredWidx => 25_165_824,
+            Self::WholeBlob => 262_144,
+            Self::RawDict0 => 65_536,
+            Self::ChunkManifest
+            | Self::FastCdcChunk
+            | Self::IntentRecord
+            | Self::SignedJobSettlement
+            | Self::SignedReceipt
+            | Self::ScopeManifest
+            | Self::CheckSpec
+            | Self::EnvFingerprint
+            | Self::PolicyConfig => 4_194_304,
+        }
+    }
+}
+
+/// Parsed 64-byte `WVNPACK1` pack footer (`PS-WIRE-PACK-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackFooter {
+    pub pack_kind: PackKind,
+    pub version: u8,
+    pub hash_alg: HashAlg,
+    pub entry_count: u32,
+    pub index_offset: u64,
+    pub index_len: u64,
+    pub pack_blake3_32: [u8; 32],
+}
+
+impl PackFooter {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != WVNPACK_FOOTER_LEN {
+            return Err(CoreError::InvalidPack("WVNPACK1 footer must be exactly 64 bytes".into()));
+        }
+        if &bytes[0..8] != WVNPACK_MAGIC {
+            return Err(CoreError::InvalidPack("bad WVNPACK1 magic".into()));
+        }
+        let pack_kind = PackKind::from_u8(bytes[8])?;
+        let version = bytes[9];
+        if version != 1 {
+            return Err(CoreError::InvalidPack(format!("unsupported WVNPACK1 version {version}")));
+        }
+        let hash_alg = HashAlg::from_u8(bytes[10])?;
+        if bytes[11] != 0 {
+            return Err(CoreError::InvalidPack("nonzero reserved byte in WVNPACK1 footer".into()));
+        }
+        let entry_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if !(1..=MAX_PACK_ENTRIES as u32).contains(&entry_count) {
+            return Err(CoreError::InvalidPack(format!(
+                "WVNPACK1 entry_count {entry_count} outside 1..={MAX_PACK_ENTRIES}"
+            )));
+        }
+        let index_offset = u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        let index_len = u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        let mut pack_blake3_32 = [0u8; 32];
+        pack_blake3_32.copy_from_slice(&bytes[32..64]);
+        Ok(Self {
+            pack_kind,
+            version,
+            hash_alg,
+            entry_count,
+            index_offset,
+            index_len,
+            pack_blake3_32,
+        })
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; WVNPACK_FOOTER_LEN] {
+        let mut out = [0u8; WVNPACK_FOOTER_LEN];
+        out[0..8].copy_from_slice(WVNPACK_MAGIC);
+        out[8] = self.pack_kind as u8;
+        out[9] = self.version;
+        out[10] = self.hash_alg as u8;
+        out[11] = 0;
+        out[12..16].copy_from_slice(&self.entry_count.to_le_bytes());
+        out[16..24].copy_from_slice(&self.index_offset.to_le_bytes());
+        out[24..32].copy_from_slice(&self.index_len.to_le_bytes());
+        out[32..64].copy_from_slice(&self.pack_blake3_32);
+        out
+    }
+}
+
+/// One validated row in a `.widx` or `RetiredWidx` (`kind = 16`) binary directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidxEntry {
+    pub member_id: Vec<u8>,
+    pub offset: u64,
+    pub compressed_len: u32,
+    pub uncompressed_len: u32,
+    pub kind: MemberKind,
+}
+
+/// Validate a raw binary `.widx` directory (`PS-WIRE-PACK-02` & `RetiredWidx` `kind = 16`).
+pub fn parse_raw_widx_directory(
+    widx: &[u8],
+    pack_kind: PackKind,
+    hash_alg: HashAlg,
+    expected_count: Option<u32>,
+) -> Result<Vec<WidxEntry>> {
+    if widx.len() < WIDX_FANOUT_BYTES {
+        return Err(CoreError::InvalidPack(".widx shorter than 1024-byte fanout".into()));
+    }
+    let id_w = hash_alg.width();
+    let mut fanout = [0u32; 256];
+    let mut prev = 0u32;
+    for (i, slot) in fanout.iter_mut().enumerate() {
+        let base = 4 * i;
+        let val = u32::from_le_bytes([widx[base], widx[base + 1], widx[base + 2], widx[base + 3]]);
+        if i > 0 && val < prev {
+            return Err(CoreError::InvalidPack("non-monotonic .widx fanout".into()));
+        }
+        *slot = val;
+        prev = val;
+    }
+    let cnt = fanout[255];
+    if !(1..=MAX_PACK_ENTRIES as u32).contains(&cnt) {
+        return Err(CoreError::InvalidPack(format!("invalid .widx count {cnt}")));
+    }
+    if let Some(exp) = expected_count {
+        if cnt != exp {
+            return Err(CoreError::InvalidPack(format!(
+                ".widx count {cnt} != expected {exp}"
+            )));
+        }
+    }
+    let cnt_usize = cnt as usize;
+    let expected_len = WIDX_FANOUT_BYTES
+        .checked_add(
+            (id_w + WIDX_RECORD_BYTES)
+                .checked_mul(cnt_usize)
+                .ok_or_else(|| CoreError::InvalidPack(".widx size overflow".into()))?,
+        )
+        .ok_or_else(|| CoreError::InvalidPack(".widx size overflow".into()))?;
+    if widx.len() != expected_len {
+        return Err(CoreError::InvalidPack(format!(
+            ".widx byte length {} != expected {expected_len}",
+            widx.len()
+        )));
+    }
+    let rec_base = WIDX_FANOUT_BYTES + cnt_usize * id_w;
+    let mut entries = Vec::with_capacity(cnt_usize);
+    let mut cursor = 0u64;
+    for i in 0..cnt_usize {
+        let mid = &widx[WIDX_FANOUT_BYTES + i * id_w..WIDX_FANOUT_BYTES + (i + 1) * id_w];
+        if i > 0 {
+            let prev = &widx[WIDX_FANOUT_BYTES + (i - 1) * id_w..WIDX_FANOUT_BYTES + i * id_w];
+            if mid <= prev {
+                return Err(CoreError::InvalidPack(
+                    ".widx member_ids not strictly ascending".into(),
+                ));
+            }
+        }
+        let b0 = mid[0] as usize;
+        let lo = if b0 == 0 { 0 } else { fanout[b0 - 1] as usize };
+        let hi = fanout[b0] as usize;
+        if !(lo <= i && i < hi) {
+            return Err(CoreError::InvalidPack(
+                ".widx fanout bucket disagrees with member_id first byte".into(),
+            ));
+        }
+        let rb = rec_base + i * WIDX_RECORD_BYTES;
+        let offset = u64::from_le_bytes([
+            widx[rb],
+            widx[rb + 1],
+            widx[rb + 2],
+            widx[rb + 3],
+            widx[rb + 4],
+            widx[rb + 5],
+            widx[rb + 6],
+            widx[rb + 7],
+        ]);
+        let compressed_len =
+            u32::from_le_bytes([widx[rb + 8], widx[rb + 9], widx[rb + 10], widx[rb + 11]]);
+        let uncompressed_len =
+            u32::from_le_bytes([widx[rb + 12], widx[rb + 13], widx[rb + 14], widx[rb + 15]]);
+        let kind = MemberKind::from_u8(widx[rb + 16])?;
+        if offset != cursor
+            || kind.pack_kind() != pack_kind
+            || compressed_len < 3
+            || uncompressed_len > kind.max_uncompressed_bytes()
+        {
+            return Err(CoreError::InvalidPack(
+                "invalid record offset, kind, or size in .widx directory".into(),
+            ));
+        }
+        cursor = cursor
+            .checked_add(u64::from(compressed_len))
+            .ok_or_else(|| CoreError::InvalidPack(".widx payload offset overflow".into()))?;
+        entries.push(WidxEntry {
+            member_id: mid.to_vec(),
+            offset,
+            compressed_len,
+            uncompressed_len,
+            kind,
+        });
+    }
+    if cursor > MAX_PACK_PAYLOAD_BYTES as u64 {
+        return Err(CoreError::InvalidPack(
+            ".widx total compressed payload exceeds 128 MiB".into(),
+        ));
+    }
+    Ok(entries)
+}
+
+/// Sans-IO RFC 8878 `zstd` decompression boundary (injected when decoding `0x01`/`0x03` frames).
+pub trait ZstdCodec {
+    fn decompress(&self, frame: &[u8], expected_uncompressed_len: usize, raw_dict: Option<&[u8]>) -> Result<Vec<u8>>;
+}
+
+/// Verify strict RFC 8878 zstd single-frame header (`<= 8 MiB` window, explicit `Frame_Content_Size`).
+pub fn verify_rfc8878_header(zbytes: &[u8], expected_ulen: usize) -> Result<()> {
+    if zbytes.len() < 6 || &zbytes[0..4] != b"\x28\xb5\x2f\xfd" {
+        return Err(CoreError::InvalidPack("invalid RFC 8878 zstd magic".into()));
+    }
+    let fhd = zbytes[4];
+    let fcs_flag = (fhd >> 6) & 0x03;
+    let single_segment = (fhd >> 5) & 0x01;
+    let reserved = (fhd >> 3) & 0x01;
+    let dict_id_flag = fhd & 0x03;
+    if reserved != 0 {
+        return Err(CoreError::InvalidPack(
+            "reserved bit set in zstd Frame_Header_Descriptor".into(),
+        ));
+    }
+    let mut pos = 5usize;
+    if single_segment == 0 {
+        let win_byte = zbytes[pos];
+        pos += 1;
+        let exponent = u64::from(win_byte >> 3);
+        let mantissa = u64::from(win_byte & 0x07);
+        let win_base = 1u64 << (10 + exponent);
+        let win_size = win_base + (win_base >> 3) * mantissa;
+        if win_size > 8 * 1024 * 1024 {
+            return Err(CoreError::InvalidPack(format!(
+                "zstd Window_Size {win_size} exceeds 8 MiB cap"
+            )));
+        }
+    }
+    let did_len = [0usize, 1, 2, 4][dict_id_flag as usize];
+    pos += did_len;
+    let (fcs_len, fcs_bias): (usize, u64) = match fcs_flag {
+        0 => {
+            if single_segment == 0 {
+                return Err(CoreError::InvalidPack(
+                    "explicit Frame_Content_Size required in WVNPACK1 zstd frame".into(),
+                ));
+            }
+            (1, 0)
+        }
+        1 => (2, 256),
+        2 => (4, 0),
+        _ => {
+            return Err(CoreError::InvalidPack(
+                "64-bit FCS_Field_Size_Flag=3 exceeds WVNPACK1 frame caps".into(),
+            ));
+        }
+    };
+    if pos + fcs_len > zbytes.len() {
+        return Err(CoreError::InvalidPack("truncated zstd Frame_Content_Size".into()));
+    }
+    let mut fcs_val = 0u64;
+    for i in 0..fcs_len {
+        fcs_val |= u64::from(zbytes[pos + i]) << (8 * i);
+    }
+    fcs_val += fcs_bias;
+    if fcs_val != expected_ulen as u64 {
+        return Err(CoreError::InvalidPack(format!(
+            "zstd Frame_Content_Size {fcs_val} != uncompressed_len {expected_ulen}"
+        )));
+    }
+    Ok(())
+}
+
+/// Build an uncompressed (`flags = 0x00`) `WVNPACK1` pack and return `(pack_bytes, footer, physical_key, widx_digest)`.
+pub fn build_raw_pack(
+    repo_id: &SegmentId,
+    pack_kind: PackKind,
+    hash_alg: HashAlg,
+    ulid: &FixedUlid,
+    members: &[(Digest, MemberKind, &[u8])],
+) -> Result<(Vec<u8>, PackFooter, String, Digest)> {
+    let (ep, seq) = ulid.decode_epoch_seq()?;
+    if ep < 1 || seq < 1 {
+        return Err(CoreError::InvalidPack(
+            "pack incarnation_ulid must encode epoch >= 1 and seq >= 1".into(),
+        ));
+    }
+    if members.is_empty() || members.len() > MAX_PACK_ENTRIES {
+        return Err(CoreError::InvalidPack("pack member count out of bounds".into()));
+    }
+    let mut sorted: Vec<(&Digest, MemberKind, &[u8])> =
+        members.iter().map(|(d, k, b)| (d, *k, *b)).collect();
+    sorted.sort_by(|a, b| a.0.bytes().cmp(b.0.bytes()));
+    for w in sorted.windows(2) {
+        if w[0].0.bytes() == w[1].0.bytes() {
+            return Err(CoreError::InvalidPack("duplicate member_id in pack".into()));
+        }
+    }
+    let mut payload = Vec::new();
+    let mut recs: Vec<(&[u8], u64, u32, u32, MemberKind)> = Vec::with_capacity(sorted.len());
+    for (dig, kind, raw) in &sorted {
+        if dig.alg() != hash_alg || kind.pack_kind() != pack_kind {
+            return Err(CoreError::InvalidPack(
+                "member digest HashAlg or PackKind mismatch".into(),
+            ));
+        }
+        if raw.len() > kind.max_uncompressed_bytes() as usize {
+            return Err(CoreError::InvalidPack("member exceeds kind max_uncompressed_bytes".into()));
+        }
+        let off = payload.len() as u64;
+        payload.push(1); // frame_ver
+        payload.push(0x00); // uncompressed
+        payload.push(*kind as u8);
+        payload.extend_from_slice(raw);
+        let frame_len = (3 + raw.len()) as u32;
+        recs.push((dig.bytes(), off, frame_len, raw.len() as u32, *kind));
+    }
+    if payload.len() > MAX_PACK_PAYLOAD_BYTES {
+        return Err(CoreError::InvalidPack("pack payload exceeds 128 MiB".into()));
+    }
+    let idx_off = payload.len() as u64;
+    let mut widx = Vec::with_capacity(WIDX_FANOUT_BYTES + recs.len() * (hash_alg.width() + WIDX_RECORD_BYTES));
+    let mut c = 0u32;
+    for b in 0..=255u8 {
+        while (c as usize) < recs.len() && recs[c as usize].0[0] <= b {
+            c += 1;
+        }
+        widx.extend_from_slice(&c.to_le_bytes());
+    }
+    for (mid, _, _, _, _) in &recs {
+        widx.extend_from_slice(mid);
+    }
+    for (_, off, clen, ulen, kind) in &recs {
+        widx.extend_from_slice(&off.to_le_bytes());
+        widx.extend_from_slice(&clen.to_le_bytes());
+        widx.extend_from_slice(&ulen.to_le_bytes());
+        widx.push(*kind as u8);
+    }
+    let widx_digest = domain_digest(hash_alg, domains::WIDX, &widx);
+    let mut full = Vec::with_capacity(payload.len() + widx.len() + WVNPACK_FOOTER_LEN);
+    full.extend_from_slice(&payload);
+    full.extend_from_slice(&widx);
+    let p_b3 = blake3_hash(&full);
+    let footer = PackFooter {
+        pack_kind,
+        version: 1,
+        hash_alg,
+        entry_count: recs.len() as u32,
+        index_offset: idx_off,
+        index_len: widx.len() as u64,
+        pack_blake3_32: p_b3,
+    };
+    full.extend_from_slice(&footer.to_bytes());
+    let key = format!(
+        "packs/{}/{}/{}-{}{}",
+        repo_id.as_str(),
+        pack_kind.subdir(),
+        hex_encode(&p_b3),
+        ulid.as_str(),
+        pack_kind.extension()
+    );
+    Ok((full, footer, key, widx_digest))
+}
+
+/// Map of `(member_id_bytes, MemberKind) -> uncompressed_payload_bytes` decoded from a `WVNPACK1` pack.
+pub type PackMemberMap = BTreeMap<(Vec<u8>, MemberKind), Vec<u8>>;
+
+/// Decoded `(PackFooter, widx_digest, PackMemberMap)` returned by [`parse_and_verify_pack`].
+pub type VerifiedPack = (PackFooter, Digest, PackMemberMap);
+
+/// Verify a `WVNPACK1` pack's footer checksum, `.widx` directory, and optionally decode raw (`0x00`)
+/// or zstd-compressed (`0x01`/`0x03`) members.
+pub fn parse_and_verify_pack(
+    raw: &[u8],
+    codec: Option<&dyn ZstdCodec>,
+    known_dicts: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Result<VerifiedPack> {
+    if raw.len() < WVNPACK_FOOTER_LEN {
+        return Err(CoreError::InvalidPack("pack shorter than 64-byte footer".into()));
+    }
+    let footer = PackFooter::parse(&raw[raw.len() - WVNPACK_FOOTER_LEN..])?;
+    let pre = &raw[..raw.len() - WVNPACK_FOOTER_LEN];
+    if blake3_hash(pre) != footer.pack_blake3_32 {
+        return Err(CoreError::InvalidPack("pack BLAKE3-256 footer checksum mismatch".into()));
+    }
+    let idx_off = usize::try_from(footer.index_offset)
+        .map_err(|_| CoreError::InvalidPack("index_offset exceeds usize".into()))?;
+    let idx_len = usize::try_from(footer.index_len)
+        .map_err(|_| CoreError::InvalidPack("index_len exceeds usize".into()))?;
+    if idx_off > MAX_PACK_PAYLOAD_BYTES || idx_off > pre.len() || pre.len() - idx_off != idx_len {
+        return Err(CoreError::InvalidPack("pack index bounds mismatch".into()));
+    }
+    let widx_bytes = &pre[idx_off..];
+    let entries = parse_raw_widx_directory(
+        widx_bytes,
+        footer.pack_kind,
+        footer.hash_alg,
+        Some(footer.entry_count),
+    )?;
+    let widx_digest = domain_digest(footer.hash_alg, domains::WIDX, widx_bytes);
+
+    // First pass: load any inline RawDict0 (`kind = 5`, `flags = 0x00`).
+    let mut local_dicts: BTreeMap<Vec<u8>, Vec<u8>> = known_dicts.clone();
+    for e in &entries {
+        if e.kind == MemberKind::RawDict0 {
+            let off = e.offset as usize;
+            let frame = &pre[off..off + e.compressed_len as usize];
+            if frame.len() < 3 || frame[0] != 1 || frame[1] != 0x00 || frame[2] != 5 {
+                return Err(CoreError::InvalidPack("RawDict0 must use uncompressed flags=0x00".into()));
+            }
+            let body = frame[3..].to_vec();
+            if body.len() != e.uncompressed_len as usize {
+                return Err(CoreError::InvalidPack("RawDict0 length mismatch".into()));
+            }
+            local_dicts.insert(e.member_id.clone(), body);
+        }
+    }
+
+    let id_w = footer.hash_alg.width();
+    let mut out = BTreeMap::new();
+    for e in entries {
+        let off = e.offset as usize;
+        let frame = &pre[off..off + e.compressed_len as usize];
+        if frame.len() < 3 || frame[0] != 1 || frame[2] != e.kind as u8 {
+            return Err(CoreError::InvalidPack("WVNPACK1 frame header version/kind mismatch".into()));
+        }
+        let body = match frame[1] {
+            0x00 => {
+                let raw_b = frame[3..].to_vec();
+                if raw_b.len() != e.uncompressed_len as usize {
+                    return Err(CoreError::InvalidPack("uncompressed member size mismatch".into()));
+                }
+                raw_b
+            }
+            0x01 => {
+                let zbytes = &frame[3..];
+                verify_rfc8878_header(zbytes, e.uncompressed_len as usize)?;
+                let c = codec.ok_or_else(|| {
+                    CoreError::InvalidPack("ZstdCodec required to decode flags=0x01 frame".into())
+                })?;
+                c.decompress(zbytes, e.uncompressed_len as usize, None)?
+            }
+            0x03 => {
+                if frame.len() < 3 + id_w + 6 {
+                    return Err(CoreError::InvalidPack("truncated flags=0x03 dict frame".into()));
+                }
+                let dict_id = &frame[3..3 + id_w];
+                let zbytes = &frame[3 + id_w..];
+                verify_rfc8878_header(zbytes, e.uncompressed_len as usize)?;
+                let dict_bytes = local_dicts
+                    .get(dict_id)
+                    .ok_or_else(|| CoreError::InvalidPack("missing RawDict0 for flags=0x03 frame".into()))?;
+                let c = codec.ok_or_else(|| {
+                    CoreError::InvalidPack("ZstdCodec required to decode flags=0x03 frame".into())
+                })?;
+                c.decompress(zbytes, e.uncompressed_len as usize, Some(dict_bytes))?
+            }
+            fl => {
+                return Err(CoreError::InvalidPack(format!(
+                    "unsupported WVNPACK1 frame flags 0x{fl:02x}"
+                )));
+            }
+        };
+        out.insert((e.member_id, e.kind), body);
+    }
+
+    Ok((footer, widx_digest, out))
+}
+
+/// Validate canonical pack physical key and extract `(ulid, writer_epoch, per_epoch_pack_seq)`.
+pub fn parse_pack_physical_key(
+    pkey: &str,
+    repo_id: &str,
+    pack_kind: PackKind,
+    pack_blake3_32: &[u8; 32],
+) -> Result<(String, u64, u64)> {
+    let prefix = format!(
+        "packs/{}/{}/{}-",
+        repo_id,
+        pack_kind.subdir(),
+        hex_encode(pack_blake3_32)
+    );
+    let ext = pack_kind.extension();
+    if !(pkey.starts_with(&prefix) && pkey.ends_with(ext)) {
+        return Err(CoreError::InvalidPack(format!(
+            "canonical physical pack key mismatch: {pkey:?}"
+        )));
+    }
+    let ulid = &pkey[prefix.len()..pkey.len() - ext.len()];
+    let (ep, seq) = decode_fixed_ulid(ulid)?;
+    if ep < 1 || seq < 1 {
+        return Err(CoreError::InvalidPack(format!(
+            "pack incarnation_ulid must encode (epoch>=1, seq>=1), got ({ep}, {seq})"
+        )));
+    }
+    Ok((ulid.to_owned(), ep, seq))
+}
+
+/// Bijective `LocalPackStore` `a-p` nibble encoding (`PS-WIRE-DEL-01`, `LocalNames.injective`).
+///
+/// Maps each byte of `SegmentId` into two lowercase letters in `'a'..='p'`, eliminating
+/// case-insensitive filesystem collisions on macOS/Windows without escaping ambiguity.
+#[must_use]
+pub fn encode_local_nibble_segment(seg: &SegmentId) -> String {
+    let bytes = seg.as_str().as_bytes();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push((b'a' + (b >> 4)) as char);
+        out.push((b'a' + (b & 0x0F)) as char);
+    }
+    out
+}
+
+/// Inverse of [`encode_local_nibble_segment`].
+pub fn decode_local_nibble_segment(encoded: &str) -> Result<SegmentId> {
+    let b = encoded.as_bytes();
+    if b.is_empty() || b.len() % 2 != 0 {
+        return Err(CoreError::InvalidIdentifier(
+            "nibble-encoded segment must be non-empty even length".into(),
+        ));
+    }
+    let mut raw = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        if !(b'a'..=b'p').contains(&pair[0]) || !(b'a'..=b'p').contains(&pair[1]) {
+            return Err(CoreError::InvalidIdentifier(
+                "nibble-encoded segment contains byte outside 'a'..='p'".into(),
+            ));
+        }
+        raw.push(((pair[0] - b'a') << 4) | (pair[1] - b'a'));
+    }
+    let s = String::from_utf8(raw)
+        .map_err(|_| CoreError::InvalidIdentifier("decoded nibble segment not UTF-8".into()))?;
+    SegmentId::parse(s)
+}
