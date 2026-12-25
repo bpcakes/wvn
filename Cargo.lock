@@ -17,6 +17,7 @@ dependencies = [
  "wvn-core",
  "wvn-kernel",
  "wvn-sim",
+ "wvn-verify",
 ]
 
 [[package]]
@@ -33,6 +34,16 @@ dependencies = [
 
 [[package]]
 name = "wvn-sim"
+version = "0.1.0"
+dependencies = [
+ "wvn-cas",
+ "wvn-core",
+ "wvn-kernel",
+ "wvn-verify",
+]
+
+[[package]]
+name = "wvn-verify"
 version = "0.1.0"
 dependencies = [
  "wvn-cas",

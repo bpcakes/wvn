@@ -12,7 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 wvn-core = { path = "../wvn-core" }
+wvn-cas = { path = "../wvn-cas" }
 wvn-kernel = { path = "../wvn-kernel" }
+wvn-verify = { path = "../wvn-verify" }
 wvn-sim = { path = "../wvn-sim" }
 
 [dev-dependencies]

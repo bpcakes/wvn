@@ -519,6 +519,131 @@ pub fn partition_bundle_meta_pages(
     Ok(pages)
 }
 
+/// Verify that streamed `BundleMetaPage` row counts `(packs, redacted, retired)` match the
+/// canonical greedy column-order partition (`InventoryPlan.measured`) using only per-row encoded
+/// byte lengths—avoiding buffering raw CBOR pages or re-encoding the full inventory in RAM.
+pub fn verify_bundle_meta_page_schedule(
+    observed_page_counts: &[(usize, usize, usize)],
+    p_lens: &[usize],
+    r_lens: &[usize],
+    t_lens: &[usize],
+) -> Result<()> {
+    if p_lens.is_empty() && r_lens.is_empty() && t_lens.is_empty() {
+        if observed_page_counts != [(0, 0, 0)] {
+            return Err(CoreError::InvalidBundle(
+                "empty inventory must be encoded as a single empty BundleMetaPage".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut pi = 0usize;
+    let mut ri = 0usize;
+    let mut ti = 0usize;
+    let mut page_idx = 0usize;
+
+    while pi < p_lens.len() || ri < r_lens.len() || ti < t_lens.len() {
+        if page_idx >= MAX_BUNDLE_META_PAGES {
+            return Err(CoreError::protocol(
+                "ERR_BUNDLE_META_CAPACITY_EXCEEDED",
+                "BundleMetaPage schedule exceeds 65,536 pages",
+            ));
+        }
+        let fixed_hdr = 2 + cbor_uint_hdr_len(page_idx);
+        let mut p_cnt = 0usize;
+        let mut p_bytes = 0usize;
+        let mut r_cnt = 0usize;
+        let mut r_bytes = 0usize;
+        let mut t_cnt = 0usize;
+        let mut t_bytes = 0usize;
+
+        let total_size = |pc: usize, pb: usize, rc: usize, rb: usize, tc: usize, tb: usize| {
+            fixed_hdr
+                + cbor_uint_hdr_len(pc)
+                + pb
+                + cbor_uint_hdr_len(rc)
+                + rb
+                + cbor_uint_hdr_len(tc)
+                + tb
+        };
+
+        while pi + p_cnt < p_lens.len() && p_cnt < MAX_BUNDLE_META_PAGE_ROWS {
+            let next_sz = total_size(
+                p_cnt + 1,
+                p_bytes + p_lens[pi + p_cnt],
+                r_cnt,
+                r_bytes,
+                t_cnt,
+                t_bytes,
+            );
+            if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
+                break;
+            }
+            p_bytes += p_lens[pi + p_cnt];
+            p_cnt += 1;
+        }
+        while ri + r_cnt < r_lens.len() && r_cnt < MAX_BUNDLE_META_PAGE_ROWS {
+            let next_sz = total_size(
+                p_cnt,
+                p_bytes,
+                r_cnt + 1,
+                r_bytes + r_lens[ri + r_cnt],
+                t_cnt,
+                t_bytes,
+            );
+            if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
+                break;
+            }
+            r_bytes += r_lens[ri + r_cnt];
+            r_cnt += 1;
+        }
+        while ti + t_cnt < t_lens.len() && t_cnt < MAX_BUNDLE_META_PAGE_ROWS {
+            let next_sz = total_size(
+                p_cnt,
+                p_bytes,
+                r_cnt,
+                r_bytes,
+                t_cnt + 1,
+                t_bytes + t_lens[ti + t_cnt],
+            );
+            if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
+                break;
+            }
+            t_bytes += t_lens[ti + t_cnt];
+            t_cnt += 1;
+        }
+
+        if p_cnt == 0 && r_cnt == 0 && t_cnt == 0 {
+            return Err(CoreError::protocol(
+                "ERR_BUNDLE_META_CAPACITY_EXCEEDED",
+                "single BundleMetaPage row exceeds 16 MiB page cap",
+            ));
+        }
+
+        let Some(&obs) = observed_page_counts.get(page_idx) else {
+            return Err(CoreError::InvalidBundle(
+                "BundleMetaPage count shorter than canonical greedy partition".into(),
+            ));
+        };
+        if obs != (p_cnt, r_cnt, t_cnt) {
+            return Err(CoreError::InvalidBundle(
+                "BundleMetaPage layout violates canonical greedy column-order partition".into(),
+            ));
+        }
+        pi += p_cnt;
+        ri += r_cnt;
+        ti += t_cnt;
+        page_idx += 1;
+    }
+
+    if observed_page_counts.len() != page_idx {
+        return Err(CoreError::InvalidBundle(
+            "BundleMetaPage count exceeds canonical greedy partition".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Bounded-memory streaming reader over any `std::io::Read` `WVNBNDL1` `PortableBundle`
 /// (`PS-WIRE-REL-01`).
 ///
@@ -835,6 +960,41 @@ impl<R: Read> BundleStreamReader<R> {
         buf.clear();
         buf.resize(plen_usize, 0);
         read_exact_bundle(&mut self.reader, buf)?;
+        self.packs_read += 1;
+        Ok(Some(key))
+    }
+
+    /// Stream the next pack in 64 KiB chunks directly into `dst` (O(64 KiB) RAM regardless of pack
+    /// size up to 148 MiB), checking exact `physical_key` and `pack_size_bytes` against `expected`.
+    pub fn stream_copy_next_pack<W: std::io::Write>(
+        &mut self,
+        expected: &CatalogedPackMeta,
+        dst: &mut W,
+    ) -> Result<Option<String>> {
+        let Some((key, plen)) = self.read_pack_header()? else {
+            return Ok(None);
+        };
+        if key != expected.physical_key {
+            return Err(CoreError::InvalidBundle(format!(
+                "streamed pack key {key:?} != expected {:?}",
+                expected.physical_key
+            )));
+        }
+        if plen != expected.pack_size_bytes {
+            return Err(CoreError::InvalidBundle(format!(
+                "streamed pack length {plen} != expected {}",
+                expected.pack_size_bytes
+            )));
+        }
+        let mut scratch = [0u8; STREAM_HASH_CHUNK_BYTES];
+        let mut rem = plen;
+        while rem > 0 {
+            let step = usize::try_from(rem.min(STREAM_HASH_CHUNK_BYTES as u64)).expect("<= 64 KiB");
+            read_exact_bundle(&mut self.reader, &mut scratch[..step])?;
+            dst.write_all(&scratch[..step])
+                .map_err(|e| CoreError::InvalidBundle(format!("write spooled pack failed: {e}")))?;
+            rem -= step as u64;
+        }
         self.packs_read += 1;
         Ok(Some(key))
     }

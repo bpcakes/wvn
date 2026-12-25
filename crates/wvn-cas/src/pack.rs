@@ -451,6 +451,78 @@ pub fn verify_rfc8878_header(zbytes: &[u8], expected_ulen: usize) -> Result<()> 
     Ok(())
 }
 
+/// Verify both the RFC 8878 frame header (`verify_rfc8878_header`) AND exact single-frame block
+/// boundaries up to EOF (rejecting concatenated multi-frame streams or trailing garbage bytes).
+pub fn verify_rfc8878_single_frame_exact(zbytes: &[u8], expected_ulen: usize) -> Result<()> {
+    verify_rfc8878_header(zbytes, expected_ulen)?;
+    let fhd = zbytes[4];
+    let fcs_flag = (fhd >> 6) & 0x03;
+    let single_segment = (fhd >> 5) & 0x01;
+    let content_checksum = (fhd >> 2) & 0x01;
+    let dict_id_flag = fhd & 0x03;
+
+    let mut pos = 5usize;
+    if single_segment == 0 {
+        pos += 1;
+    }
+    pos += [0usize, 1, 2, 4][dict_id_flag as usize];
+    pos += match fcs_flag {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => unreachable!("verify_rfc8878_header rejects fcs_flag == 3"),
+    };
+
+    const MAX_ZSTD_BLOCK_SIZE: usize = 128 * 1024;
+    loop {
+        if pos + 3 > zbytes.len() {
+            return Err(CoreError::InvalidPack(
+                "truncated zstd block header in WVNPACK1 frame".into(),
+            ));
+        }
+        let bh = u32::from(zbytes[pos])
+            | (u32::from(zbytes[pos + 1]) << 8)
+            | (u32::from(zbytes[pos + 2]) << 16);
+        pos += 3;
+        let last_block = (bh & 1) != 0;
+        let block_type = (bh >> 1) & 3;
+        let block_size = (bh >> 3) as usize;
+        if block_size > MAX_ZSTD_BLOCK_SIZE {
+            return Err(CoreError::InvalidPack(
+                "zstd block exceeds RFC 8878 128 KiB maximum block size".into(),
+            ));
+        }
+        let body_bytes = match block_type {
+            0 | 2 => block_size,
+            1 => 1,
+            _ => {
+                return Err(CoreError::InvalidPack(
+                    "reserved RFC 8878 zstd block type 3".into(),
+                ));
+            }
+        };
+        pos = pos
+            .checked_add(body_bytes)
+            .filter(|&end| end <= zbytes.len())
+            .ok_or_else(|| CoreError::InvalidPack("truncated zstd block body".into()))?;
+        if last_block {
+            break;
+        }
+    }
+    if content_checksum != 0 {
+        pos = pos
+            .checked_add(4)
+            .filter(|&end| end <= zbytes.len())
+            .ok_or_else(|| CoreError::InvalidPack("truncated zstd 4-byte content checksum".into()))?;
+    }
+    if pos != zbytes.len() {
+        return Err(CoreError::InvalidPack(
+            "non-single-frame or trailing bytes in WVNPACK1 zstd payload".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Parsed `WVNPACK1` member frame envelope (`PS-WIRE-PACK-01`, `CoreEnvelope.Envelope`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackFrameEnvelope<'a> {
@@ -949,6 +1021,97 @@ pub fn verify_pack_seek_streaming<R: Read + Seek>(
     }
     let widx_digest = domain_digest(footer.hash_alg, domains::WIDX, &widx_bytes);
     Ok((footer, widx_digest, entries))
+}
+
+/// Read, decode, and content-verify a single `.widx`-indexed member from a seekable `WVNPACK1` pack.
+pub fn read_verified_member_seek<R: Read + Seek>(
+    reader: &mut R,
+    footer: &PackFooter,
+    entry: &WidxEntry,
+    codec: Option<&dyn ZstdCodec>,
+    known_dicts: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Result<Vec<u8>> {
+    reader
+        .seek(SeekFrom::Start(entry.offset))
+        .map_err(|e| CoreError::InvalidPack(format!("seek pack member failed: {e}")))?;
+    let mut frame = vec![0u8; entry.compressed_len as usize];
+    reader
+        .read_exact(&mut frame)
+        .map_err(|e| CoreError::InvalidPack(format!("read pack member failed: {e}")))?;
+    let env = parse_pack_frame_envelope(
+        footer.pack_kind,
+        footer.hash_alg,
+        entry.kind,
+        entry.uncompressed_len,
+        &frame,
+    )?;
+    let body = match env.flags {
+        0x00 => env.data.to_vec(),
+        0x01 => {
+            let c = codec.ok_or_else(|| {
+                CoreError::InvalidPack("ZstdCodec required to decode flags=0x01 frame".into())
+            })?;
+            c.decompress(env.data, entry.uncompressed_len as usize, None)?
+        }
+        0x03 => {
+            let did = env.dict_id.expect("flags=0x03 envelope includes dict_id");
+            let dict_bytes = known_dicts.get(did).ok_or_else(|| {
+                CoreError::InvalidPack("missing RawDict0 for flags=0x03 frame".into())
+            })?;
+            let c = codec.ok_or_else(|| {
+                CoreError::InvalidPack("ZstdCodec required to decode flags=0x03 frame".into())
+            })?;
+            c.decompress(env.data, entry.uncompressed_len as usize, Some(dict_bytes))?
+        }
+        _ => unreachable!("parse_pack_frame_envelope only returns 0x00, 0x01, or 0x03"),
+    };
+    verify_member_content(entry, footer.hash_alg, &body)?;
+    Ok(body)
+}
+
+/// Summary returned by [`verify_pack_full_streaming`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedStreamedPack {
+    pub footer: PackFooter,
+    pub widx_digest: Digest,
+    pub entries: Vec<WidxEntry>,
+    pub inline_dicts: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+/// Full streaming verification of a seekable `WVNPACK1` pack in **O(max single member + `.widx`)** RAM:
+/// verifies footer checksum, `.widx` directory, every `RawDict0`, and decompresses + verifies EVERY
+/// member's content ID (including `RetiredWidx` inner `.widx` structure).
+pub fn verify_pack_full_streaming<R: Read + Seek>(
+    reader: &mut R,
+    codec: Option<&dyn ZstdCodec>,
+    known_dicts: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Result<VerifiedStreamedPack> {
+    let (footer, widx_digest, entries) = verify_pack_seek_streaming(&mut *reader)?;
+    let mut inline_dicts: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut merged_dicts: BTreeMap<Vec<u8>, Vec<u8>> = known_dicts.clone();
+
+    // Pass 1: verify and cache inline RawDict0 (`kind = 5`, uncompressed `flags = 0x00`).
+    for e in &entries {
+        if e.kind == MemberKind::RawDict0 {
+            let body = read_verified_member_seek(reader, &footer, e, codec, &merged_dicts)?;
+            inline_dicts.insert(e.member_id.clone(), body.clone());
+            merged_dicts.insert(e.member_id.clone(), body);
+        }
+    }
+    // Pass 2: verify every remaining member's frame envelope, decompression, and content ID.
+    for e in &entries {
+        if e.kind == MemberKind::RawDict0 {
+            continue;
+        }
+        let _ = read_verified_member_seek(reader, &footer, e, codec, &merged_dicts)?;
+    }
+
+    Ok(VerifiedStreamedPack {
+        footer,
+        widx_digest,
+        entries,
+        inline_dicts,
+    })
 }
 
 /// Bijective `LocalPackStore` `a-p` nibble encoding (`PS-WIRE-DEL-01`, `LocalNames.localName`).

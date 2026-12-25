@@ -4,6 +4,7 @@ members = [
     "crates/wvn-core",
     "crates/wvn-cas",
     "crates/wvn-kernel",
+    "crates/wvn-verify",
     "crates/wvn-sim",
     "crates/wvn-cli",
 ]

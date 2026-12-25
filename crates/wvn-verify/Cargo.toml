@@ -1,0 +1,15 @@
+[package]
+name = "wvn-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-external-dependency Ring 0 offline 2050 store and portable bundle verifier"
+
+[lints]
+workspace = true
+
+[dependencies]
+wvn-core = { path = "../wvn-core" }
+wvn-cas = { path = "../wvn-cas" }
+wvn-kernel = { path = "../wvn-kernel" }

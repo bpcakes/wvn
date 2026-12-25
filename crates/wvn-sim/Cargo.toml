@@ -12,6 +12,7 @@ wvn-core = { path = "../wvn-core" }
 [dev-dependencies]
 wvn-cas = { path = "../wvn-cas" }
 wvn-kernel = { path = "../wvn-kernel", features = ["trace"] }
+wvn-verify = { path = "../wvn-verify" }
 
 [lints]
 workspace = true

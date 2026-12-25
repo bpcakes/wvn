@@ -1,0 +1,371 @@
+//! Bounded-memory historical pack index and lazy on-demand verified member reader implementing
+//! `wvn_kernel::MemberStore` (`PS-CORE-05`, `PS-WIRE-PACK-01..02`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::File;
+use std::path::PathBuf;
+
+use wvn_cas::{
+    CatalogedPackMeta, MemberKind, PackFooter, PackKind, RetiredPackRef, WidxEntry, ZstdCodec,
+    parse_raw_widx_directory, read_verified_member_seek, verify_pack_seek_streaming,
+};
+use wvn_core::crypto::{Digest, HashAlg};
+use wvn_core::error::{CoreError, Result};
+use wvn_kernel::{MemberStore, PackMemberSet, is_redactable_kind};
+
+#[derive(Debug)]
+struct IndexedPack {
+    repo_id: String,
+    path: PathBuf,
+    footer: PackFooter,
+    entries: BTreeMap<(Vec<u8>, MemberKind), WidxEntry>,
+}
+
+#[derive(Debug)]
+struct RetiredStamp {
+    retire_ordinal: u64,
+    repo_id: String,
+    members: BTreeSet<(Vec<u8>, MemberKind)>,
+}
+
+/// Historical pack store that verifies every active pack's full member closure and `RetiredWidx`
+/// (`kind = 16`) payloads up front while reading member bytes lazily on demand from disk.
+pub struct HistoricalPackStore<'a> {
+    codec: Option<&'a dyn ZstdCodec>,
+    packs: BTreeMap<String, IndexedPack>,
+    /// `(repo_id, member_id, kind) -> physical_key` of a surviving pack holding that member.
+    surviving_locator: BTreeMap<(String, Vec<u8>, MemberKind), String>,
+    /// Per-repo `RawDict0` (`kind = 5`, `<= 64 KiB`) map for `flags = 0x03` decompression.
+    dicts_by_repo: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>>,
+    /// `physical_key -> RetiredStamp` decoded from surviving `RetiredWidx` (`kind = 16`) payloads.
+    retired_stamps: BTreeMap<String, RetiredStamp>,
+    /// `(repo_id, member_id) -> ordinal` of first `RedactContent` erasing that digest.
+    redacted_at: BTreeMap<(String, Vec<u8>), u64>,
+    /// Live redacted digests per repo at the end of the journal.
+    live_redacted: BTreeMap<String, BTreeSet<Vec<u8>>>,
+}
+
+impl fmt::Debug for HistoricalPackStore<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HistoricalPackStore")
+            .field("packs", &self.packs.len())
+            .field("retired_stamps", &self.retired_stamps.len())
+            .field("redacted_at", &self.redacted_at.len())
+            .finish()
+    }
+}
+
+impl<'a> HistoricalPackStore<'a> {
+    /// Verify every active pack (footer, BLAKE3-256, `.widx`, `RawDict0`, and EVERY member frame +
+    /// content ID), verify and decode every `RetiredWidx` (`kind = 16`) payload backing `retired_refs`,
+    /// and construct a bounded-memory lazy [`HistoricalPackStore`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_and_verify(
+        active_metas: &[CatalogedPackMeta],
+        pack_paths: &BTreeMap<String, PathBuf>,
+        retired_refs: &[RetiredPackRef],
+        retired_at_ordinal: &BTreeMap<String, u64>,
+        redacted_at: BTreeMap<(String, Vec<u8>), u64>,
+        live_redacted: BTreeMap<String, BTreeSet<Vec<u8>>>,
+        codec: Option<&'a dyn ZstdCodec>,
+    ) -> Result<Self> {
+        let mut packs: BTreeMap<String, IndexedPack> = BTreeMap::new();
+        let mut surviving_locator: BTreeMap<(String, Vec<u8>, MemberKind), String> = BTreeMap::new();
+        let mut dicts_by_repo: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
+
+        // Pass A: stream-verify footer + BLAKE3-256 + `.widx` for every active pack, reject any
+        // live-redacted member still physically present, and harvest inline `RawDict0` (`kind = 5`).
+        for meta in active_metas {
+            let path = pack_paths.get(&meta.physical_key).ok_or_else(|| {
+                CoreError::InvalidPack(format!(
+                    "missing active pack on disk: {:?}",
+                    meta.physical_key
+                ))
+            })?;
+            let mut file = File::open(path)
+                .map_err(|e| CoreError::InvalidPack(format!("open pack {path:?} failed: {e}")))?;
+            let (footer, widx_dig, entries) = verify_pack_seek_streaming(&mut file)?;
+            if footer.pack_kind != meta.pack_kind
+                || footer.hash_alg != meta.hash_alg
+                || footer.entry_count != meta.entry_count
+                || footer.index_offset != meta.index_offset
+                || footer.index_len != meta.index_len
+                || footer.pack_blake3_32.as_slice() != meta.pack_digest.bytes()
+                || widx_dig != meta.widx_digest
+            {
+                return Err(CoreError::InvalidPack(format!(
+                    "pack {:?} disagrees with CatalogedPackMeta",
+                    meta.physical_key
+                )));
+            }
+            let repo = meta.repo_id.as_str();
+            let redacted = live_redacted.get(repo);
+            let mut entry_map = BTreeMap::new();
+            for e in entries {
+                if redacted.is_some_and(|rs| rs.contains(&e.member_id)) {
+                    return Err(CoreError::protocol(
+                        "ERR_UNPURGED_REDACTED_PACK",
+                        format!(
+                            "active pack {:?} still contains redacted digest",
+                            meta.physical_key
+                        ),
+                    ));
+                }
+                if e.kind == MemberKind::RawDict0 {
+                    let dict_bytes =
+                        read_verified_member_seek(&mut file, &footer, &e, codec, &BTreeMap::new())?;
+                    dicts_by_repo
+                        .entry(repo.to_owned())
+                        .or_default()
+                        .insert(e.member_id.clone(), dict_bytes);
+                }
+                surviving_locator
+                    .entry((repo.to_owned(), e.member_id.clone(), e.kind))
+                    .or_insert_with(|| meta.physical_key.clone());
+                entry_map.insert((e.member_id.clone(), e.kind), e);
+            }
+            packs.insert(
+                meta.physical_key.clone(),
+                IndexedPack {
+                    repo_id: repo.to_owned(),
+                    path: path.clone(),
+                    footer,
+                    entries: entry_map,
+                },
+            );
+        }
+
+        // Pass B: verify EVERY non-RawDict0 member frame (compression envelope, decompression, and
+        // exact content ID) and collect verified `RetiredWidx` (`kind = 16`) payloads!
+        let mut retired_widx_payloads: BTreeMap<(String, Vec<u8>), Vec<u8>> = BTreeMap::new();
+        for (pkey, ipack) in &packs {
+            let empty_dicts = BTreeMap::new();
+            let dicts = dicts_by_repo.get(&ipack.repo_id).unwrap_or(&empty_dicts);
+            let mut file = File::open(&ipack.path).map_err(|e| {
+                CoreError::InvalidPack(format!("reopen pack {pkey:?} failed: {e}"))
+            })?;
+            for entry in ipack.entries.values() {
+                if entry.kind == MemberKind::RawDict0 {
+                    continue;
+                }
+                let body = read_verified_member_seek(&mut file, &ipack.footer, entry, codec, dicts)?;
+                if ipack.footer.pack_kind == PackKind::TreePack
+                    && entry.kind == MemberKind::RetiredWidx
+                {
+                    retired_widx_payloads
+                        .insert((ipack.repo_id.clone(), entry.member_id.clone()), body);
+                }
+            }
+        }
+
+        // Pass C: validate every `RetiredPackRef` against its verified `RetiredWidx` (`kind = 16`)
+        // payload and build historical `retired_stamps` for cut-accurate lookup!
+        let mut retired_stamps: BTreeMap<String, RetiredStamp> = BTreeMap::new();
+        for rr in retired_refs {
+            let repo = rr.repo_id.as_str().to_owned();
+            let wbytes = retired_widx_payloads
+                .get(&(repo.clone(), rr.widx_digest.bytes().to_vec()))
+                .ok_or_else(|| {
+                    CoreError::InvalidPack(format!(
+                        "missing verified RetiredWidx (kind=16) payload for retired pack {:?}",
+                        rr.physical_key
+                    ))
+                })?;
+            let entries = parse_raw_widx_directory(wbytes, rr.pack_kind, rr.hash_alg, None)?;
+            let members: BTreeSet<(Vec<u8>, MemberKind)> =
+                entries.into_iter().map(|e| (e.member_id, e.kind)).collect();
+            let r_ord = *retired_at_ordinal.get(&rr.physical_key).ok_or_else(|| {
+                CoreError::InvalidPack(format!(
+                    "missing retire_ordinal for retired pack {:?}",
+                    rr.physical_key
+                ))
+            })?;
+            retired_stamps.insert(
+                rr.physical_key.clone(),
+                RetiredStamp {
+                    retire_ordinal: r_ord,
+                    repo_id: repo,
+                    members,
+                },
+            );
+        }
+
+        Ok(Self {
+            codec,
+            packs,
+            surviving_locator,
+            dicts_by_repo,
+            retired_stamps,
+            redacted_at,
+            live_redacted,
+        })
+    }
+
+    /// Number of active packs verified and indexed.
+    #[must_use]
+    pub fn verified_pack_count(&self) -> usize {
+        self.packs.len()
+    }
+
+    /// Number of `RetiredWidx` (`kind = 16`) retired pack stamps verified.
+    #[must_use]
+    pub fn verified_retired_count(&self) -> usize {
+        self.retired_stamps.len()
+    }
+
+    fn read_from_pack(&self, pkey: &str, member_id: &[u8], kind: MemberKind) -> Result<Vec<u8>> {
+        let ipack = self.packs.get(pkey).ok_or_else(|| {
+            CoreError::InvalidPack(format!("indexed pack {pkey:?} disappeared"))
+        })?;
+        let entry = ipack
+            .entries
+            .get(&(member_id.to_vec(), kind))
+            .ok_or_else(|| {
+                CoreError::InvalidPack(format!("member missing from pack {pkey:?}"))
+            })?;
+        let empty_dicts = BTreeMap::new();
+        let dicts = self.dicts_by_repo.get(&ipack.repo_id).unwrap_or(&empty_dicts);
+        let mut file = File::open(&ipack.path).map_err(|e| {
+            CoreError::InvalidPack(format!("open pack {:?} failed: {e}", ipack.path))
+        })?;
+        read_verified_member_seek(&mut file, &ipack.footer, entry, self.codec, dicts)
+    }
+
+    /// Helper exposing the hash algorithm of a verified pack, if indexed.
+    #[must_use]
+    pub fn pack_hash_alg(&self, pkey: &str) -> Option<HashAlg> {
+        self.packs.get(pkey).map(|p| p.footer.hash_alg)
+    }
+
+    /// Helper exposing a pack's `PackKind` and `widx_digest` check if needed.
+    #[must_use]
+    pub fn pack_kind(&self, pkey: &str) -> Option<PackKind> {
+        self.packs.get(pkey).map(|p| p.footer.pack_kind)
+    }
+
+    #[must_use]
+    pub fn is_live_redacted(&self, repo_id: &str, digest: &Digest) -> bool {
+        self.live_redacted
+            .get(repo_id)
+            .is_some_and(|s| s.contains(digest.bytes()))
+    }
+}
+
+impl MemberStore for HistoricalPackStore<'_> {
+    fn resolve_member(
+        &self,
+        repo_id: &str,
+        member_id: &[u8],
+        kind: MemberKind,
+        ordinal: u64,
+        visible_pack_keys: &BTreeSet<String>,
+        allow_future_redaction: bool,
+        allow_already_redacted: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        // 1. Check whether the member is present in the exact historical cut (`visible_pack_keys`
+        //    at `ordinal`, either in a surviving pack or a pack retired STRICTLY AFTER `ordinal`).
+        let mut in_original_cut = false;
+        for pk in visible_pack_keys {
+            if let Some(ipack) = self.packs.get(pk) {
+                if ipack.repo_id == repo_id
+                    && ipack.entries.contains_key(&(member_id.to_vec(), kind))
+                {
+                    return Ok(Some(self.read_from_pack(pk, member_id, kind)?));
+                }
+            }
+            if let Some(stamp) = self.retired_stamps.get(pk) {
+                if stamp.repo_id == repo_id
+                    && stamp.retire_ordinal > ordinal
+                    && stamp.members.contains(&(member_id.to_vec(), kind))
+                {
+                    in_original_cut = true;
+                }
+            }
+        }
+        if !in_original_cut {
+            return Err(CoreError::InvalidPack(format!(
+                "missing .widx closure in isolated cut for kind={kind:?} at ordinal {ordinal}"
+            )));
+        }
+
+        // 2. Member was in a pack later retired by `ConsolidatePacks` or `RedactContent`.
+        //    If it survived in a replacement/consolidated pack, serve its verified bytes.
+        if let Some(surv_pk) =
+            self.surviving_locator
+                .get(&(repo_id.to_owned(), member_id.to_vec(), kind))
+        {
+            return Ok(Some(self.read_from_pack(surv_pk, member_id, kind)?));
+        }
+
+        // 3. Otherwise it may be absent ONLY if it is a redactable DataPack kind erased by
+        //    `RedactContent` strictly after `ordinal` (or `allow_already_redacted`).
+        if let Some(&r_ord) = self.redacted_at.get(&(repo_id.to_owned(), member_id.to_vec())) {
+            if r_ord > ordinal || allow_already_redacted {
+                if !is_redactable_kind(kind) {
+                    return Err(CoreError::InvalidPack(format!(
+                        "RedactContent forbidden on non-DataPack kind {kind:?}"
+                    )));
+                }
+                if allow_future_redaction {
+                    return Ok(None);
+                }
+            }
+        }
+
+        Err(CoreError::InvalidPack(format!(
+            "non-redacted member kind={kind:?} lost across pack retirement at ordinal {ordinal}"
+        )))
+    }
+
+    fn member_in_cut(
+        &self,
+        repo_id: &str,
+        member_id: &[u8],
+        kind: MemberKind,
+        ordinal: u64,
+        visible_pack_keys: &BTreeSet<String>,
+    ) -> bool {
+        let key = (member_id.to_vec(), kind);
+        for pk in visible_pack_keys {
+            if let Some(ipack) = self.packs.get(pk) {
+                if ipack.repo_id == repo_id && ipack.entries.contains_key(&key) {
+                    return true;
+                }
+            }
+            if let Some(stamp) = self.retired_stamps.get(pk) {
+                if stamp.repo_id == repo_id
+                    && stamp.retire_ordinal > ordinal
+                    && stamp.members.contains(&key)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn redacted_at_ordinal(&self, repo_id: &str, member_id: &[u8]) -> Option<u64> {
+        self.redacted_at
+            .get(&(repo_id.to_owned(), member_id.to_vec()))
+            .copied()
+    }
+
+    fn pack_member_set(
+        &self,
+        repo_id: &str,
+        physical_key: &str,
+    ) -> Result<Option<PackMemberSet>> {
+        if let Some(ipack) = self.packs.get(physical_key) {
+            if ipack.repo_id == repo_id {
+                return Ok(Some(ipack.entries.keys().cloned().collect()));
+            }
+        }
+        if let Some(stamp) = self.retired_stamps.get(physical_key) {
+            if stamp.repo_id == repo_id {
+                return Ok(Some(stamp.members.clone()));
+            }
+        }
+        Ok(None)
+    }
+}

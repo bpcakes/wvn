@@ -11,9 +11,10 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use wvn_cas::ZstdCodec;
 use wvn_core::{Digest, HashAlg, hex_decode};
-use wvn_kernel::{verify_portable_bundle_reader, verify_store_directory};
 use wvn_sim::OpenSslPqcVerifier;
+use wvn_verify::{SystemZstdCodec, verify_portable_bundle_reader, verify_store_directory};
 
 fn parse_digest_hex(hex_str: &str) -> Result<Digest, String> {
     let raw = hex_decode(hex_str).map_err(|e| format!("invalid hex digest {hex_str:?}: {e}"))?;
@@ -111,6 +112,8 @@ fn run() -> Result<(), String> {
             let cfg = parse_verify_args(&args[1..])?;
             let verifier = OpenSslPqcVerifier::discover()
                 .map_err(|e| format!("OpenSSL PQC verifier unavailable: {e}"))?;
+            let zstd_codec = SystemZstdCodec::discover().ok();
+            let codec_ref: Option<&dyn ZstdCodec> = zstd_codec.as_ref().map(|c| c as &dyn ZstdCodec);
             let file = File::open(&cfg.target)
                 .map_err(|e| format!("failed opening {:?}: {e}", cfg.target))?;
             let report = verify_portable_bundle_reader(
@@ -118,6 +121,7 @@ fn run() -> Result<(), String> {
                 &cfg.genesis,
                 cfg.expect_tip.as_ref(),
                 &verifier,
+                codec_ref,
             )
             .map_err(|e| format!("bundle verification failed: {e}"))?;
             if cfg.json {
@@ -151,11 +155,14 @@ fn run() -> Result<(), String> {
             let cfg = parse_verify_args(&args[1..])?;
             let verifier = OpenSslPqcVerifier::discover()
                 .map_err(|e| format!("OpenSSL PQC verifier unavailable: {e}"))?;
+            let zstd_codec = SystemZstdCodec::discover().ok();
+            let codec_ref: Option<&dyn ZstdCodec> = zstd_codec.as_ref().map(|c| c as &dyn ZstdCodec);
             let report = verify_store_directory(
                 &cfg.target,
                 &cfg.genesis,
                 cfg.expect_tip.as_ref(),
                 &verifier,
+                codec_ref,
             )
             .map_err(|e| format!("store verification failed: {e}"))?;
             if cfg.json {

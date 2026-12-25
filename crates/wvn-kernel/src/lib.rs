@@ -1,6 +1,7 @@
 //! `wvn-kernel`: Sans-IO Ring 0 Permanent Core state machines (`#![forbid(unsafe_code)]`, zero external crates).
 
 pub mod auth;
+pub mod content;
 pub mod footprint;
 pub mod frame;
 pub mod lease;
@@ -18,7 +19,7 @@ pub use auth::{
     logged_request_preimage, operation_permission, parse_path_rule_set, path_rule_prefix,
     verify_caller_auth, verify_signed_admin_cmd, verify_token_chain,
 };
-
+pub use content::{MemberStore, PackMemberSet, is_redactable_kind};
 pub use footprint::{
     EntryFootprint, FootprintKey, TokenChainGrantLink, assert_frame_disjoint,
     delegated_caller_grant_reads, direct_caller_grant_reads, keys_conflict,
@@ -32,9 +33,8 @@ pub use frame::{
 };
 pub use lease::{ReadFreshness, ReadLeaseState};
 pub use replay::{
-    BundleVerificationReport, JobAttemptRef, JournalReplayState, ReplayDispatchedJob,
-    ReplayReceipt, ReplayRelease, ReplayRevision, ReplaySettlement, StoreVerificationReport,
-    verify_portable_bundle_reader, verify_store_directory,
+    JobAttemptRef, JournalReplayState, ReplayDispatchedJob, ReplayReceipt, ReplayRelease,
+    ReplayRevision, ReplaySettlement, ScopeQualKey,
 };
 pub use trace::{KernelTraceEvent, TraceKind, machines};
 pub use train::{

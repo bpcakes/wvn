@@ -9,8 +9,8 @@ use std::path::Path;
 use std::process::Command;
 
 use wvn_cas::{
-    CatalogedPackMeta, MemberKind, PackKind, build_raw_pack, encode_local_nibble_segment,
-    partition_bundle_meta_pages,
+    CatalogedPackMeta, MemberKind, PackKind, ZstdCodec, build_raw_pack,
+    encode_local_nibble_segment, partition_bundle_meta_pages,
 };
 use wvn_core::{
     BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, PositiveSqlInt, SegmentId,
@@ -18,9 +18,10 @@ use wvn_core::{
 };
 use wvn_kernel::{
     FrameHeader, JournalReplayState, compute_disclosed_entry_commitments, compute_entries_root,
-    compute_logged_request_hash, verify_portable_bundle_reader, verify_store_directory,
+    compute_logged_request_hash,
 };
 use wvn_sim::{OpenSslPqcKeypair, OpenSslPqcVerifier};
+use wvn_verify::{SystemZstdCodec, verify_portable_bundle_reader, verify_store_directory};
 
 const B3: HashAlg = HashAlg::Blake3_256;
 
@@ -473,7 +474,8 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
         std::fs::write(&dest_pack, &pack_bytes).unwrap();
 
         let store_report =
-            verify_store_directory(&sdir, &genesis_anchor, Some(&tip_anchor), &verifier).unwrap();
+            verify_store_directory(&sdir, &genesis_anchor, Some(&tip_anchor), &verifier, None)
+                .unwrap();
         assert_eq!(store_report.journal_len, 5);
         assert_eq!(store_report.tip_frame_digest, tip_anchor);
         assert_eq!(store_report.verified_active_packs, 1);
@@ -554,6 +556,7 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
             &genesis_anchor,
             Some(&tip_anchor),
             &verifier,
+            None,
         )
         .unwrap();
         assert_eq!(report.manifest_signer, "usr_alice");
@@ -570,6 +573,7 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
                 &bad_anchor,
                 Some(&tip_anchor),
                 &verifier,
+                None,
             ),
             Err(CoreError::InvalidFrame(_))
         ));
@@ -623,9 +627,16 @@ fn rust_replays_reference_16_frame_store_and_4_bundles() {
     let genesis_anchor = extract_hex("\"genesis_frame_0_digest\": ");
 
     // 1. Verify the entire raw on-disk store directory (`store/journal/0..15.cbor` + `store/packs/`).
-    let store_report =
-        verify_store_directory(&export_dir.join("store"), &genesis_anchor, None, &verifier)
-            .unwrap_or_else(|e| panic!("failed verifying exported raw store: {e}"));
+    let zstd_codec = SystemZstdCodec::discover().expect("zstd CLI required for compressed packs");
+    let codec_ref: Option<&dyn ZstdCodec> = Some(&zstd_codec);
+    let store_report = verify_store_directory(
+        &export_dir.join("store"),
+        &genesis_anchor,
+        None,
+        &verifier,
+        codec_ref,
+    )
+    .unwrap_or_else(|e| panic!("failed verifying exported raw store: {e}"));
     let store_state = &store_report.state;
     assert_eq!(store_report.journal_len, 16);
     assert_eq!(store_report.verified_active_packs, 10);
@@ -661,6 +672,7 @@ fn rust_replays_reference_16_frame_store_and_4_bundles() {
             &genesis_anchor,
             Some(&tip),
             &verifier,
+            codec_ref,
         )
         .unwrap_or_else(|e| panic!("failed streaming verification of {fname}: {e}"));
         assert_eq!(report.manifest_signer, "usr_alice", "{fname}");
