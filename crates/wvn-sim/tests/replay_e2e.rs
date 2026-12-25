@@ -273,36 +273,147 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
         )]),
     ])];
 
-    // Build one real DataPack (> 64 KiB payload to exercise multi-chunk streaming Blake3Hasher!)
+    // Build real closed DataPack (> 64 KiB payload to exercise multi-chunk streaming Blake3Hasher)
+    // + TreePack carrying Tree, IntentRecord, and RevisionHeader for full Pass 2 verification!
     let acme_seg = SegmentId::parse("acme").unwrap();
-    let ulid_p1 = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 1).unwrap();
+    let ulid_dp = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 1).unwrap();
+    let ulid_tp = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 2).unwrap();
     let blob_body = vec![0x5Au8; 100_000];
     let blob_id = digest_bytes(B3, &blob_body);
-    let (pack_bytes, pack_footer, pack_key, widx_dig) = build_raw_pack(
+    let prose_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Bytes(vec![0x22u8; 32]),
+        CborValue::Text("Replay E2E closed revision".into()),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+    ]))
+    .unwrap();
+    let prose_id = digest_bytes(B3, &prose_cbor);
+    let (dp_bytes, dp_footer, dp_key, dp_widx) = build_raw_pack(
         &acme_seg,
         PackKind::DataPack,
         B3,
-        &ulid_p1,
-        &[(blob_id.clone(), MemberKind::WholeBlob, &blob_body)],
+        &ulid_dp,
+        &[
+            (blob_id.clone(), MemberKind::WholeBlob, &blob_body),
+            (prose_id.clone(), MemberKind::WholeBlob, &prose_cbor),
+        ],
     )
     .unwrap();
-    let pack_meta = CatalogedPackMeta {
-        physical_key: pack_key.clone(),
-        repo_id: acme_seg,
-        pack_digest: Digest::new(B3, pack_footer.pack_blake3_32.to_vec()).unwrap(),
-        widx_digest: widx_dig,
+    let dp_meta = CatalogedPackMeta {
+        physical_key: dp_key.clone(),
+        repo_id: acme_seg.clone(),
+        pack_digest: Digest::new(B3, dp_footer.pack_blake3_32.to_vec()).unwrap(),
+        widx_digest: dp_widx,
         pack_kind: PackKind::DataPack,
         hash_alg: B3,
-        pack_size_bytes: pack_bytes.len() as u64,
-        entry_count: pack_footer.entry_count,
-        index_offset: pack_footer.index_offset,
-        index_len: pack_footer.index_len,
+        pack_size_bytes: dp_bytes.len() as u64,
+        entry_count: dp_footer.entry_count,
+        index_offset: dp_footer.index_offset,
+        index_len: dp_footer.index_len,
     };
 
-    // Frame 3: PublishRevision in acme attaching pack_meta + IssueSequence in payroll
-    let rev1 = domain_digest(B3, domains::REV, b"rev1");
-    let tree1 = domain_digest(B3, domains::TREE, b"tree1");
-    let intent1 = domain_digest(B3, domains::INTENT, b"intent1");
+    let tree_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Bool(false),
+        CborValue::Bool(false),
+        CborValue::Array(vec![CborValue::Array(vec![
+            CborValue::Text("payload.bin".into()),
+            CborValue::Array(vec![
+                CborValue::Uint(0),
+                CborValue::Array(vec![
+                    blob_id.to_cbor(),
+                    blob_id.to_cbor(),
+                    CborValue::Bool(false),
+                    CborValue::Bool(false),
+                    CborValue::Uint(blob_body.len() as u64),
+                ]),
+            ]),
+        ])]),
+    ]))
+    .unwrap();
+    let tree1 = domain_digest(B3, domains::TREE, &tree_cbor);
+    let intent_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        prose_id.to_cbor(),
+        CborValue::Array(vec![]),
+        CborValue::Null,
+    ]))
+    .unwrap();
+    let intent1 = domain_digest(B3, domains::INTENT, &intent_cbor);
+    let rev_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Text("acme".into()),
+        CborValue::Text("chg_1".into()),
+        CborValue::Null,
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![
+            CborValue::Uint(0),
+            CborValue::Map(vec![(
+                CborValue::Text("payload.bin".into()),
+                CborValue::Array(vec![
+                    CborValue::Uint(0),
+                    CborValue::Array(vec![
+                        blob_id.to_cbor(),
+                        blob_id.to_cbor(),
+                        CborValue::Bool(false),
+                        CborValue::Bool(false),
+                        CborValue::Uint(blob_body.len() as u64),
+                        CborValue::Null,
+                        CborValue::Null,
+                    ]),
+                ]),
+            )]),
+        ]),
+        tree1.to_cbor(),
+        intent1.to_cbor(),
+        CborValue::Bool(false),
+        CborValue::Uint(1),
+        CborValue::Null,
+        CborValue::Array(vec![
+            CborValue::Text("usr_bob".into()),
+            CborValue::Uint(0),
+            CborValue::Text("usr_bob".into()),
+            CborValue::Null,
+            CborValue::Null,
+            CborValue::Text("thr_e2e_1".into()),
+            CborValue::Null,
+            CborValue::Null,
+        ]),
+        CborValue::Uint(1_030),
+    ]))
+    .unwrap();
+    let rev1 = domain_digest(B3, domains::REV, &rev_cbor);
+    let (tp_bytes, tp_footer, tp_key, tp_widx) = build_raw_pack(
+        &acme_seg,
+        PackKind::TreePack,
+        B3,
+        &ulid_tp,
+        &[
+            (tree1.clone(), MemberKind::Tree, &tree_cbor),
+            (intent1.clone(), MemberKind::IntentRecord, &intent_cbor),
+            (rev1.clone(), MemberKind::RevisionHeader, &rev_cbor),
+        ],
+    )
+    .unwrap();
+    let tp_meta = CatalogedPackMeta {
+        physical_key: tp_key.clone(),
+        repo_id: acme_seg,
+        pack_digest: Digest::new(B3, tp_footer.pack_blake3_32.to_vec()).unwrap(),
+        widx_digest: tp_widx,
+        pack_kind: PackKind::TreePack,
+        hash_alg: B3,
+        pack_size_bytes: tp_bytes.len() as u64,
+        entry_count: tp_footer.entry_count,
+        index_offset: tp_footer.index_offset,
+        index_len: tp_footer.index_len,
+    };
+
+    let mut acme_packs = vec![(dp_meta.clone(), dp_bytes), (tp_meta.clone(), tp_bytes)];
+    acme_packs.sort_by(|a, b| a.0.physical_key.cmp(&b.0.physical_key));
+
+    // Frame 3: PublishRevision in acme attaching dp_meta + tp_meta + IssueSequence in payroll
     let mut pub_body = vec![
         CborValue::Text("chg_1".into()),
         rev1.to_cbor(),
@@ -311,7 +422,7 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
         CborValue::Array(vec![]),
         CborValue::Array(vec![rev1.to_cbor()]),
         CborValue::Uint(1),
-        CborValue::Array(vec![pack_meta.to_cbor()]),
+        CborValue::Array(vec![dp_meta.to_cbor(), tp_meta.to_cbor()]),
         CborValue::Text("usr_bob".into()),
         CborValue::Text("usr_bob".into()),
         CborValue::Text("idem_pub_1".into()),
@@ -437,7 +548,13 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
         replay.epoch_owner.get(&2).map(String::as_str),
         Some("node_standby")
     );
-    assert_eq!(replay.active_pack_metas(None), vec![pack_meta.clone()]);
+    assert_eq!(
+        replay.active_pack_metas(None),
+        acme_packs
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         replay
             .sequences
@@ -463,22 +580,25 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
         for (ord, (raw, _)) in on_disk_frames.iter().enumerate() {
             std::fs::write(sdir.join(format!("journal/{ord}.cbor")), raw).unwrap();
         }
-        let dest_pack = if nibble_layout {
-            let (hi, lo) = encode_local_nibble_segment(&SegmentId::parse("acme").unwrap());
-            let file_name = pack_key.rsplit('/').next().unwrap();
-            sdir.join(format!("packs/{hi}/{lo}/data/{file_name}"))
-        } else {
-            sdir.join(&pack_key)
-        };
-        std::fs::create_dir_all(dest_pack.parent().unwrap()).unwrap();
-        std::fs::write(&dest_pack, &pack_bytes).unwrap();
+        for (pm, pb) in &acme_packs {
+            let dest_pack = if nibble_layout {
+                let (hi, lo) = encode_local_nibble_segment(&SegmentId::parse("acme").unwrap());
+                let file_name = pm.physical_key.rsplit('/').next().unwrap();
+                let sub = pm.pack_kind.subdir();
+                sdir.join(format!("packs/{hi}/{lo}/{sub}/{file_name}"))
+            } else {
+                sdir.join(&pm.physical_key)
+            };
+            std::fs::create_dir_all(dest_pack.parent().unwrap()).unwrap();
+            std::fs::write(&dest_pack, pb).unwrap();
+        }
 
         let store_report =
             verify_store_directory(&sdir, &genesis_anchor, Some(&tip_anchor), &verifier, None)
                 .unwrap();
         assert_eq!(store_report.journal_len, 5);
         assert_eq!(store_report.tip_frame_digest, tip_anchor);
-        assert_eq!(store_report.verified_active_packs, 1);
+        assert_eq!(store_report.verified_active_packs, 2);
         assert_eq!(store_report.verified_unreferenced_packs, 0);
         let _ = std::fs::remove_dir_all(&sdir);
     }
@@ -486,8 +606,8 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
 
     // Build and stream-verify full, acme-filtered, and payroll-filtered WVNBNDL1 bundles!
     for (filter_repo, expected_packs) in [
-        (None, vec![(pack_meta.clone(), pack_bytes.clone())]),
-        (Some("acme"), vec![(pack_meta.clone(), pack_bytes.clone())]),
+        (None, acme_packs.clone()),
+        (Some("acme"), acme_packs.clone()),
         (Some("payroll"), vec![]),
     ] {
         let mut proj_frames = Vec::new();

@@ -71,7 +71,8 @@ impl<'a> HistoricalPackStore<'a> {
         codec: Option<&'a dyn ZstdCodec>,
     ) -> Result<Self> {
         let mut packs: BTreeMap<String, IndexedPack> = BTreeMap::new();
-        let mut surviving_locator: BTreeMap<(String, Vec<u8>, MemberKind), String> = BTreeMap::new();
+        let mut surviving_locator: BTreeMap<(String, Vec<u8>, MemberKind), String> =
+            BTreeMap::new();
         let mut dicts_by_repo: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
 
         // Pass A: stream-verify footer + BLAKE3-256 + `.widx` for every active pack, reject any
@@ -142,14 +143,14 @@ impl<'a> HistoricalPackStore<'a> {
         for (pkey, ipack) in &packs {
             let empty_dicts = BTreeMap::new();
             let dicts = dicts_by_repo.get(&ipack.repo_id).unwrap_or(&empty_dicts);
-            let mut file = File::open(&ipack.path).map_err(|e| {
-                CoreError::InvalidPack(format!("reopen pack {pkey:?} failed: {e}"))
-            })?;
+            let mut file = File::open(&ipack.path)
+                .map_err(|e| CoreError::InvalidPack(format!("reopen pack {pkey:?} failed: {e}")))?;
             for entry in ipack.entries.values() {
                 if entry.kind == MemberKind::RawDict0 {
                     continue;
                 }
-                let body = read_verified_member_seek(&mut file, &ipack.footer, entry, codec, dicts)?;
+                let body =
+                    read_verified_member_seek(&mut file, &ipack.footer, entry, codec, dicts)?;
                 if ipack.footer.pack_kind == PackKind::TreePack
                     && entry.kind == MemberKind::RetiredWidx
                 {
@@ -215,17 +216,19 @@ impl<'a> HistoricalPackStore<'a> {
     }
 
     fn read_from_pack(&self, pkey: &str, member_id: &[u8], kind: MemberKind) -> Result<Vec<u8>> {
-        let ipack = self.packs.get(pkey).ok_or_else(|| {
-            CoreError::InvalidPack(format!("indexed pack {pkey:?} disappeared"))
-        })?;
+        let ipack = self
+            .packs
+            .get(pkey)
+            .ok_or_else(|| CoreError::InvalidPack(format!("indexed pack {pkey:?} disappeared")))?;
         let entry = ipack
             .entries
             .get(&(member_id.to_vec(), kind))
-            .ok_or_else(|| {
-                CoreError::InvalidPack(format!("member missing from pack {pkey:?}"))
-            })?;
+            .ok_or_else(|| CoreError::InvalidPack(format!("member missing from pack {pkey:?}")))?;
         let empty_dicts = BTreeMap::new();
-        let dicts = self.dicts_by_repo.get(&ipack.repo_id).unwrap_or(&empty_dicts);
+        let dicts = self
+            .dicts_by_repo
+            .get(&ipack.repo_id)
+            .unwrap_or(&empty_dicts);
         let mut file = File::open(&ipack.path).map_err(|e| {
             CoreError::InvalidPack(format!("open pack {:?} failed: {e}", ipack.path))
         })?;
@@ -300,7 +303,10 @@ impl MemberStore for HistoricalPackStore<'_> {
 
         // 3. Otherwise it may be absent ONLY if it is a redactable DataPack kind erased by
         //    `RedactContent` strictly after `ordinal` (or `allow_already_redacted`).
-        if let Some(&r_ord) = self.redacted_at.get(&(repo_id.to_owned(), member_id.to_vec())) {
+        if let Some(&r_ord) = self
+            .redacted_at
+            .get(&(repo_id.to_owned(), member_id.to_vec()))
+        {
             if r_ord > ordinal || allow_already_redacted {
                 if !is_redactable_kind(kind) {
                     return Err(CoreError::InvalidPack(format!(
@@ -351,11 +357,7 @@ impl MemberStore for HistoricalPackStore<'_> {
             .copied()
     }
 
-    fn pack_member_set(
-        &self,
-        repo_id: &str,
-        physical_key: &str,
-    ) -> Result<Option<PackMemberSet>> {
+    fn pack_member_set(&self, repo_id: &str, physical_key: &str) -> Result<Option<PackMemberSet>> {
         if let Some(ipack) = self.packs.get(physical_key) {
             if ipack.repo_id == repo_id {
                 return Ok(Some(ipack.entries.keys().cloned().collect()));

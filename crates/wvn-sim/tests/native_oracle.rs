@@ -12,6 +12,7 @@ use std::path::Path;
 use std::process::Command;
 
 use wvn_cas::{ChunkManifest, MemberKind, PackKind, parse_pack_frame_envelope};
+use wvn_core::bounds::{MAX_AUTONOMOUS_CLOCK_STEP_MS, MAX_JOURNAL_CLOCK_MS, WRITER_READ_LEASE_MS};
 use wvn_core::{
     BoundedSqlInt, CborValue as V, Digest, FixedUlid, HashAlg, PositiveSqlInt, Signature,
     VerifyingKey, cbor_decode, clean_auto_restack_3way, clean_auto_restack_3way_budgeted,
@@ -19,7 +20,7 @@ use wvn_core::{
 };
 use wvn_kernel::{
     CoLandGroupSpec, ReadFreshness, ReadLeaseState, coland_group_commit_preimage,
-    coland_member_tag_preimage,
+    coland_member_tag_preimage, content::seg_glob_match, path_rule_prefix,
 };
 use wvn_sim::{OracleClient, OracleReply};
 
@@ -131,6 +132,81 @@ fn rust_decision(op: u64, fields: &[V]) -> V {
                     )
                     .is_ok();
             V::Array(vec![V::Bool(eligible), V::Bool(current)])
+        }
+        (
+            208,
+            [
+                V::Uint(a),
+                V::Uint(b),
+                V::Uint(old_ep),
+                V::Uint(prior_clk),
+                V::Uint(new_ep),
+                V::Uint(now),
+            ],
+        ) => {
+            let sum = BoundedSqlInt::new(*a)
+                .and_then(|ba| ba.checked_add(*b))
+                .map_or(V::Null, |v| V::Uint(v.get()));
+            let succ = BoundedSqlInt::new(*a)
+                .and_then(BoundedSqlInt::checked_succ)
+                .map_or(V::Null, |v| V::Uint(v.get()));
+            let clock_ok = *now <= MAX_JOURNAL_CLOCK_MS;
+            let takeover_ok = PositiveSqlInt::new(*old_ep).is_ok()
+                && PositiveSqlInt::new(*new_ep).is_ok()
+                && *new_ep == old_ep.saturating_add(1)
+                && *prior_clk <= MAX_JOURNAL_CLOCK_MS
+                && clock_ok
+                && *now >= prior_clk.saturating_add(WRITER_READ_LEASE_MS)
+                && *now <= prior_clk.saturating_add(MAX_AUTONOMOUS_CLOCK_STEP_MS);
+            V::Array(vec![sum, succ, V::Bool(clock_ok), V::Bool(takeover_ok)])
+        }
+        (218, [V::Bool(whole), V::Array(raw_rules), V::Array(raw_segs)]) => {
+            if *whole {
+                return V::Bool(true);
+            }
+            let path = raw_segs
+                .iter()
+                .map(|s| std::str::from_utf8(s.as_bytes().unwrap()).unwrap())
+                .collect::<Vec<_>>()
+                .join("/");
+            let mut hit = false;
+            for r in raw_rules {
+                let rs = std::str::from_utf8(r.as_bytes().unwrap()).unwrap();
+                let (neg, pat) = match rs.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, rs),
+                };
+                if seg_glob_match(pat, &path) {
+                    hit = !neg;
+                }
+            }
+            V::Bool(hit)
+        }
+        (
+            229,
+            [
+                V::Array(raw_allows),
+                V::Array(raw_denies),
+                V::Array(raw_paths),
+            ],
+        ) => {
+            fn parse_rules(xs: &[V]) -> Vec<Option<&str>> {
+                xs.iter()
+                    .map(|v| match v {
+                        V::Null => None,
+                        V::Bytes(b) => Some(std::str::from_utf8(b).unwrap()),
+                        _ => panic!("unexpected Op 229 rule"),
+                    })
+                    .collect()
+            }
+            let allows = parse_rules(raw_allows);
+            let denies = parse_rules(raw_denies);
+            let ok = raw_paths.iter().all(|p| {
+                let ps = std::str::from_utf8(p.as_bytes().unwrap()).unwrap();
+                allows.iter().any(|&a| path_rule_prefix(a, Some(ps)))
+                    && !denies.iter().any(|&d| path_rule_prefix(d, Some(ps)))
+            });
+            V::Bool(ok)
         }
         (
             211,
@@ -260,9 +336,12 @@ fn rust_matches_native_oracle() {
         BTreeMap::from([
             (203, 47),
             (207, 336),
+            (208, 160),
             (211, 144),
             (213, 8),
             (215, 4),
+            (218, 722),
+            (229, 112),
             (353, 847),
             (354, 3651),
             (374, 5006),

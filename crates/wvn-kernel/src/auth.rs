@@ -114,7 +114,9 @@ pub const fn operation_permission(op: OperationKind) -> (CapabilityVerb, &'stati
         OperationKind::ApproveRevision => (CapabilityVerb::Approve, ROLE_PERMS_APPROVE_LOG),
         OperationKind::QualifyScope => (CapabilityVerb::Land, ROLE_PERMS_QUALIFY),
         OperationKind::QueueTransition => (CapabilityVerb::QueueManage, ROLE_PERMS_QUEUE),
-        OperationKind::CommitLanding { is_revert: false } => (CapabilityVerb::Land, ROLE_PERMS_LAND),
+        OperationKind::CommitLanding { is_revert: false } => {
+            (CapabilityVerb::Land, ROLE_PERMS_LAND)
+        }
         OperationKind::CommitLanding { is_revert: true } => {
             (CapabilityVerb::Revert, ROLE_PERMS_LAND)
         }

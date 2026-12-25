@@ -18,6 +18,167 @@ use wvn_sim::{OpenSslPqcKeypair, OpenSslPqcVerifier};
 
 const B3: HashAlg = HashAlg::Blake3_256;
 
+#[allow(clippy::too_many_arguments)]
+fn build_closed_single_file_packs(
+    repo: &SegmentId,
+    chg: &str,
+    filename: &str,
+    blob_body: &[u8],
+    actor: &str,
+    sponsor: &str,
+    thread: &str,
+    created_at_ms: u64,
+    data_ulid: &FixedUlid,
+    tree_ulid: &FixedUlid,
+) -> (
+    Digest,
+    Digest,
+    Digest,
+    CatalogedPackMeta,
+    Vec<u8>,
+    CatalogedPackMeta,
+    Vec<u8>,
+) {
+    let blob_id = digest_bytes(B3, blob_body);
+    let prose_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Bytes(vec![0x11u8; 32]),
+        CborValue::Text("CLI closed revision goal".into()),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+    ]))
+    .unwrap();
+    let prose_id = digest_bytes(B3, &prose_cbor);
+
+    let (dp_bytes, dp_footer, dp_key, dp_widx) = build_raw_pack(
+        repo,
+        PackKind::DataPack,
+        B3,
+        data_ulid,
+        &[
+            (blob_id.clone(), MemberKind::WholeBlob, blob_body),
+            (prose_id.clone(), MemberKind::WholeBlob, &prose_cbor),
+        ],
+    )
+    .unwrap();
+    let dp_meta = CatalogedPackMeta {
+        physical_key: dp_key,
+        repo_id: repo.clone(),
+        pack_digest: Digest::new(B3, dp_footer.pack_blake3_32.to_vec()).unwrap(),
+        widx_digest: dp_widx,
+        pack_kind: PackKind::DataPack,
+        hash_alg: B3,
+        pack_size_bytes: dp_bytes.len() as u64,
+        entry_count: dp_footer.entry_count,
+        index_offset: dp_footer.index_offset,
+        index_len: dp_footer.index_len,
+    };
+
+    let tree_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Bool(false),
+        CborValue::Bool(false),
+        CborValue::Array(vec![CborValue::Array(vec![
+            CborValue::Text(filename.into()),
+            CborValue::Array(vec![
+                CborValue::Uint(0),
+                CborValue::Array(vec![
+                    blob_id.to_cbor(),
+                    blob_id.to_cbor(),
+                    CborValue::Bool(false),
+                    CborValue::Bool(false),
+                    CborValue::Uint(blob_body.len() as u64),
+                ]),
+            ]),
+        ])]),
+    ]))
+    .unwrap();
+    let tree_id = domain_digest(B3, domains::TREE, &tree_cbor);
+
+    let intent_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        prose_id.to_cbor(),
+        CborValue::Array(vec![]),
+        CborValue::Null,
+    ]))
+    .unwrap();
+    let intent_id = domain_digest(B3, domains::INTENT, &intent_cbor);
+
+    let rev_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Text(repo.as_str().into()),
+        CborValue::Text(chg.into()),
+        CborValue::Null,
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![
+            CborValue::Uint(0),
+            CborValue::Map(vec![(
+                CborValue::Text(filename.into()),
+                CborValue::Array(vec![
+                    CborValue::Uint(0),
+                    CborValue::Array(vec![
+                        blob_id.to_cbor(),
+                        blob_id.to_cbor(),
+                        CborValue::Bool(false),
+                        CborValue::Bool(false),
+                        CborValue::Uint(blob_body.len() as u64),
+                        CborValue::Null,
+                        CborValue::Null,
+                    ]),
+                ]),
+            )]),
+        ]),
+        tree_id.to_cbor(),
+        intent_id.to_cbor(),
+        CborValue::Bool(false),
+        CborValue::Uint(1),
+        CborValue::Null,
+        CborValue::Array(vec![
+            CborValue::Text(actor.into()),
+            CborValue::Uint(0),
+            CborValue::Text(sponsor.into()),
+            CborValue::Null,
+            CborValue::Null,
+            CborValue::Text(thread.into()),
+            CborValue::Null,
+            CborValue::Null,
+        ]),
+        CborValue::Uint(created_at_ms),
+    ]))
+    .unwrap();
+    let rev_id = domain_digest(B3, domains::REV, &rev_cbor);
+
+    let (tp_bytes, tp_footer, tp_key, tp_widx) = build_raw_pack(
+        repo,
+        PackKind::TreePack,
+        B3,
+        tree_ulid,
+        &[
+            (tree_id.clone(), MemberKind::Tree, &tree_cbor),
+            (intent_id.clone(), MemberKind::IntentRecord, &intent_cbor),
+            (rev_id.clone(), MemberKind::RevisionHeader, &rev_cbor),
+        ],
+    )
+    .unwrap();
+    let tp_meta = CatalogedPackMeta {
+        physical_key: tp_key,
+        repo_id: repo.clone(),
+        pack_digest: Digest::new(B3, tp_footer.pack_blake3_32.to_vec()).unwrap(),
+        widx_digest: tp_widx,
+        pack_kind: PackKind::TreePack,
+        hash_alg: B3,
+        pack_size_bytes: tp_bytes.len() as u64,
+        entry_count: tp_footer.entry_count,
+        index_offset: tp_footer.index_offset,
+        index_len: tp_footer.index_len,
+    };
+
+    (
+        rev_id, tree_id, intent_id, dp_meta, dp_bytes, tp_meta, tp_bytes,
+    )
+}
+
 #[test]
 fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
     let wvn_bin = env!("CARGO_BIN_EXE_wvn");
@@ -91,33 +252,22 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
     ])];
 
     let acme_seg = SegmentId::parse("acme").unwrap();
-    let ulid_p1 = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 1).unwrap();
-    let blob_body = b"cli-hello-world";
-    let blob_id = digest_bytes(B3, blob_body);
-    let (pack_bytes, pack_footer, pack_key, widx_dig) = build_raw_pack(
-        &acme_seg,
-        PackKind::DataPack,
-        B3,
-        &ulid_p1,
-        &[(blob_id, MemberKind::WholeBlob, blob_body)],
-    )
-    .unwrap();
-    let pack_meta = CatalogedPackMeta {
-        physical_key: pack_key.clone(),
-        repo_id: acme_seg,
-        pack_digest: Digest::new(B3, pack_footer.pack_blake3_32.to_vec()).unwrap(),
-        widx_digest: widx_dig,
-        pack_kind: PackKind::DataPack,
-        hash_alg: B3,
-        pack_size_bytes: pack_bytes.len() as u64,
-        entry_count: pack_footer.entry_count,
-        index_offset: pack_footer.index_offset,
-        index_len: pack_footer.index_len,
-    };
+    let ulid_dp = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 1).unwrap();
+    let ulid_tp = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 2).unwrap();
+    let (rev1, tree1, intent1, dp_meta, dp_bytes, tp_meta, tp_bytes) =
+        build_closed_single_file_packs(
+            &acme_seg,
+            "chg_cli",
+            "hello.txt",
+            b"cli-hello-world",
+            "usr_alice",
+            "usr_alice",
+            "thr_cli_1",
+            1_020,
+            &ulid_dp,
+            &ulid_tp,
+        );
 
-    let rev1 = domain_digest(B3, domains::REV, b"cli_rev1");
-    let tree1 = domain_digest(B3, domains::TREE, b"cli_tree1");
-    let intent1 = domain_digest(B3, domains::INTENT, b"cli_intent1");
     let mut pub_body = vec![
         CborValue::Text("chg_cli".into()),
         rev1.to_cbor(),
@@ -126,7 +276,7 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
         CborValue::Array(vec![]),
         CborValue::Array(vec![rev1.to_cbor()]),
         CborValue::Uint(1),
-        CborValue::Array(vec![pack_meta.to_cbor()]),
+        CborValue::Array(vec![dp_meta.to_cbor(), tp_meta.to_cbor()]),
         CborValue::Text("usr_alice".into()),
         CborValue::Text("usr_alice".into()),
         CborValue::Text("idem_cli_pub".into()),
@@ -162,8 +312,8 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
     let mut proj_frames = Vec::new();
     let mut prev: Option<Digest> = None;
     for (ord, (clk, ents)) in [
-        (1_000u64, f0_entries),
-        (1_010, f1_entries),
+        (1_000u64, f0_entries.clone()),
+        (1_010, f1_entries.clone()),
         (1_020, f2_entries),
     ]
     .into_iter()
@@ -222,11 +372,15 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
     for (ord, (raw, _)) in raw_frames.iter().enumerate() {
         std::fs::write(store_dir.join(format!("journal/{ord}.cbor")), raw).unwrap();
     }
-    let pack_path = store_dir.join(&pack_key);
-    std::fs::create_dir_all(pack_path.parent().unwrap()).unwrap();
-    std::fs::write(&pack_path, &pack_bytes).unwrap();
+    let mut sorted_packs = vec![(dp_meta.clone(), dp_bytes), (tp_meta.clone(), tp_bytes)];
+    sorted_packs.sort_by(|a, b| a.0.physical_key.cmp(&b.0.physical_key));
+    for (meta, bytes) in &sorted_packs {
+        let pack_path = store_dir.join(&meta.physical_key);
+        std::fs::create_dir_all(pack_path.parent().unwrap()).unwrap();
+        std::fs::write(&pack_path, bytes).unwrap();
+    }
 
-    // 1. CLI verify-store succeeds and emits JSON report.
+    // 1. CLI verify-store succeeds with full Pass 2 semantic verification and emits JSON report.
     let out_store = Command::new(wvn_bin)
         .args([
             "verify-store",
@@ -247,10 +401,11 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
     let stdout_store = String::from_utf8_lossy(&out_store.stdout);
     assert!(stdout_store.contains("\"ok\":true"));
     assert!(stdout_store.contains("\"journal_len\":3"));
-    assert!(stdout_store.contains("\"verified_active_packs\":1"));
+    assert!(stdout_store.contains("\"verified_active_packs\":2"));
 
     // 2. Build a WVNBNDL1 bundle and verify via CLI verify-bundle.
-    let pages = partition_bundle_meta_pages(&[pack_meta.to_cbor()], &[], &[], B3).unwrap();
+    let pack_cbors: Vec<CborValue> = sorted_packs.iter().map(|(m, _)| m.to_cbor()).collect();
+    let pages = partition_bundle_meta_pages(&pack_cbors, &[], &[], B3).unwrap();
     let bid = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 55).unwrap();
     let man_cbor = cbor_encode(&CborValue::Array(vec![
         CborValue::Uint(1),
@@ -259,7 +414,7 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
         CborValue::Uint(1_020),
         CborValue::Uint(3),
         tip.to_cbor(),
-        CborValue::Uint(1),
+        CborValue::Uint(sorted_packs.len() as u64),
         CborValue::Uint(0),
         CborValue::Uint(0),
         CborValue::Array(vec![pages[0].1.to_cbor()]),
@@ -282,10 +437,12 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
         bundle.extend_from_slice(&(pf.len() as u32).to_be_bytes());
         bundle.extend_from_slice(pf);
     }
-    bundle.extend_from_slice(&(pack_key.len() as u32).to_be_bytes());
-    bundle.extend_from_slice(pack_key.as_bytes());
-    bundle.extend_from_slice(&(pack_bytes.len() as u64).to_be_bytes());
-    bundle.extend_from_slice(&pack_bytes);
+    for (meta, bytes) in &sorted_packs {
+        bundle.extend_from_slice(&(meta.physical_key.len() as u32).to_be_bytes());
+        bundle.extend_from_slice(meta.physical_key.as_bytes());
+        bundle.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        bundle.extend_from_slice(bytes);
+    }
 
     let bundle_path = tmp.join("test.wvnbndl");
     std::fs::write(&bundle_path, &bundle).unwrap();
@@ -310,7 +467,7 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
     let stdout_bundle = String::from_utf8_lossy(&out_bundle.stdout);
     assert!(stdout_bundle.contains("\"ok\":true"));
     assert!(stdout_bundle.contains("\"manifest_signer\":\"usr_alice\""));
-    assert!(stdout_bundle.contains("\"verified_packs\":1"));
+    assert!(stdout_bundle.contains("\"verified_packs\":2"));
 
     // 3. Wrong expected tip fails closed with non-zero exit code.
     let bad_tip = "ff".repeat(32);
@@ -326,6 +483,110 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
         .output()
         .unwrap();
     assert!(!out_bad.status.success());
+
+    // 4. Negative PS-CORE-05 control: inventing a RevisionHeader/Tree/IntentRecord digest absent
+    //    from the attached DataPack MUST fail closed in Pass 2!
+    let fake_rev = domain_digest(B3, domains::REV, b"fabricated_rev_missing_from_packs");
+    let fake_tree = domain_digest(B3, domains::TREE, b"fabricated_tree_missing_from_packs");
+    let fake_intent = domain_digest(B3, domains::INTENT, b"fabricated_intent_missing_from_packs");
+    let mut bad_pub_body = vec![
+        CborValue::Text("chg_fake".into()),
+        fake_rev.to_cbor(),
+        fake_tree.to_cbor(),
+        fake_intent.to_cbor(),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![fake_rev.to_cbor()]),
+        CborValue::Uint(1),
+        CborValue::Array(vec![dp_meta.to_cbor()]),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("idem_cli_fake".into()),
+        CborValue::Null,
+        CborValue::Null,
+    ];
+    let bad_rh = compute_logged_request_hash(B3, Some("acme"), 10, &bad_pub_body).unwrap();
+    let bad_ca_pre = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Text("acme".into()),
+        CborValue::Uint(10),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("idem_cli_fake".into()),
+        bad_rh.to_cbor(),
+    ]))
+    .unwrap();
+    bad_pub_body[11] = bad_rh.to_cbor();
+    bad_pub_body[12] = CborValue::Array(vec![
+        CborValue::Uint(0),
+        CborValue::Array(vec![
+            alice.key_id().to_cbor(),
+            alice
+                .sign(domains::CALLER_AUTH, &bad_ca_pre)
+                .unwrap()
+                .to_cbor(),
+        ]),
+    ]);
+    let bad_f2_entries = vec![CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(10),
+        CborValue::Array(bad_pub_body),
+    ])];
+    let (_, _, bad_leaf) =
+        compute_disclosed_entry_commitments(B3, 2, 0, &bad_f2_entries[0], &seeds).unwrap();
+    let bad_hdr = FrameHeader {
+        ordinal: BoundedSqlInt::new(2).unwrap(),
+        prev_frame_digest: Some(raw_frames[1].1.clone()),
+        writer_epoch: PositiveSqlInt::ONE,
+        writer_node_id: SegmentId::parse("node_primary").unwrap(),
+        journal_clock_ms: BoundedSqlInt::new(1_020).unwrap(),
+        entry_count: 1,
+        entries_root: compute_entries_root(B3, &[bad_leaf]).unwrap(),
+    };
+    let bad_hdr_cbor = bad_hdr.encode_canonical().unwrap();
+    let bad_sig = node1.sign(domains::JFRAME_SIG, &bad_hdr_cbor).unwrap();
+    let bad_f2_raw = cbor_encode(&CborValue::Array(vec![
+        CborValue::Bytes(bad_hdr_cbor),
+        node1.key_id().to_cbor(),
+        bad_sig.to_cbor(),
+        CborValue::Array(bad_f2_entries),
+    ]))
+    .unwrap();
+
+    let bad_store_dir = tmp.join("bad_store");
+    std::fs::create_dir_all(bad_store_dir.join("journal")).unwrap();
+    std::fs::write(bad_store_dir.join("journal/0.cbor"), &raw_frames[0].0).unwrap();
+    std::fs::write(bad_store_dir.join("journal/1.cbor"), &raw_frames[1].0).unwrap();
+    std::fs::write(bad_store_dir.join("journal/2.cbor"), &bad_f2_raw).unwrap();
+    let bad_dp_path = bad_store_dir.join(&dp_meta.physical_key);
+    std::fs::create_dir_all(bad_dp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &bad_dp_path,
+        &sorted_packs
+            .iter()
+            .find(|(m, _)| m.physical_key == dp_meta.physical_key)
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+
+    let out_missing_closure = Command::new(wvn_bin)
+        .args([
+            "verify-store",
+            bad_store_dir.to_str().unwrap(),
+            "--trust-genesis",
+            &genesis_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_missing_closure.status.success(),
+        "verify-store must reject fabricated RevisionHeader absent from pack closure"
+    );
+    let err_txt = String::from_utf8_lossy(&out_missing_closure.stderr);
+    assert!(
+        err_txt.contains("RevisionHeader") || err_txt.contains("missing .widx closure"),
+        "unexpected error: {err_txt}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

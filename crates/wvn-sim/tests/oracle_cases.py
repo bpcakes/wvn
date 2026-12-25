@@ -7,7 +7,7 @@ import struct
 import sys
 
 from docs.vectors.verify_ring0_vectors import blake3_xof
-from formal.runner import core_vectors, restack_vectors
+from formal.runner import core_vectors, decision_vectors, restack_vectors
 from formal.runner.wire import encode
 
 
@@ -95,7 +95,15 @@ def cases():
             yield op, args, expected
 
     for op, args, expected in core_vectors.log_cases():
-        if op == 207:
+        if op in (207, 208):
+            yield op, args, expected
+
+    for op, args, expected in decision_vectors.scope_cases():
+        if op == 218:
+            yield op, args, expected
+
+    for op, args, expected in decision_vectors.grant_cases():
+        if op == 229:
             yield op, args, expected
 
     for op, args, expected in core_vectors.pack_cases():

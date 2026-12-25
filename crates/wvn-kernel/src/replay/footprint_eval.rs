@@ -167,7 +167,10 @@ fn add_all_receipt_scan_reads(state: &JournalReplayState, fp: &mut EntryFootprin
     fp.read(FootprintKey::RepoReceipt(repo.to_owned(), None));
     for ((r, rid), rec) in &state.receipts {
         if r == repo {
-            fp.read(FootprintKey::RepoReceipt(repo.to_owned(), Some(rid.clone())));
+            fp.read(FootprintKey::RepoReceipt(
+                repo.to_owned(),
+                Some(rid.clone()),
+            ));
             for k in runner_evidence_reads(repo, &rec.runner_id, &rec.runner_key_id) {
                 fp.read(k);
             }

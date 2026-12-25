@@ -101,19 +101,28 @@ impl ZstdCodec for SystemZstdCodec {
             .spawn()
             .map_err(|e| CoreError::InvalidPack(format!("spawn zstd failed: {e}")))?;
 
-        {
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| CoreError::InvalidPack("zstd stdin unavailable".into()))?;
-            stdin
-                .write_all(frame)
-                .map_err(|e| CoreError::InvalidPack(format!("write zstd stdin failed: {e}")))?;
-        }
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CoreError::InvalidPack("zstd stdin unavailable".into()))?;
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| CoreError::InvalidPack(format!("wait zstd failed: {e}")))?;
+        // Write `frame` on a scoped thread while draining stdout/stderr concurrently so large
+        // members (> 64 KiB OS pipe buffer) can never deadlock.
+        let (write_res, output_res) = std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                let res = stdin.write_all(frame);
+                drop(stdin);
+                res
+            });
+            let out = child.wait_with_output();
+            let wres = writer.join().unwrap_or_else(|_| {
+                Err(std::io::Error::other("zstd stdin writer thread panicked"))
+            });
+            (wres, out)
+        });
+        write_res.map_err(|e| CoreError::InvalidPack(format!("write zstd stdin failed: {e}")))?;
+        let output =
+            output_res.map_err(|e| CoreError::InvalidPack(format!("wait zstd failed: {e}")))?;
         if !output.status.success() {
             return Err(CoreError::InvalidPack(format!(
                 "zstd decompression failed: {}",

@@ -113,7 +113,8 @@ fn run() -> Result<(), String> {
             let verifier = OpenSslPqcVerifier::discover()
                 .map_err(|e| format!("OpenSSL PQC verifier unavailable: {e}"))?;
             let zstd_codec = SystemZstdCodec::discover().ok();
-            let codec_ref: Option<&dyn ZstdCodec> = zstd_codec.as_ref().map(|c| c as &dyn ZstdCodec);
+            let codec_ref: Option<&dyn ZstdCodec> =
+                zstd_codec.as_ref().map(|c| c as &dyn ZstdCodec);
             let file = File::open(&cfg.target)
                 .map_err(|e| format!("failed opening {:?}: {e}", cfg.target))?;
             let report = verify_portable_bundle_reader(
@@ -156,7 +157,8 @@ fn run() -> Result<(), String> {
             let verifier = OpenSslPqcVerifier::discover()
                 .map_err(|e| format!("OpenSSL PQC verifier unavailable: {e}"))?;
             let zstd_codec = SystemZstdCodec::discover().ok();
-            let codec_ref: Option<&dyn ZstdCodec> = zstd_codec.as_ref().map(|c| c as &dyn ZstdCodec);
+            let codec_ref: Option<&dyn ZstdCodec> =
+                zstd_codec.as_ref().map(|c| c as &dyn ZstdCodec);
             let report = verify_store_directory(
                 &cfg.target,
                 &cfg.genesis,

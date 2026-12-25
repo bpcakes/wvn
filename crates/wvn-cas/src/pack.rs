@@ -513,7 +513,9 @@ pub fn verify_rfc8878_single_frame_exact(zbytes: &[u8], expected_ulen: usize) ->
         pos = pos
             .checked_add(4)
             .filter(|&end| end <= zbytes.len())
-            .ok_or_else(|| CoreError::InvalidPack("truncated zstd 4-byte content checksum".into()))?;
+            .ok_or_else(|| {
+                CoreError::InvalidPack("truncated zstd 4-byte content checksum".into())
+            })?;
     }
     if pos != zbytes.len() {
         return Err(CoreError::InvalidPack(

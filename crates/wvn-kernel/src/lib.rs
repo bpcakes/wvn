@@ -2,10 +2,13 @@
 
 pub mod auth;
 pub mod content;
+pub mod evidence;
 pub mod footprint;
 pub mod frame;
 pub mod lease;
+pub mod policy;
 pub mod replay;
+pub mod toml10;
 pub mod trace;
 pub mod train;
 
@@ -33,8 +36,8 @@ pub use frame::{
 };
 pub use lease::{ReadFreshness, ReadLeaseState};
 pub use replay::{
-    JobAttemptRef, JournalReplayState, ReplayDispatchedJob, ReplayReceipt, ReplayRelease,
-    ReplayRevision, ReplaySettlement, ScopeQualKey,
+    ChangeAuthorSet, JobAttemptRef, JournalReplayState, ReplayDispatchedJob, ReplayReceipt,
+    ReplayRelease, ReplayRevision, ReplaySettlement, ScopeQualKey, ScopeQualRecord,
 };
 pub use trace::{KernelTraceEvent, TraceKind, machines};
 pub use train::{

@@ -21,16 +21,37 @@ use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{FixedUlid, RoleId, validate_segment_id};
 
 use crate::auth::{IdentityState, MAX_CMD_CBOR_BYTES, ROLE_PERMS_QUEUE};
-use crate::content::MemberStore;
+use crate::content::{FlatEntry, MemberStore};
 use crate::footprint::{FootprintKey, assert_frame_disjoint};
 use crate::frame::{
     BundleSlot, ClockChainState, FrameClockClass, FrameHeader, SignedJournalFrame,
     frame_digest_from_header_bytes, parse_log_entry_envelope, verify_projected_bundle_frame,
 };
-use crate::train::{CredentialStatus, MergeTrainState, RepoCommitLanding};
+use crate::train::{
+    CredentialStatus, MergeTrainState, RepoCommitLanding, retract_is_full_rollback,
+};
 
 use self::footprint_eval::derive_entry_footprint;
+use self::landing::StagedRetract;
 use self::undo::{UndoLog, UndoOp};
+
+/// Cumulative author-lineage metadata tracked per `(repo_id, change_id)` for self-approval
+/// prohibition and path-restricted delegated token ownership checks (`PS-MUT-PUB-01`, `PS-MUT-LAND-01`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeAuthorSet {
+    pub all_actors: BTreeSet<String>,
+    pub all_sponsors: BTreeSet<String>,
+    pub all_threads: BTreeSet<String>,
+    pub all_token_ids: BTreeSet<[u8; 16]>,
+    pub all_author_keys: BTreeSet<Digest>,
+}
+
+/// Active `QualifyScope` record binding the 3-cut runners and repository taint epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeQualRecord {
+    pub repo_taint_at_qual: u64,
+    pub signers: Vec<(Digest, String)>,
+}
 
 /// Ring 0 Revision metadata indexed during journal replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +62,8 @@ pub struct ReplayRevision {
     pub base_tree: Option<Digest>,
     pub parent_revisions: Vec<Digest>,
     pub tree_id: Digest,
+    pub flat_files: BTreeMap<String, FlatEntry>,
+    pub file_bytes: BTreeMap<String, Option<Vec<u8>>>,
     pub intent_id: Digest,
     pub description_blob: Option<Digest>,
     pub origin: u8,
@@ -119,6 +142,9 @@ pub struct ReplayRelease {
 /// `(job_kind, job_key, attempt_id)` reference for ExternalEffect attempt tracking.
 pub type JobAttemptRef = (u8, String, u64);
 
+/// `(repo_id, change_id, target_branch, canonical_signed_approval_cbor)` key for logged approvals.
+pub type ApprovalEnvelopeKey = (String, String, String, Vec<u8>);
+
 /// `(repo_id, check_id, check_spec_digest, platform, assurance)` scope qualification key.
 pub type ScopeQualKey = (String, String, Digest, String, u8);
 
@@ -156,7 +182,11 @@ pub struct JournalReplayState {
     pub settled_attempts: BTreeSet<(String, u8, String, u64)>,
     pub settlements: BTreeMap<(String, Digest), ReplaySettlement>,
     pub receipts: BTreeMap<(String, Digest), ReplayReceipt>,
-    pub scope_quals: BTreeMap<ScopeQualKey, u64>,
+    pub scope_quals: BTreeMap<ScopeQualKey, ScopeQualRecord>,
+    /// Cumulative author sets per `(repo_id, change_id)` across all non-autonomous revisions.
+    pub change_authors: BTreeMap<(String, String), ChangeAuthorSet>,
+    /// Logged `ApproveRevision` (`tag = 12`) canonical envelopes `(repo, chg, branch, cbor) -> (ord, clock_ms)`.
+    pub logged_approval_envelopes: BTreeMap<ApprovalEnvelopeKey, (u64, u64)>,
     pub releases: BTreeMap<(String, String), ReplayRelease>,
     pub sequences: BTreeMap<(String, String), u64>,
     pub irreversible_states: BTreeMap<(String, Option<String>, u8, String), Digest>,
@@ -650,6 +680,35 @@ impl JournalReplayState {
         }
 
         let mut staged_landings: BTreeMap<FixedUlid, Vec<RepoCommitLanding>> = BTreeMap::new();
+        let mut staged_retracts: BTreeMap<FixedUlid, Vec<StagedRetract>> = BTreeMap::new();
+        let mut frame_lg_repos: BTreeMap<FixedUlid, BTreeSet<String>> = BTreeMap::new();
+        let mut frame_landed_by_lg: BTreeMap<FixedUlid, BTreeMap<(String, String), CborValue>> =
+            BTreeMap::new();
+        for entry in disclosed_entries {
+            if let Ok((Some(sr), 17, body_v)) = parse_log_entry_envelope(entry) {
+                if let Ok(ba) = body_v.as_array() {
+                    if ba.len() == 7 {
+                        if let (Ok(lg), Ok(wa)) =
+                            (ba[0].as_text().and_then(FixedUlid::parse), ba[1].as_array())
+                        {
+                            if wa.len() == 12 {
+                                if let Ok(br) = wa[1].as_text() {
+                                    frame_landed_by_lg
+                                        .entry(lg)
+                                        .or_default()
+                                        .insert((sr.to_owned(), br.to_owned()), ba[1].clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let pre_pack_keys: BTreeMap<String, BTreeSet<String>> = self
+            .active_packs
+            .iter()
+            .map(|(r, m)| (r.clone(), m.keys().cloned().collect()))
+            .collect();
 
         for entry in disclosed_entries {
             let (scope_repo, tag, body_val) = parse_log_entry_envelope(entry)?;
@@ -660,12 +719,9 @@ impl JournalReplayState {
                     ));
                 }
                 1 => { /* already applied above */ }
-                2 => {
-                    self.apply_create_repo(undo, scope_repo, body_val, h_ep, h_clock, verifier)?
-                }
-                3 => self.apply_enroll_principal(
-                    undo, scope_repo, body_val, h_ep, h_clock, verifier,
-                )?,
+                2 => self.apply_create_repo(undo, scope_repo, body_val, h_ep, h_clock, verifier)?,
+                3 => self
+                    .apply_enroll_principal(undo, scope_repo, body_val, h_ep, h_clock, verifier)?,
                 4 => self.apply_rotate_key(undo, scope_repo, body_val, h_ep, h_clock, verifier)?,
                 5 => self.apply_enroll_issuer_or_node(
                     undo, scope_repo, body_val, h_ep, h_clock, verifier,
@@ -673,23 +729,47 @@ impl JournalReplayState {
                 6 => {
                     self.apply_enroll_runner(undo, scope_repo, body_val, h_ep, h_clock, verifier)?
                 }
-                7 => self.apply_set_access_grant(
-                    undo, scope_repo, body_val, h_ep, h_clock, verifier,
-                )?,
-                8 => self.apply_revoke_identity(
-                    undo, scope_repo, body_val, h_ep, h_clock, verifier,
-                )?,
+                7 => self
+                    .apply_set_access_grant(undo, scope_repo, body_val, h_ep, h_clock, verifier)?,
+                8 => {
+                    self.apply_revoke_identity(undo, scope_repo, body_val, h_ep, h_clock, verifier)?
+                }
                 9 => self.apply_publish_checkpoint(
                     undo, scope_repo, body_val, ord, h_ep, h_clock, verifier,
                 )?,
                 10 => self.apply_publish_revision(
-                    undo, scope_repo, body_val, ord, h_ep, h_clock, h_node, verifier, members,
+                    undo,
+                    scope_repo,
+                    body_val,
+                    ord,
+                    h_ep,
+                    h_clock,
+                    h_node,
+                    filter_repo,
+                    &pre_pack_keys,
+                    verifier,
+                    members,
                 )?,
                 11 => self.apply_change_lifecycle(
-                    undo, scope_repo, body_val, ord, h_clock, h_node, verifier,
+                    undo,
+                    scope_repo,
+                    body_val,
+                    ord,
+                    h_clock,
+                    h_node,
+                    filter_repo,
+                    verifier,
                 )?,
                 12 => self.apply_approve_revision(
-                    undo, scope_repo, body_val, ord, h_clock, verifier, members,
+                    undo,
+                    scope_repo,
+                    body_val,
+                    ord,
+                    h_clock,
+                    filter_repo,
+                    &pre_pack_keys,
+                    verifier,
+                    members,
                 )?,
                 13 => self.apply_dispatch_job(undo, scope_repo, body_val, ord, h_ep, h_clock)?,
                 14 => self.apply_record_settlement(
@@ -700,6 +780,7 @@ impl JournalReplayState {
                     h_ep,
                     h_clock,
                     filter_repo,
+                    &pre_pack_keys,
                     verifier,
                     members,
                 )?,
@@ -722,21 +803,35 @@ impl JournalReplayState {
                     h_clock,
                     h_node,
                     filter_repo,
+                    &pre_pack_keys,
                     verifier,
                     members,
                 )?,
                 17 => {
-                    let (lg_id, win) = self.validate_and_stage_commit_landing(
+                    let (lg_id, win, ret_opt) = self.validate_and_stage_commit_landing(
                         undo,
                         scope_repo,
                         body_val,
                         ord,
+                        h_ep,
                         h_clock,
                         h_node,
+                        withheld_count,
                         filter_repo,
+                        &pre_pack_keys,
+                        &frame_landed_by_lg,
                         verifier,
                         members,
                     )?;
+                    let rset = frame_lg_repos.entry(lg_id.clone()).or_default();
+                    if !rset.insert(win.repo_id.clone()) || rset.len() > 16 {
+                        return Err(CoreError::InvalidFrame(
+                            "duplicate repo_id or > 16 repos in one landing_group_id".into(),
+                        ));
+                    }
+                    if let Some(sr) = ret_opt {
+                        staged_retracts.entry(lg_id.clone()).or_default().push(sr);
+                    }
                     staged_landings.entry(lg_id).or_default().push(win);
                 }
                 18 => self.apply_release_lifecycle(
@@ -747,12 +842,12 @@ impl JournalReplayState {
                     h_clock,
                     h_node,
                     filter_repo,
+                    &pre_pack_keys,
                     verifier,
                     members,
                 )?,
-                19 => self.apply_sequence_event(
-                    undo, scope_repo, body_val, h_clock, h_node, verifier,
-                )?,
+                19 => self
+                    .apply_sequence_event(undo, scope_repo, body_val, h_clock, h_node, verifier)?,
                 20 => self.apply_redact_content(
                     undo,
                     scope_repo,
@@ -761,6 +856,7 @@ impl JournalReplayState {
                     h_ep,
                     h_clock,
                     filter_repo,
+                    &pre_pack_keys,
                     verifier,
                     members,
                 )?,
@@ -829,6 +925,48 @@ impl JournalReplayState {
                 }
                 self.train
                     .commit_landing_group(&windows, &creds, h_clock, withheld_count)?;
+                if let Some(retracts) = staged_retracts.remove(&lg_id) {
+                    for ret in retracts {
+                        let bkey = (ret.repo_id.clone(), ret.branch.clone());
+                        if let Some(landed) = self.train.landed_on_branch.get(&bkey) {
+                            for r in &ret.retracted_suffix {
+                                if landed.contains(r) {
+                                    undo.push(UndoOp::TrainLandedOnBranch(
+                                        bkey.clone(),
+                                        r.clone(),
+                                        true,
+                                    ));
+                                }
+                            }
+                        }
+                        let full_rb = retract_is_full_rollback(ret.shape1_ok, ret.shape3_ok);
+                        if let Some(dep_map) = self.train.dep_landed_on_branch.get(&bkey) {
+                            let suf_set: BTreeSet<&Digest> = ret.retracted_suffix.iter().collect();
+                            for (chg, revs) in dep_map {
+                                for r in revs {
+                                    if (full_rb && suf_set.contains(r))
+                                        || (!full_rb && r == &ret.revert_rev_id)
+                                    {
+                                        undo.push(UndoOp::TrainDepLandedOnBranch(
+                                            bkey.clone(),
+                                            chg.clone(),
+                                            r.clone(),
+                                            true,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        self.train.apply_retract_branch_sets(
+                            &ret.repo_id,
+                            &ret.branch,
+                            &ret.revert_rev_id,
+                            &ret.retracted_suffix,
+                            ret.shape1_ok,
+                            ret.shape3_ok,
+                        );
+                    }
+                }
                 undo.push(UndoOp::LandingGroupOrd(
                     lg_id.clone(),
                     self.seen_landing_group_ord.insert(lg_id, ord),

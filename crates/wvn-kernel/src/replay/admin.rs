@@ -158,7 +158,11 @@ impl JournalReplayState {
         Ok(())
     }
 
-    pub(super) fn record_presented_tokens(&mut self, undo: &mut UndoLog, auth: &VerifiedCallerAuth) {
+    pub(super) fn record_presented_tokens(
+        &mut self,
+        undo: &mut UndoLog,
+        auth: &VerifiedCallerAuth,
+    ) {
         if let VerifiedCallerAuth::DelegatedToken(tok) = auth {
             for (tid, bytes) in &tok.presented_tokens {
                 let prev = self
@@ -1195,9 +1199,7 @@ impl JournalReplayState {
                         rr.physical_key.clone(),
                         prev,
                     ));
-                    let prev_ord = self
-                        .retired_at_ordinal
-                        .insert(rr.physical_key.clone(), ord);
+                    let prev_ord = self.retired_at_ordinal.insert(rr.physical_key.clone(), ord);
                     undo.push(UndoOp::RetiredAtOrdinal(rr.physical_key.clone(), prev_ord));
                     self.retired_refs.push(rr);
                 }

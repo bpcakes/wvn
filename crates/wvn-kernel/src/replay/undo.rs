@@ -13,8 +13,8 @@ use crate::frame::ClockChainState;
 use crate::train::{ChangeRecord, QueueEntry};
 
 use super::{
-    JournalReplayState, ReplayDispatchedJob, ReplayReceipt, ReplayRelease, ReplayRevision,
-    ReplaySettlement, ScopeQualKey,
+    ChangeAuthorSet, JournalReplayState, ReplayDispatchedJob, ReplayReceipt, ReplayRelease,
+    ReplayRevision, ReplaySettlement, ScopeQualKey, ScopeQualRecord,
 };
 
 #[derive(Debug)]
@@ -49,8 +49,10 @@ pub(crate) enum UndoOp {
     Settlement((String, Digest), Option<ReplaySettlement>),
     Receipt((String, Digest), Option<ReplayReceipt>),
     EvidenceSigner((String, Digest), Option<(String, Digest)>),
-    ScopeQual(ScopeQualKey, Option<u64>),
+    ScopeQual(ScopeQualKey, Option<ScopeQualRecord>),
     ScopeQualFootprint(ScopeQualKey, Option<(FootprintKey, Vec<FootprintKey>)>),
+    ChangeAuthors((String, String), Option<ChangeAuthorSet>),
+    LoggedApprovalEnvelope((String, String, String, Vec<u8>), Option<(u64, u64)>),
     Release((String, String), Option<ReplayRelease>),
     Sequence((String, String), Option<u64>),
     IrreversibleState((String, Option<String>, u8, String), Option<Digest>),
@@ -117,8 +119,10 @@ impl UndoLog {
         }
         for (r, b, c) in &state.train.auto_enq_blocked {
             if r == repo && c == chg {
-                self.ops
-                    .push(UndoOp::TrainAutoEnqBlocked((r.clone(), b.clone(), c.clone()), true));
+                self.ops.push(UndoOp::TrainAutoEnqBlocked(
+                    (r.clone(), b.clone(), c.clone()),
+                    true,
+                ));
             }
         }
         for (r, b, c) in &state.train.constrained_auto_enq_blocked {
@@ -213,7 +217,11 @@ impl UndoLog {
                 UndoOp::TruncateRedactedLog(len) => state.redacted_log.truncate(len),
                 UndoOp::LiveRedacted(r, dig, existed) => {
                     if existed {
-                        state.live_redacted_by_repo.entry(r).or_default().insert(dig);
+                        state
+                            .live_redacted_by_repo
+                            .entry(r)
+                            .or_default()
+                            .insert(dig);
                     } else if let Some(s) = state.live_redacted_by_repo.get_mut(&r) {
                         s.remove(&dig);
                     }
@@ -230,7 +238,10 @@ impl UndoLog {
                 UndoOp::Revision(k, prev) => restore_map(&mut state.revisions, k, prev),
                 UndoOp::DispatchedJob(k, prev) => restore_map(&mut state.dispatched_jobs, k, prev),
                 UndoOp::ExternalOpAttemptsPop(r, ext) => {
-                    if let Some(v) = state.external_op_attempts.get_mut(&(r.clone(), ext.clone())) {
+                    if let Some(v) = state
+                        .external_op_attempts
+                        .get_mut(&(r.clone(), ext.clone()))
+                    {
                         v.pop();
                         if v.is_empty() {
                             state.external_op_attempts.remove(&(r, ext));
@@ -248,6 +259,10 @@ impl UndoLog {
                 UndoOp::ScopeQual(k, prev) => restore_map(&mut state.scope_quals, k, prev),
                 UndoOp::ScopeQualFootprint(k, prev) => {
                     restore_map(&mut state.scope_qual_footprints, k, prev);
+                }
+                UndoOp::ChangeAuthors(k, prev) => restore_map(&mut state.change_authors, k, prev),
+                UndoOp::LoggedApprovalEnvelope(k, prev) => {
+                    restore_map(&mut state.logged_approval_envelopes, k, prev);
                 }
                 UndoOp::Release(k, prev) => restore_map(&mut state.releases, k, prev),
                 UndoOp::Sequence(k, prev) => restore_map(&mut state.sequences, k, prev),

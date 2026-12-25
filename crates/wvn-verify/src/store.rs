@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use wvn_cas::{
-    ZstdCodec, decode_local_nibble_segment, verify_pack_seek_streaming,
-};
+use wvn_cas::{ZstdCodec, decode_local_nibble_segment, verify_pack_seek_streaming};
 use wvn_core::crypto::{Digest, PqcVerifier};
 use wvn_core::error::{CoreError, Result};
 use wvn_kernel::JournalReplayState;

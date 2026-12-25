@@ -37,10 +37,11 @@ struct SpoolDirGuard(PathBuf);
 impl SpoolDirGuard {
     fn create() -> Result<Self> {
         let seq = BUNDLE_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir()
-            .join(format!("wvn-bundle-verify-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .map_err(|e| CoreError::InvalidBundle(format!("create bundle spool dir failed: {e}")))?;
+        let dir =
+            std::env::temp_dir().join(format!("wvn-bundle-verify-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|e| {
+            CoreError::InvalidBundle(format!("create bundle spool dir failed: {e}"))
+        })?;
         Ok(Self(dir))
     }
 }
@@ -119,9 +120,10 @@ pub fn verify_portable_bundle_reader<R: Read>(
     let mut pass1 = JournalReplayState::new(Some(genesis_anchor.clone()));
     let mut frame_count = 0u64;
     {
-        let mut fw = BufWriter::new(File::create(&frames_spool_path).map_err(|e| {
-            CoreError::InvalidBundle(format!("create frame spool failed: {e}"))
-        })?);
+        let mut fw =
+            BufWriter::new(File::create(&frames_spool_path).map_err(|e| {
+                CoreError::InvalidBundle(format!("create frame spool failed: {e}"))
+            })?);
         while let Some(frame_raw) = stream.next_frame()? {
             pass1.apply_bundle_frame(&frame_raw, filter_repo.as_deref(), verifier)?;
             let flen = u32::try_from(frame_raw.len())
@@ -217,9 +219,10 @@ pub fn verify_portable_bundle_reader<R: Read>(
 
     // 7. Pass 2: full content-aware semantic replay over spooled frames against HistoricalPackStore.
     let mut pass2 = JournalReplayState::new(Some(genesis_anchor.clone()));
-    let mut fr = BufReader::new(File::open(&frames_spool_path).map_err(|e| {
-        CoreError::InvalidBundle(format!("reopen frame spool failed: {e}"))
-    })?);
+    let mut fr = BufReader::new(
+        File::open(&frames_spool_path)
+            .map_err(|e| CoreError::InvalidBundle(format!("reopen frame spool failed: {e}")))?,
+    );
     let mut len_buf = [0u8; 4];
     let mut frame_buf = Vec::new();
     for _ in 0..frame_count {
