@@ -3,7 +3,7 @@ version = "v0.34"
 rfc_sha256 = "b1b142e24a8b5965312dfbb8d76815b152afef8010f5dc72fd1baffbe9ac97b0"
 glossary_sha256 = "72b85b09bffaf16d17dc9a50c3d510a778ecbaf9573a600a5a320257e1f9cb04"
 protocol_sha256 = "287b33650583d7c0fd7b79576ff634289d98c4441c3929c40b96c7f2dbec1a1c"
-vectors_sha256 = "950f4fcacb0ac77576ca1de3763d7c2d42ad4f01137df22240c422f4c48493a8"
+vectors_sha256 = "932e197f3ff088d07561828871f790135ef58b4a7a061c4e4eb504744175aff5"
 
 [interfaces]
 primitives = "Assume the specified primitives and codecs compute their declared results. The model checks the exact bytes, key lifecycle, algorithm selection, signature context and bounds."

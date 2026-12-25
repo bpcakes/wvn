@@ -2,8 +2,6 @@
 //! including full Pass 2 `PublishRelease` and `PromoteOrFailRelease` verification via shared
 //! 11-condition `CheckSatisfied`.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use wvn_cas::MemberKind;
 use wvn_core::bounds::PositiveSqlInt;
 use wvn_core::cbor::{CborValue, decode as cbor_decode};
@@ -23,7 +21,7 @@ use crate::policy::{
 };
 
 use super::undo::{UndoLog, UndoOp};
-use super::{JournalReplayState, ReplayRelease};
+use super::{FramePackOverlay, JournalReplayState, ReplayRelease};
 
 impl JournalReplayState {
     #[allow(clippy::too_many_arguments)]
@@ -36,7 +34,7 @@ impl JournalReplayState {
         h_clock: u64,
         h_node: &str,
         filter_repo: Option<&str>,
-        pre_pack_keys: &BTreeMap<String, BTreeSet<String>>,
+        frame_packs: &FramePackOverlay,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
     ) -> Result<()> {
@@ -167,7 +165,7 @@ impl JournalReplayState {
 
                 if filter_repo.is_none_or(|f| f == repo) {
                     if let Some(store) = members {
-                        let vis_pks = pre_pack_keys.get(repo).cloned().unwrap_or_default();
+                        let vis_pks = self.pre_frame_pack_cut(repo, frame_packs, &[]);
                         let live_red = self.live_redacted_by_repo.get(repo);
                         let rev_r = self
                             .revisions
@@ -186,7 +184,6 @@ impl JournalReplayState {
                             repo,
                             repo_alg,
                             &rev_r.flat_files,
-                            &rev_r.file_bytes,
                             ord,
                             &vis_pks,
                             false,
@@ -320,11 +317,10 @@ impl JournalReplayState {
 
                 self.seen_release_ids.insert(rel_id.as_str().to_owned());
                 undo.push(UndoOp::SeenReleaseId(rel_id.as_str().to_owned(), false));
-                let init_status = if required_release_checks.is_empty() {
-                    1
-                } else {
-                    0
-                };
+                // PS-MUT-REL-01 & ReleaseHistory.lean (`noImplicit`, `empty`):
+                // PublishRelease ALWAYS enters `PendingChecks (0)`, even when
+                // `required_release_checks` is empty; an explicit `PromoteOrFailRelease(Verified, [])`
+                // transition is required to enter `Verified (1)`.
                 let rkey = (repo.to_owned(), rel_id.as_str().to_owned());
                 let prev = self.releases.insert(
                     rkey.clone(),
@@ -336,7 +332,7 @@ impl JournalReplayState {
                         policy_digest: pol_dig,
                         build_receipt_id: build_rid,
                         required_release_checks,
-                        status: init_status,
+                        status: 0,
                     },
                 );
                 undo.push(UndoOp::Release(rkey, prev));
@@ -379,7 +375,7 @@ impl JournalReplayState {
 
                 if filter_repo.is_none_or(|f| f == repo) {
                     if let Some(store) = members {
-                        let vis_pks = pre_pack_keys.get(repo).cloned().unwrap_or_default();
+                        let vis_pks = self.pre_frame_pack_cut(repo, frame_packs, &[]);
                         let live_red = self.live_redacted_by_repo.get(repo);
                         let pol_obj = if rel.policy_digest == bp_dig {
                             bootstrap_policy_obj()
@@ -580,9 +576,11 @@ impl JournalReplayState {
                                                 .into(),
                                         )
                                     })?;
-                            if st.terminal_kind != 1 {
+                            if st.terminal_kind != 1
+                                || !rel.required_release_checks.iter().any(|c| c == &st.job_key)
+                            {
                                 return Err(CoreError::InvalidFrame(
-                                    "PromoteOrFailRelease(FailedChecks) requires failing settlement"
+                                    "PromoteOrFailRelease(FailedChecks) requires failing settlement for a required release check"
                                         .into(),
                                 ));
                             }

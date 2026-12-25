@@ -16,17 +16,17 @@ use crate::auth::{
     verify_caller_auth,
 };
 use crate::content::{
-    FlatEntry, MemberStore, apply_file_changes, decode_file_change_set, resolve_member_checked,
-    resolve_whole_or_chunked_blob, seg_glob_match, validate_intent_prose,
-    validate_provenance_record, validate_salted_bytes_blob, validate_salted_text_blob,
-    verify_tree_closure,
+    FlatEntry, MemberStore, PackCut, apply_file_changes, decode_file_change_set,
+    resolve_flat_file_bytes, resolve_member_checked, resolve_whole_or_chunked_blob, seg_glob_match,
+    validate_intent_prose, validate_provenance_record, validate_salted_bytes_blob,
+    validate_salted_text_blob, verify_tree_closure,
 };
 use crate::evidence::{CheckEvalCtx, check_satisfied_11};
 use crate::policy::{cbor_text_map, effective_policy_from_tree};
 use crate::train::{ChangeRecord, ChangeStatus};
 
 use super::undo::{UndoLog, UndoOp};
-use super::{ChangeAuthorSet, JournalReplayState, ReplayRevision};
+use super::{ChangeAuthorSet, FramePackOverlay, JournalReplayState, ReplayRevision};
 
 impl JournalReplayState {
     #[allow(clippy::too_many_arguments)]
@@ -40,7 +40,7 @@ impl JournalReplayState {
         h_clock: u64,
         h_node: &str,
         filter_repo: Option<&str>,
-        pre_pack_keys: &BTreeMap<String, BTreeSet<String>>,
+        frame_packs: &mut FramePackOverlay,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
     ) -> Result<()> {
@@ -116,15 +116,21 @@ impl JournalReplayState {
         let rhash =
             self.check_idem_and_req_hash(undo, Some(repo), 10, body, actor, idem_k, &body[11])?;
 
-        // Build per-entry historical pack visibility cut: pre-frame active packs ∪ entry's added_packs.
-        let mut vis_pks = pre_pack_keys.get(repo).cloned().unwrap_or_default();
+        // Register entry's added packs in `frame_packs` so sibling entries stay isolated while
+        // this entry sees `pre_frame_active_packs ∪ own_added`.
+        let mut own_added = Vec::with_capacity(added.len());
         for pm in added {
-            self.register_added_pack(undo, repo, pm, h_ep)?;
-            if let Ok(arr) = pm.as_array() {
-                if let Some(pk) = arr.first().and_then(|v| v.as_text().ok()) {
-                    vis_pks.insert(pk.to_owned());
-                }
-            }
+            let reg = self.register_added_pack(
+                undo,
+                repo,
+                pm,
+                h_ep,
+                ord,
+                filter_repo,
+                frame_packs,
+                members,
+            )?;
+            own_added.push(reg.physical_key);
         }
 
         if filter_repo.is_some_and(|f| f != repo) {
@@ -159,9 +165,29 @@ impl JournalReplayState {
         // Full content-aware Pass 2 verification when `MemberStore` is provided.
         if let Some(store) = members {
             return self.apply_publish_revision_full(
-                undo, repo, repo_alg, &repo_seed, chg, rev_id, tree_id, intent_id, &exp_heads,
-                new_heads, new_st, actor, sponsor, idem_k, &rhash, &body[12], ord, h_clock, h_node,
-                &vis_pks, verifier, store,
+                undo,
+                repo,
+                repo_alg,
+                &repo_seed,
+                chg,
+                rev_id,
+                tree_id,
+                intent_id,
+                &exp_heads,
+                new_heads,
+                new_st,
+                actor,
+                sponsor,
+                idem_k,
+                &rhash,
+                &body[12],
+                ord,
+                h_clock,
+                h_node,
+                frame_packs,
+                &own_added,
+                verifier,
+                store,
             );
         }
 
@@ -209,7 +235,6 @@ impl JournalReplayState {
                 parent_revisions: Vec::new(),
                 tree_id,
                 flat_files: BTreeMap::new(),
-                file_bytes: BTreeMap::new(),
                 intent_id,
                 description_blob: None,
                 origin: 1,
@@ -248,7 +273,8 @@ impl JournalReplayState {
         ord: u64,
         h_clock: u64,
         h_node: &str,
-        vis_pks: &BTreeSet<String>,
+        frame_packs: &FramePackOverlay,
+        own_added: &[String],
         verifier: &dyn PqcVerifier,
         store: &dyn MemberStore,
     ) -> Result<()> {
@@ -261,6 +287,7 @@ impl JournalReplayState {
             ));
         }
 
+        let vis_pks = self.pre_frame_pack_cut(repo, frame_packs, own_added);
         let live_red = self.live_redacted_by_repo.get(repo);
         let rev_raw = resolve_member_checked(
             store,
@@ -270,7 +297,7 @@ impl JournalReplayState {
             &rev_id,
             MemberKind::RevisionHeader,
             ord,
-            vis_pks,
+            &vis_pks,
             false,
             false,
         )?
@@ -435,25 +462,22 @@ impl JournalReplayState {
             }
         }
         self.record_presented_tokens(undo, &auth);
+        let vis_pks = &self.pre_frame_pack_cut(repo, frame_packs, own_added);
         let live_red = self.live_redacted_by_repo.get(repo);
 
         // Decode FileChangeSet (inline or paged kind = 15) and verify full Tree closure + delta.
         let fc_pairs =
             decode_file_change_set(store, live_red, repo, repo_alg, r_fcset, ord, vis_pks)?;
-        let (base_tree_id, base_flat, base_bytes) = if let Some(ref b_rev) = r_base {
+        let (base_tree_id, base_flat) = if let Some(ref b_rev) = r_base {
             let brec = self
                 .revisions
                 .get(&(repo.to_owned(), b_rev.clone()))
                 .ok_or_else(|| {
                     CoreError::InvalidPack("RevisionHeader.base_revision unknown".into())
                 })?;
-            (
-                Some(brec.tree_id.clone()),
-                brec.flat_files.clone(),
-                brec.file_bytes.clone(),
-            )
+            (Some(brec.tree_id.clone()), brec.flat_files.clone())
         } else {
-            (None, BTreeMap::new(), BTreeMap::new())
+            (None, BTreeMap::new())
         };
 
         let closure = verify_tree_closure(
@@ -488,7 +512,6 @@ impl JournalReplayState {
             repo,
             repo_alg,
             &closure.flat_files,
-            &closure.file_bytes,
             ord,
             vis_pks,
             true,
@@ -498,16 +521,18 @@ impl JournalReplayState {
         // Delegated token write-lane out-of-lane 3-way preservation (`PS-MUT-PUB-01`).
         if let VerifiedCallerAuth::DelegatedToken(ref tok) = auth {
             self.verify_delegated_write_lane(
+                store,
                 repo,
+                repo_alg,
                 &tok.allow_paths,
                 &tok.deny_paths,
                 exp_heads,
                 &r_parents,
                 &touched_paths,
                 &base_flat,
-                &base_bytes,
                 &closure.flat_files,
-                &closure.file_bytes,
+                ord,
+                vis_pks,
             )?;
         }
 
@@ -527,7 +552,6 @@ impl JournalReplayState {
                 &r_desc_blob,
                 r_prov_val,
                 &closure.flat_files,
-                &closure.file_bytes,
                 closure.has_conflicts,
                 ord,
                 h_clock,
@@ -615,7 +639,7 @@ impl JournalReplayState {
         if !int_arr[3].is_null() {
             let trace_dig = Digest::from_cbor(&int_arr[3])?;
             let (_, _, tr_opt) = resolve_whole_or_chunked_blob(
-                store, live_red, repo, repo_alg, &trace_dig, ord, vis_pks, true,
+                store, live_red, repo, repo_alg, &trace_dig, ord, vis_pks, true, true,
             )?;
             if let Some(tr_raw) = tr_opt {
                 let tr_val = cbor_decode(&tr_raw)?;
@@ -643,7 +667,6 @@ impl JournalReplayState {
                 parent_revisions: r_parents,
                 tree_id,
                 flat_files: closure.flat_files,
-                file_bytes: closure.file_bytes,
                 intent_id,
                 description_blob: r_desc_blob,
                 origin: r_orig,
@@ -663,16 +686,18 @@ impl JournalReplayState {
     #[allow(clippy::too_many_arguments)]
     fn verify_delegated_write_lane(
         &self,
+        store: &dyn MemberStore,
         repo: &str,
+        repo_alg: HashAlg,
         allow_paths: &[Option<String>],
         deny_paths: &[Option<String>],
         exp_heads: &[Digest],
         r_parents: &[Digest],
         touched_paths: &BTreeSet<String>,
         base_flat: &BTreeMap<String, FlatEntry>,
-        base_bytes: &BTreeMap<String, Option<Vec<u8>>>,
         flat_files: &BTreeMap<String, FlatEntry>,
-        file_bytes: &BTreeMap<String, Option<Vec<u8>>>,
+        ord: u64,
+        vis_pks: &PackCut<'_>,
     ) -> Result<()> {
         let in_lane = |p: &str| -> bool {
             let allowed = allow_paths
@@ -697,9 +722,7 @@ impl JournalReplayState {
 
         type ParentView<'a> = (
             Option<&'a BTreeMap<String, FlatEntry>>,
-            Option<&'a BTreeMap<String, Option<Vec<u8>>>>,
             &'a BTreeMap<String, FlatEntry>,
-            &'a BTreeMap<String, Option<Vec<u8>>>,
         );
         let mut pr_infos: Vec<ParentView<'_>> = Vec::new();
         for pr in r_parents {
@@ -715,12 +738,7 @@ impl JournalReplayState {
                 all_paths.extend(pb.flat_files.keys().map(String::as_str));
             }
             all_paths.extend(pr_rec.flat_files.keys().map(String::as_str));
-            pr_infos.push((
-                pr_base.map(|b| &b.flat_files),
-                pr_base.map(|b| &b.file_bytes),
-                &pr_rec.flat_files,
-                &pr_rec.file_bytes,
-            ));
+            pr_infos.push((pr_base.map(|b| &b.flat_files), &pr_rec.flat_files));
         }
 
         for tp in all_paths {
@@ -731,7 +749,7 @@ impl JournalReplayState {
             let vp = flat_files.get(tp);
             let mod_parents: Vec<&ParentView<'_>> = pr_infos
                 .iter()
-                .filter(|(pbf, _, pf, _)| pf.get(tp) != pbf.and_then(|m| m.get(tp)))
+                .filter(|(pbf, pf)| pf.get(tp) != pbf.and_then(|m| m.get(tp)))
                 .collect();
             if mod_parents.is_empty() {
                 if vp != vt {
@@ -740,7 +758,7 @@ impl JournalReplayState {
                     )));
                 }
             } else {
-                for &(pbf, pbb, pf, pb) in &mod_parents {
+                for &(pbf, pf) in &mod_parents {
                     let vb = pbf.and_then(|m| m.get(tp));
                     let va = pf.get(tp);
                     if vt == vb {
@@ -757,15 +775,16 @@ impl JournalReplayState {
                         }
                     } else {
                         verify_clean_3way_path(
+                            store,
+                            repo,
+                            repo_alg,
+                            ord,
+                            vis_pks,
                             tp,
                             vb,
                             va,
                             vt,
                             vp,
-                            pbb.and_then(|m| m.get(tp)).and_then(|o| o.as_deref()),
-                            pb.get(tp).and_then(|o| o.as_deref()),
-                            base_bytes.get(tp).and_then(|o| o.as_deref()),
-                            file_bytes.get(tp).and_then(|o| o.as_deref()),
                             live_red,
                             "delegated Submit out-of-lane",
                         )?;
@@ -791,12 +810,11 @@ impl JournalReplayState {
         r_desc_blob: &Option<Digest>,
         r_prov_val: &CborValue,
         flat_files: &BTreeMap<String, FlatEntry>,
-        file_bytes: &BTreeMap<String, Option<Vec<u8>>>,
         has_conflicts: bool,
         ord: u64,
         h_clock: u64,
         h_node: &str,
-        vis_pks: &BTreeSet<String>,
+        vis_pks: &PackCut<'_>,
         store: &dyn MemberStore,
     ) -> Result<()> {
         if exp_heads.len() != 1
@@ -856,9 +874,7 @@ impl JournalReplayState {
                 .as_ref()
                 .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
             let empty_flat: BTreeMap<String, FlatEntry> = BTreeMap::new();
-            let empty_bytes: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
             let ab_flat = ab_rec.map_or(&empty_flat, |r| &r.flat_files);
-            let ab_bytes = ab_rec.map_or(&empty_bytes, |r| &r.file_bytes);
 
             let mut all_p: BTreeSet<&str> = ab_flat.keys().map(String::as_str).collect();
             all_p.extend(ph_rec.flat_files.keys().map(String::as_str));
@@ -889,15 +905,16 @@ impl JournalReplayState {
                     }
                 } else {
                     verify_clean_3way_path(
+                        store,
+                        repo,
+                        repo_alg,
+                        ord,
+                        vis_pks,
                         p,
                         vb,
                         va,
                         vt,
                         vp,
-                        ab_bytes.get(p).and_then(|o| o.as_deref()),
-                        ph_rec.file_bytes.get(p).and_then(|o| o.as_deref()),
-                        tgt_rec.file_bytes.get(p).and_then(|o| o.as_deref()),
-                        file_bytes.get(p).and_then(|o| o.as_deref()),
                         live_red,
                         "WriterAutonomous AutoRestack",
                     )?;
@@ -926,7 +943,6 @@ impl JournalReplayState {
                 repo,
                 repo_alg,
                 &ph_rec.flat_files,
-                &ph_rec.file_bytes,
                 ord,
                 vis_pks,
                 true,
@@ -1246,17 +1262,19 @@ impl JournalReplayState {
 
 /// Shared clean non-overlapping 3-way merge check used by delegated write-lane preservation,
 /// `WriterAutonomous AutoRestack`, and `CommitLanding` `CleanAutoRestack3Way` carry-forward.
+/// Resolves ONLY the 4 differing file blobs lazily on demand from `MemberStore`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_clean_3way_path(
+    store: &dyn MemberStore,
+    repo: &str,
+    repo_alg: HashAlg,
+    ord: u64,
+    vis_pks: &PackCut<'_>,
     path: &str,
     vb: Option<&FlatEntry>,
     va: Option<&FlatEntry>,
     vt: Option<&FlatEntry>,
     vp: Option<&FlatEntry>,
-    bb: Option<&[u8]>,
-    ba: Option<&[u8]>,
-    bt: Option<&[u8]>,
-    bp: Option<&[u8]>,
     live_redacted: Option<&BTreeSet<Vec<u8>>>,
     label: &str,
 ) -> Result<()> {
@@ -1293,13 +1311,62 @@ pub(super) fn verify_clean_3way_path(
             }
         }
     }
+    let allow_already = live_redacted.is_none();
+    let bb = resolve_flat_file_bytes(
+        store,
+        live_redacted,
+        repo,
+        repo_alg,
+        vb,
+        ord,
+        vis_pks,
+        true,
+        allow_already,
+        false,
+    )?;
+    let ba = resolve_flat_file_bytes(
+        store,
+        live_redacted,
+        repo,
+        repo_alg,
+        va,
+        ord,
+        vis_pks,
+        true,
+        allow_already,
+        false,
+    )?;
+    let bt = resolve_flat_file_bytes(
+        store,
+        live_redacted,
+        repo,
+        repo_alg,
+        vt,
+        ord,
+        vis_pks,
+        true,
+        allow_already,
+        false,
+    )?;
+    let bp = resolve_flat_file_bytes(
+        store,
+        live_redacted,
+        repo,
+        repo_alg,
+        vp,
+        ord,
+        vis_pks,
+        true,
+        allow_already,
+        false,
+    )?;
     if let (Some(b_bytes), Some(a_bytes), Some(t_bytes), Some(p_bytes)) = (bb, ba, bt, bp) {
-        let Some(merged) = clean_auto_restack_3way(b_bytes, a_bytes, t_bytes) else {
+        let Some(merged) = clean_auto_restack_3way(&b_bytes, &a_bytes, &t_bytes) else {
             return Err(CoreError::InvalidFrame(format!(
                 "{label} on {path:?} has overlapping 3-way conflict"
             )));
         };
-        if p_bytes != merged.as_slice() {
+        if p_bytes != merged {
             return Err(CoreError::InvalidFrame(format!(
                 "{label} on {path:?} disagrees with CleanAutoRestack3Way"
             )));

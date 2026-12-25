@@ -11,18 +11,22 @@
 //! - `PS-MUT-00` intra-frame footprint non-interference (`N32`)
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
 
-use wvn_cas::{CatalogedPackMeta, MemberKind, PackKind, build_raw_pack};
+use wvn_cas::{
+    CatalogedPackMeta, MemberKind, PackKind, build_raw_pack, partition_bundle_meta_pages,
+};
 use wvn_core::{
     BoundedSqlInt, CapabilityVerb, CborValue, CoreError, Digest, FixedUlid, HashAlg,
     PositiveSqlInt, PqcVerifier, Result, RoleId, SegmentId, SigAlg, Signature, VerifyingKey,
     blake3_xof, cbor_encode, digest_bytes, domain_digest, domains,
 };
 use wvn_kernel::{
-    FrameHeader, JournalReplayState, MemberStore, OperationKind, PackMemberSet,
+    FrameHeader, JournalReplayState, MemberStore, OperationKind, PackCut, PackMemberSet,
     compute_disclosed_entry_commitments, compute_entries_root, compute_logged_request_hash,
     compute_tok_repo_grant_commit, operation_permission,
 };
+use wvn_verify::verify_portable_bundle_reader;
 
 const B3: HashAlg = HashAlg::Blake3_256;
 
@@ -102,15 +106,28 @@ impl InMemoryMemberStore {
         ulid_seq: u64,
         members: &[(Digest, MemberKind, &[u8])],
     ) -> CatalogedPackMeta {
+        self.add_pack_with_raw(repo, kind, ulid_seq, members).0
+    }
+
+    fn add_pack_with_raw(
+        &mut self,
+        repo: &SegmentId,
+        kind: PackKind,
+        ulid_seq: u64,
+        members: &[(Digest, MemberKind, &[u8])],
+    ) -> (CatalogedPackMeta, Vec<u8>, Vec<u8>) {
         let ulid = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, ulid_seq).unwrap();
         let (bytes, footer, pkey, widx) = build_raw_pack(repo, kind, B3, &ulid, members).unwrap();
+        let widx_bytes = bytes[footer.index_offset as usize
+            ..footer.index_offset as usize + footer.index_len as usize]
+            .to_vec();
         let mut mmap = BTreeMap::new();
         for (d, k, b) in members {
             mmap.insert((d.bytes().to_vec(), *k), b.to_vec());
         }
         self.packs
             .insert(pkey.clone(), (repo.as_str().to_owned(), mmap));
-        CatalogedPackMeta {
+        let meta = CatalogedPackMeta {
             physical_key: pkey,
             repo_id: repo.clone(),
             pack_digest: Digest::new(B3, footer.pack_blake3_32.to_vec()).unwrap(),
@@ -121,7 +138,8 @@ impl InMemoryMemberStore {
             entry_count: footer.entry_count,
             index_offset: footer.index_offset,
             index_len: footer.index_len,
-        }
+        };
+        (meta, bytes, widx_bytes)
     }
 }
 
@@ -132,24 +150,23 @@ impl MemberStore for InMemoryMemberStore {
         member_id: &[u8],
         kind: MemberKind,
         ordinal: u64,
-        visible_pack_keys: &BTreeSet<String>,
+        visible_packs: &PackCut<'_>,
         allow_future_redaction: bool,
         allow_already_redacted: bool,
     ) -> Result<Option<Vec<u8>>> {
         let mut in_cut = false;
         let key = (member_id.to_vec(), kind);
-        for pk in visible_pack_keys {
-            if let Some((r, mmap)) = self.packs.get(pk) {
-                if r == repo_id {
-                    if let Some(bytes) = mmap.get(&key) {
-                        return Ok(Some(bytes.clone()));
-                    }
+        for (pk, (r, mmap)) in &self.packs {
+            if r == repo_id && visible_packs.contains(pk) {
+                if let Some(bytes) = mmap.get(&key) {
+                    return Ok(Some(bytes.clone()));
                 }
             }
-            if let Some((r, r_ord, mset)) = self.retired.get(pk) {
-                if r == repo_id && *r_ord > ordinal && mset.contains(&key) {
-                    in_cut = true;
-                }
+        }
+        for (pk, (r, r_ord, mset)) in &self.retired {
+            if r == repo_id && visible_packs.contains(pk) && *r_ord > ordinal && mset.contains(&key)
+            {
+                in_cut = true;
             }
         }
         if !in_cut {
@@ -183,19 +200,18 @@ impl MemberStore for InMemoryMemberStore {
         member_id: &[u8],
         kind: MemberKind,
         ordinal: u64,
-        visible_pack_keys: &BTreeSet<String>,
+        visible_packs: &PackCut<'_>,
     ) -> bool {
         let key = (member_id.to_vec(), kind);
-        for pk in visible_pack_keys {
-            if let Some((r, mmap)) = self.packs.get(pk) {
-                if r == repo_id && mmap.contains_key(&key) {
-                    return true;
-                }
+        for (pk, (r, mmap)) in &self.packs {
+            if r == repo_id && visible_packs.contains(pk) && mmap.contains_key(&key) {
+                return true;
             }
-            if let Some((r, r_ord, mset)) = self.retired.get(pk) {
-                if r == repo_id && *r_ord > ordinal && mset.contains(&key) {
-                    return true;
-                }
+        }
+        for (pk, (r, r_ord, mset)) in &self.retired {
+            if r == repo_id && visible_packs.contains(pk) && *r_ord > ordinal && mset.contains(&key)
+            {
+                return true;
             }
         }
         false
@@ -219,6 +235,34 @@ impl MemberStore for InMemoryMemberStore {
             }
         }
         Ok(None)
+    }
+
+    fn verify_registered_pack(
+        &self,
+        repo_id: &str,
+        meta: &CatalogedPackMeta,
+        ordinal: u64,
+    ) -> Result<PackMemberSet> {
+        if let Some((r, mmap)) = self.packs.get(&meta.physical_key) {
+            if r == repo_id && mmap.len() == meta.entry_count as usize {
+                return Ok(mmap.keys().cloned().collect());
+            }
+            return Err(CoreError::InvalidPack(
+                "registered active pack repo or entry_count mismatch".into(),
+            ));
+        }
+        if let Some((r, r_ord, mset)) = self.retired.get(&meta.physical_key) {
+            if r == repo_id && *r_ord > ordinal && mset.len() == meta.entry_count as usize {
+                return Ok(mset.clone());
+            }
+            return Err(CoreError::InvalidPack(
+                "registered retired pack mismatch or already retired".into(),
+            ));
+        }
+        Err(CoreError::InvalidPack(format!(
+            "missing physical pack {:?}",
+            meta.physical_key
+        )))
     }
 }
 
@@ -673,9 +717,20 @@ impl Harness {
         let mut full_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         if let Some(br) = base_rev {
             let brec = &self.state.revisions[&("acme".to_owned(), br.clone())];
-            for (p, bopt) in &brec.file_bytes {
-                if let Some(b) = bopt {
-                    full_files.insert(p.clone(), b.clone());
+            let cut = PackCut::from_active_map(self.state.active_packs.get("acme"));
+            for (p, ent) in &brec.flat_files {
+                if let wvn_kernel::content::FlatEntry::File(fi) = ent {
+                    if let Ok(Some(b)) = self.store.resolve_member(
+                        "acme",
+                        fi.blob_id.bytes(),
+                        MemberKind::WholeBlob,
+                        self.state.journal_len(),
+                        &cut,
+                        true,
+                        true,
+                    ) {
+                        full_files.insert(p.clone(), b);
+                    }
                 }
             }
         }
@@ -794,8 +849,12 @@ impl Harness {
             root_entries.push((
                 dir,
                 CborValue::Array(vec![
-                    CborValue::Uint(3),
-                    CborValue::Array(vec![sub_id.to_cbor()]),
+                    CborValue::Uint(2),
+                    CborValue::Array(vec![
+                        sub_id.to_cbor(),
+                        CborValue::Bool(false),
+                        CborValue::Bool(false),
+                    ]),
                 ]),
             ));
         }
@@ -2198,4 +2257,1206 @@ fn footprint_non_interference_rejects_conflicting_co_framed_entries_n32() {
             || err.to_string().contains("disjoint"),
         "expected N32 footprint conflict rejection, got: {err}"
     );
+}
+
+// ============================================================================
+// 7. P1 #1: Filtered bundle for repo B created AFTER repo A's withheld frames
+// ============================================================================
+
+#[test]
+fn filtered_bundle_prescans_seeds_when_target_repo_created_after_withheld_frames() {
+    let alice = MockKeypair::from_label(b"late_repo_alice");
+    let issuer = MockKeypair::from_label(b"late_repo_iss");
+    let node = MockKeypair::from_label(b"late_repo_node");
+    let seed_a: [u8; 32] = blake3_xof(b"late_repo_seed_a", 32).try_into().unwrap();
+    let seed_b: [u8; 32] = blake3_xof(b"late_repo_seed_b", 32).try_into().unwrap();
+    let all_seeds = BTreeMap::from([("repo_a".to_owned(), seed_a), ("repo_b".to_owned(), seed_b)]);
+    let repo_a = SegmentId::parse("repo_a").unwrap();
+    let repo_b = SegmentId::parse("repo_b").unwrap();
+
+    let admin_cmd = |idem: &str, clk: u64, ctag: u64, cbody: CborValue| -> CborValue {
+        let cmd_cbor = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Uint(1),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Text(idem.into()),
+            CborValue::Uint(clk),
+            CborValue::Uint(clk + 60_000),
+            CborValue::Array(vec![CborValue::Uint(ctag), cbody]),
+        ]))
+        .unwrap();
+        let sig = alice.sign(domains::OP_SIGN, &cmd_cbor);
+        CborValue::Array(vec![
+            CborValue::Bytes(cmd_cbor),
+            alice.kid.to_cbor(),
+            sig.to_cbor(),
+        ])
+    };
+
+    let build_repo_pub = |repo: &SegmentId,
+                          chg: &str,
+                          ulid_base: u64,
+                          clk: u64,
+                          file_bytes: &[u8]|
+     -> (CborValue, Vec<(CatalogedPackMeta, Vec<u8>)>) {
+        let bid = digest_bytes(B3, file_bytes);
+        let prose_cbor = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Bytes(vec![0x22; 32]),
+            CborValue::Text("goal".into()),
+            CborValue::Array(vec![CborValue::Text("ok".into())]),
+            CborValue::Array(vec![]),
+            CborValue::Array(vec![]),
+        ]))
+        .unwrap();
+        let prose_id = digest_bytes(B3, &prose_cbor);
+        let u_data = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, ulid_base).unwrap();
+        let (d_bytes, d_foot, d_key, d_widx) = build_raw_pack(
+            repo,
+            PackKind::DataPack,
+            B3,
+            &u_data,
+            &[
+                (bid.clone(), MemberKind::WholeBlob, file_bytes),
+                (prose_id.clone(), MemberKind::WholeBlob, &prose_cbor),
+            ],
+        )
+        .unwrap();
+        let d_meta = CatalogedPackMeta {
+            physical_key: d_key,
+            repo_id: repo.clone(),
+            pack_digest: Digest::new(B3, d_foot.pack_blake3_32.to_vec()).unwrap(),
+            widx_digest: d_widx,
+            pack_kind: PackKind::DataPack,
+            hash_alg: B3,
+            pack_size_bytes: d_bytes.len() as u64,
+            entry_count: d_foot.entry_count,
+            index_offset: d_foot.index_offset,
+            index_len: d_foot.index_len,
+        };
+
+        let tree_cbor = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Bool(false),
+            CborValue::Bool(false),
+            CborValue::Array(vec![CborValue::Array(vec![
+                CborValue::Text("hello.txt".into()),
+                CborValue::Array(vec![
+                    CborValue::Uint(0),
+                    CborValue::Array(vec![
+                        bid.to_cbor(),
+                        bid.to_cbor(),
+                        CborValue::Bool(false),
+                        CborValue::Bool(false),
+                        CborValue::Uint(file_bytes.len() as u64),
+                    ]),
+                ]),
+            ])]),
+        ]))
+        .unwrap();
+        let tree_id = domain_digest(B3, domains::TREE, &tree_cbor);
+        let intent_cbor = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            prose_id.to_cbor(),
+            CborValue::Array(vec![]),
+            CborValue::Null,
+        ]))
+        .unwrap();
+        let intent_id = domain_digest(B3, domains::INTENT, &intent_cbor);
+        let rev_cbor = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Text(repo.as_str().into()),
+            CborValue::Text(chg.into()),
+            CborValue::Null,
+            CborValue::Array(vec![]),
+            CborValue::Array(vec![
+                CborValue::Uint(0),
+                CborValue::Map(vec![(
+                    CborValue::Text("hello.txt".into()),
+                    CborValue::Array(vec![
+                        CborValue::Uint(0),
+                        CborValue::Array(vec![
+                            bid.to_cbor(),
+                            bid.to_cbor(),
+                            CborValue::Bool(false),
+                            CborValue::Bool(false),
+                            CborValue::Uint(file_bytes.len() as u64),
+                            CborValue::Null,
+                            CborValue::Null,
+                        ]),
+                    ]),
+                )]),
+            ]),
+            tree_id.to_cbor(),
+            intent_id.to_cbor(),
+            CborValue::Bool(false),
+            CborValue::Uint(1),
+            CborValue::Null,
+            CborValue::Array(vec![
+                CborValue::Text("usr_alice".into()),
+                CborValue::Uint(0),
+                CborValue::Text("usr_alice".into()),
+                CborValue::Null,
+                CborValue::Null,
+                CborValue::Text("thr_1".into()),
+                CborValue::Null,
+                CborValue::Null,
+            ]),
+            CborValue::Uint(clk),
+        ]))
+        .unwrap();
+        let rev_id = domain_digest(B3, domains::REV, &rev_cbor);
+        let u_tree = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, ulid_base + 1).unwrap();
+        let (t_bytes, t_foot, t_key, t_widx) = build_raw_pack(
+            repo,
+            PackKind::TreePack,
+            B3,
+            &u_tree,
+            &[
+                (tree_id.clone(), MemberKind::Tree, &tree_cbor),
+                (intent_id.clone(), MemberKind::IntentRecord, &intent_cbor),
+                (rev_id.clone(), MemberKind::RevisionHeader, &rev_cbor),
+            ],
+        )
+        .unwrap();
+        let t_meta = CatalogedPackMeta {
+            physical_key: t_key,
+            repo_id: repo.clone(),
+            pack_digest: Digest::new(B3, t_foot.pack_blake3_32.to_vec()).unwrap(),
+            widx_digest: t_widx,
+            pack_kind: PackKind::TreePack,
+            hash_alg: B3,
+            pack_size_bytes: t_bytes.len() as u64,
+            entry_count: t_foot.entry_count,
+            index_offset: t_foot.index_offset,
+            index_len: t_foot.index_len,
+        };
+        let idem = format!("pub_{chg}");
+        let mut p_body = vec![
+            CborValue::Text(chg.into()),
+            rev_id.to_cbor(),
+            tree_id.to_cbor(),
+            intent_id.to_cbor(),
+            CborValue::Array(vec![]),
+            CborValue::Array(vec![rev_id.to_cbor()]),
+            CborValue::Uint(1),
+            CborValue::Array(vec![d_meta.to_cbor(), t_meta.to_cbor()]),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Text(idem.clone()),
+            CborValue::Null,
+            CborValue::Null,
+        ];
+        let rh = compute_logged_request_hash(B3, Some(repo.as_str()), 10, &p_body).unwrap();
+        p_body[11] = rh.to_cbor();
+        let pre = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Text(repo.as_str().into()),
+            CborValue::Uint(10),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Text(idem),
+            rh.to_cbor(),
+        ]))
+        .unwrap();
+        p_body[12] = CborValue::Array(vec![
+            CborValue::Uint(0),
+            CborValue::Array(vec![
+                alice.kid.to_cbor(),
+                alice.sign(domains::CALLER_AUTH, &pre).to_cbor(),
+            ]),
+        ]);
+        (
+            CborValue::Array(vec![
+                CborValue::Text(repo.as_str().into()),
+                CborValue::Uint(10),
+                CborValue::Array(p_body),
+            ]),
+            vec![(d_meta, d_bytes), (t_meta, t_bytes)],
+        )
+    };
+
+    // Frame 0: GenesisBootstrap
+    let f0_entries = vec![CborValue::Array(vec![
+        CborValue::Null,
+        CborValue::Uint(0),
+        CborValue::Array(vec![
+            CborValue::Text("usr_alice".into()),
+            CborValue::Uint(0),
+            alice.kid.to_cbor(),
+            alice.vk.to_cbor(),
+            CborValue::Text("iss_main".into()),
+            issuer.kid.to_cbor(),
+            issuer.vk.to_cbor(),
+            CborValue::Text("node_primary".into()),
+            node.kid.to_cbor(),
+            node.vk.to_cbor(),
+        ]),
+    ])];
+    // Frame 1: CreateRepository(repo_a) ONLY
+    let f1_entries = vec![CborValue::Array(vec![
+        CborValue::Text("repo_a".into()),
+        CborValue::Uint(2),
+        CborValue::Array(vec![admin_cmd(
+            "cr_a",
+            1_010,
+            2,
+            CborValue::Array(vec![
+                CborValue::Text("repo_a".into()),
+                CborValue::Uint(1),
+                CborValue::Bytes(seed_a.to_vec()),
+            ]),
+        )]),
+    ])];
+    // Frame 2: PublishRevision on repo_a (WITHHELD in repo_b's filtered bundle BEFORE repo_b exists!)
+    let (e_pub_a, _packs_a) = build_repo_pub(&repo_a, "chg_a1", 1, 1_020, b"repo-a-secret\n");
+    let f2_entries = vec![e_pub_a];
+    // Frame 3: CreateRepository(repo_b) AFTER repo_a already had withheld activity!
+    let f3_entries = vec![CborValue::Array(vec![
+        CborValue::Text("repo_b".into()),
+        CborValue::Uint(2),
+        CborValue::Array(vec![admin_cmd(
+            "cr_b",
+            1_030,
+            2,
+            CborValue::Array(vec![
+                CborValue::Text("repo_b".into()),
+                CborValue::Uint(1),
+                CborValue::Bytes(seed_b.to_vec()),
+            ]),
+        )]),
+    ])];
+    // Frame 4: PublishRevision on repo_b
+    let (e_pub_b, mut packs_b) = build_repo_pub(&repo_b, "chg_b1", 10, 1_040, b"repo-b-data\n");
+    let f4_entries = vec![e_pub_b];
+
+    let all_frames = [
+        (0u64, 1_000u64, f0_entries),
+        (1, 1_010, f1_entries),
+        (2, 1_020, f2_entries),
+        (3, 1_030, f3_entries),
+        (4, 1_040, f4_entries),
+    ];
+
+    let mut encode_bundle_for_b = |forge_frame2_as_repo_b: bool| -> (Vec<u8>, Digest, Digest) {
+        let mut prev: Option<Digest> = None;
+        let mut genesis_dig: Option<Digest> = None;
+        let mut proj_frames = Vec::new();
+        for (ord, clk, entries) in &all_frames {
+            let mut leaves = Vec::new();
+            let mut slots = Vec::new();
+            for (i, e) in entries.iter().enumerate() {
+                let (mut stag, bdig, mut leaf) =
+                    compute_disclosed_entry_commitments(B3, *ord, i as u16, e, &all_seeds).unwrap();
+                let scope = e.as_array().unwrap()[0].as_text().ok();
+                let disclose = scope.is_none() || scope == Some("repo_b");
+                if *ord == 2 && forge_frame2_as_repo_b {
+                    stag =
+                        wvn_kernel::scope_tag_repo(B3, &seed_b, *ord, i as u16, "repo_b").unwrap();
+                    leaf = wvn_kernel::entry_leaf(B3, i as u16, &stag, &bdig).unwrap();
+                }
+                leaves.push(leaf);
+                if disclose {
+                    slots.push(CborValue::Array(vec![CborValue::Uint(0), e.clone()]));
+                } else {
+                    slots.push(CborValue::Array(vec![
+                        CborValue::Uint(1),
+                        CborValue::Array(vec![stag.to_cbor(), bdig.to_cbor()]),
+                    ]));
+                }
+            }
+            let hdr = FrameHeader {
+                ordinal: BoundedSqlInt::new(*ord).unwrap(),
+                prev_frame_digest: prev.clone(),
+                writer_epoch: PositiveSqlInt::ONE,
+                writer_node_id: SegmentId::parse("node_primary").unwrap(),
+                journal_clock_ms: BoundedSqlInt::new(*clk).unwrap(),
+                entry_count: entries.len() as u16,
+                entries_root: compute_entries_root(B3, &leaves).unwrap(),
+            };
+            let hdr_cbor = hdr.encode_canonical().unwrap();
+            let fdig = hdr.frame_digest().unwrap();
+            if *ord == 0 {
+                genesis_dig = Some(fdig.clone());
+            }
+            let sig = node.sign(domains::JFRAME_SIG, &hdr_cbor);
+            proj_frames.push(
+                cbor_encode(&CborValue::Array(vec![
+                    CborValue::Bytes(hdr_cbor),
+                    node.kid.to_cbor(),
+                    sig.to_cbor(),
+                    CborValue::Array(slots),
+                ]))
+                .unwrap(),
+            );
+            prev = Some(fdig);
+        }
+        let tip = prev.unwrap();
+        let g = genesis_dig.unwrap();
+
+        packs_b.sort_by(|a, b| a.0.physical_key.cmp(&b.0.physical_key));
+        let p_cbor: Vec<CborValue> = packs_b.iter().map(|(m, _)| m.to_cbor()).collect();
+        let pages = partition_bundle_meta_pages(&p_cbor, &[], &[], B3).unwrap();
+        let mut page_digs = Vec::new();
+        let mut page_cbors = Vec::new();
+        for (raw, pdig) in pages {
+            page_digs.push(pdig.to_cbor());
+            page_cbors.push(raw);
+        }
+        let bundle_id = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, 999).unwrap();
+        let manifest_cbor = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Text(bundle_id.as_str().into()),
+            CborValue::Text("repo_b".into()),
+            CborValue::Uint(1_040),
+            CborValue::Uint(all_frames.len() as u64),
+            tip.to_cbor(),
+            CborValue::Uint(p_cbor.len() as u64),
+            CborValue::Uint(0),
+            CborValue::Uint(0),
+            CborValue::Array(page_digs),
+        ]))
+        .unwrap();
+        let msig = alice.sign(domains::BUNDLE, &manifest_cbor);
+        let sm_cbor = cbor_encode(&CborValue::Array(vec![
+            CborValue::Bytes(manifest_cbor),
+            alice.kid.to_cbor(),
+            msig.to_cbor(),
+        ]))
+        .unwrap();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"WVNBNDL1");
+        out.extend_from_slice(&(sm_cbor.len() as u32).to_be_bytes());
+        out.extend_from_slice(&sm_cbor);
+        for p in &page_cbors {
+            out.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            out.extend_from_slice(p);
+        }
+        for f in &proj_frames {
+            out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+            out.extend_from_slice(f);
+        }
+        for (m, b) in &packs_b {
+            out.extend_from_slice(&(m.physical_key.len() as u32).to_be_bytes());
+            out.extend_from_slice(m.physical_key.as_bytes());
+            out.extend_from_slice(&(b.len() as u64).to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        (out, g, tip)
+    };
+
+    // Valid filtered bundle for repo_b where withheld repo_a frame precedes CreateRepository(repo_b):
+    let (valid_bndl, g_dig, tip_dig) = encode_bundle_for_b(false);
+    let rep = verify_portable_bundle_reader(
+        Cursor::new(&valid_bndl),
+        &g_dig,
+        Some(&tip_dig),
+        &MockPqcVerifier,
+        None,
+    )
+    .expect("valid filtered bundle for later-created repo_b MUST verify");
+    assert_eq!(rep.journal_len, 5);
+    assert_eq!(rep.verified_packs, 2);
+    assert!(rep.state.repos.contains("repo_b"));
+
+    // Forged non-omission violation on frame 2 (withholding a repo_b-tagged slot BEFORE repo_b existed):
+    let (forged_bndl, fg_dig, ftip_dig) = encode_bundle_for_b(true);
+    let err = verify_portable_bundle_reader(
+        Cursor::new(&forged_bndl),
+        &fg_dig,
+        Some(&ftip_dig),
+        &MockPqcVerifier,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("withheld")
+            || err.to_string().contains("omission")
+            || err.to_string().contains("scope_tag")
+            || err.to_string().contains("repo_b"),
+        "expected non-omission rejection, got: {err}"
+    );
+}
+
+// ============================================================================
+// 8. P1 #2: ConsolidatePacks closure & registration-time redaction rejection
+// ============================================================================
+
+#[test]
+fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintroduction() {
+    let mut h = Harness::new();
+    let acme = SegmentId::parse("acme").unwrap();
+
+    // Add a DataPack holding two distinct blobs (keep1, keep2) via sys.packs ModuleEvent.
+    let b1 = b"live-blob-one-keep1";
+    let b2 = b"live-blob-two-keep2";
+    let d1 = digest_bytes(B3, b1);
+    let d2 = digest_bytes(B3, b2);
+    let seq_old = h.alloc_ulid();
+    let (p_old, _p_old_raw, p_old_widx) = h.store.add_pack_with_raw(
+        &acme,
+        PackKind::DataPack,
+        seq_old,
+        &[
+            (d1.clone(), MemberKind::WholeBlob, b1),
+            (d2.clone(), MemberKind::WholeBlob, b2),
+        ],
+    );
+    let make_consolidate =
+        |h: &mut Harness, added: Vec<CborValue>, retired: Vec<CborValue>| -> CborValue {
+            let idem = h.next_id("cons");
+            CborValue::Array(vec![
+                CborValue::Text("acme".into()),
+                CborValue::Uint(21),
+                CborValue::Array(vec![
+                    CborValue::Text("sys.packs".into()),
+                    CborValue::Uint(1),
+                    CborValue::Text("consolidate".into()),
+                    CborValue::Bytes(vec![]),
+                    CborValue::Array(added),
+                    CborValue::Array(retired),
+                    CborValue::Text(idem),
+                    CborValue::Null,
+                ]),
+            ])
+        };
+
+    // Initial pack registration via sys.packs.
+    let e_init = make_consolidate(&mut h, vec![p_old.to_cbor()], vec![]);
+    h.commit_frame(vec![e_init]).unwrap();
+
+    let ret_old_ref = CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Text(p_old.physical_key.clone()),
+        CborValue::Uint(p_old.pack_kind as u8 as u64),
+        CborValue::Uint(p_old.hash_alg as u8 as u64),
+        p_old.widx_digest.to_cbor(),
+    ]);
+    let widx_tree_seq = h.alloc_ulid();
+    let widx_tree_pm = h.store.add_pack(
+        &acme,
+        PackKind::TreePack,
+        widx_tree_seq,
+        &[(
+            p_old.widx_digest.clone(),
+            MemberKind::RetiredWidx,
+            &p_old_widx,
+        )],
+    );
+
+    // Negative 8a: ConsolidatePacks DROPS live member b2 (even with RetiredWidx persisted) -> REJECTED!
+    let drop_seq = h.alloc_ulid();
+    let p_drop = h.store.add_pack(
+        &acme,
+        PackKind::DataPack,
+        drop_seq,
+        &[(d1.clone(), MemberKind::WholeBlob, b1)],
+    );
+    let e_drop = make_consolidate(
+        &mut h,
+        vec![p_drop.to_cbor(), widx_tree_pm.to_cbor()],
+        vec![ret_old_ref.clone()],
+    );
+    let err_drop = h.commit_frame(vec![e_drop]).unwrap_err();
+    assert!(
+        err_drop.to_string().contains("ConsolidatePacks")
+            && err_drop.to_string().contains("dropped"),
+        "expected ConsolidatePacks dropped-member rejection, got: {err_drop}"
+    );
+
+    // Negative 8b: ConsolidatePacks preserves b1 + b2 WITHOUT RetiredWidx (kind=16) -> REJECTED!
+    let nowidx_seq = h.alloc_ulid();
+    let p_nowidx = h.store.add_pack(
+        &acme,
+        PackKind::DataPack,
+        nowidx_seq,
+        &[
+            (d1.clone(), MemberKind::WholeBlob, b1),
+            (d2.clone(), MemberKind::WholeBlob, b2),
+        ],
+    );
+    let e_nowidx = make_consolidate(&mut h, vec![p_nowidx.to_cbor()], vec![ret_old_ref.clone()]);
+    let err_nowidx = h.commit_frame(vec![e_nowidx]).unwrap_err();
+    assert!(
+        err_nowidx.to_string().contains("RetiredWidx"),
+        "expected ConsolidatePacks missing RetiredWidx rejection, got: {err_nowidx}"
+    );
+
+    // Positive 8c: Valid ConsolidatePacks preserving b1 + b2 AND persisting RetiredWidx -> ACCEPTED!
+    let cons_seq = h.alloc_ulid();
+    let (p_cons, _p_cons_raw, p_cons_widx) = h.store.add_pack_with_raw(
+        &acme,
+        PackKind::DataPack,
+        cons_seq,
+        &[
+            (d1.clone(), MemberKind::WholeBlob, b1),
+            (d2.clone(), MemberKind::WholeBlob, b2),
+        ],
+    );
+    let widx_tree2_seq = h.alloc_ulid();
+    let widx_tree2_pm = h.store.add_pack(
+        &acme,
+        PackKind::TreePack,
+        widx_tree2_seq,
+        &[(
+            p_old.widx_digest.clone(),
+            MemberKind::RetiredWidx,
+            &p_old_widx,
+        )],
+    );
+    let e_ok = make_consolidate(
+        &mut h,
+        vec![p_cons.to_cbor(), widx_tree2_pm.to_cbor()],
+        vec![ret_old_ref],
+    );
+    h.commit_frame(vec![e_ok]).unwrap();
+
+    // Positive 8d: Valid RedactContent erasing b1 (retiring p_cons, keeping b2 + RetiredWidx).
+    let ret_cons_ref = CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Text(p_cons.physical_key.clone()),
+        CborValue::Uint(p_cons.pack_kind as u8 as u64),
+        CborValue::Uint(p_cons.hash_alg as u8 as u64),
+        p_cons.widx_digest.to_cbor(),
+    ]);
+    let rep_clean_seq = h.alloc_ulid();
+    let rep_clean_pm = h.store.add_pack(
+        &acme,
+        PackKind::DataPack,
+        rep_clean_seq,
+        &[(d2.clone(), MemberKind::WholeBlob, b2)],
+    );
+    let rep_widx_seq = h.alloc_ulid();
+    let rep_widx_pm = h.store.add_pack(
+        &acme,
+        PackKind::TreePack,
+        rep_widx_seq,
+        &[(
+            p_cons.widx_digest.clone(),
+            MemberKind::RetiredWidx,
+            &p_cons_widx,
+        )],
+    );
+    let vote_body = CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Array(vec![d1.to_cbor()]),
+        CborValue::Array(vec![rep_clean_pm.to_cbor(), rep_widx_pm.to_cbor()]),
+        CborValue::Array(vec![ret_cons_ref.clone()]),
+        CborValue::Uint(0),
+    ]);
+    let vote = h.alice_admin_cmd(20, vote_body);
+    let e_red = CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(20),
+        CborValue::Array(vec![
+            CborValue::Array(vec![d1.to_cbor()]),
+            CborValue::Array(vec![rep_clean_pm.to_cbor(), rep_widx_pm.to_cbor()]),
+            CborValue::Array(vec![ret_cons_ref]),
+            CborValue::Uint(0),
+            CborValue::Array(vec![vote]),
+        ]),
+    ]);
+    h.commit_frame(vec![e_red]).unwrap();
+    assert!(h.state.live_redacted_by_repo["acme"].contains(d1.bytes()));
+
+    // Negative 8e: Attempting to register a NEW pack containing previously redacted b1 -> REJECTED!
+    let reintro_seq = h.alloc_ulid();
+    let p_reintro = h.store.add_pack(
+        &acme,
+        PackKind::DataPack,
+        reintro_seq,
+        &[(d1.clone(), MemberKind::WholeBlob, b1)],
+    );
+    let e_reintro = make_consolidate(&mut h, vec![p_reintro.to_cbor()], vec![]);
+    let err_reintro = h.commit_frame(vec![e_reintro]).unwrap_err();
+    assert!(
+        err_reintro
+            .to_string()
+            .contains("ERR_REDACTED_CONTENT_REINTRODUCED"),
+        "expected ERR_REDACTED_CONTENT_REINTRODUCED on pack registration, got: {err_reintro}"
+    );
+}
+
+// ============================================================================
+// 9. P1 #3: Exact bit-for-bit UndoLog rollback for WithdrawApprovals on queued Change
+// ============================================================================
+
+#[test]
+fn withdraw_approvals_on_queued_change_rolls_back_bit_for_bit_on_frame_failure() {
+    let mut h = Harness::new();
+    let f1 = BTreeMap::from([("x.txt".to_owned(), b"hello\n".to_vec())]);
+    let (rev1, tree1, intent1, packs1) = h.build_revision(
+        "chg_rb",
+        None,
+        &[],
+        &f1,
+        &[],
+        1,
+        "usr_bob",
+        "usr_bob",
+        "thr_rb",
+        h.clock_ms + 10,
+        &[],
+    );
+    let e_pub = h.publish_bob(
+        "chg_rb",
+        &rev1,
+        &tree1,
+        &intent1,
+        &[],
+        std::slice::from_ref(&rev1),
+        1,
+        &packs1,
+    );
+    h.commit_frame(vec![e_pub]).unwrap();
+
+    // Approve & Enqueue chg_rb on main so queue_entries has ("acme", "main", "chg_rb") and
+    // auto_enq_blocked does NOT contain it.
+    let app = h.sign_approval(
+        &h.carol,
+        "usr_carol",
+        "chg_rb",
+        "main",
+        &rev1,
+        &tree1,
+        None,
+        h.clock_ms + 10,
+    );
+    let idem_a = h.next_id("app_rb");
+    let mut a_body = vec![app, CborValue::Text(idem_a), CborValue::Null];
+    let rh_a = compute_logged_request_hash(B3, Some("acme"), 12, &a_body).unwrap();
+    a_body[2] = rh_a.to_cbor();
+    h.commit_frame(vec![CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(12),
+        CborValue::Array(a_body),
+    ])])
+    .unwrap();
+
+    let idem_q = h.next_id("enq_rb");
+    let mut q_body = vec![
+        CborValue::Array(vec![
+            CborValue::Uint(0),
+            CborValue::Array(vec![
+                CborValue::Uint(1),
+                CborValue::Text("main".into()),
+                CborValue::Text("chg_rb".into()),
+                rev1.to_cbor(),
+                CborValue::Null,
+                CborValue::Null,
+            ]),
+        ]),
+        CborValue::Text("usr_carol".into()),
+        CborValue::Text("usr_carol".into()),
+        CborValue::Text(idem_q.clone()),
+        CborValue::Null,
+        CborValue::Null,
+    ];
+    let rh_q = compute_logged_request_hash(B3, Some("acme"), 16, &q_body).unwrap();
+    q_body[4] = rh_q.to_cbor();
+    q_body[5] = h.sign_direct_cauth(
+        &h.carol,
+        "acme",
+        16,
+        "usr_carol",
+        "usr_carol",
+        &idem_q,
+        &rh_q,
+    );
+    h.commit_frame(vec![CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(16),
+        CborValue::Array(q_body),
+    ])])
+    .unwrap();
+
+    let qkey = ("acme".to_owned(), "main".to_owned(), "chg_rb".to_owned());
+    assert!(h.state.train.queue_entries.contains_key(&qkey));
+    assert!(!h.state.train.auto_enq_blocked.contains(&qkey));
+
+    // Snapshot ENTIRE JournalReplayState before a frame containing:
+    //  Entry 0: valid ChangeLifecycle::WithdrawApprovals(chg_rb) -> removes queue entry & inserts auto_enq_blocked!
+    //  Entry 1: disjoint SequenceEvent::AllocateSequence with a BAD signature -> fails mid-frame!
+    let pre_state = h.state.clone();
+
+    let idem_w = h.next_id("wd_rb");
+    let mut w_body = vec![
+        CborValue::Text("chg_rb".into()),
+        CborValue::Uint(2), // WithdrawApprovals
+        CborValue::Text("usr_carol".into()),
+        CborValue::Text("usr_carol".into()),
+        CborValue::Text(idem_w.clone()),
+        CborValue::Null,
+        CborValue::Null,
+    ];
+    let rh_w = compute_logged_request_hash(B3, Some("acme"), 11, &w_body).unwrap();
+    w_body[5] = rh_w.to_cbor();
+    w_body[6] = h.sign_direct_cauth(
+        &h.carol,
+        "acme",
+        11,
+        "usr_carol",
+        "usr_carol",
+        &idem_w,
+        &rh_w,
+    );
+    let e_withdraw = CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(11),
+        CborValue::Array(w_body),
+    ]);
+
+    let idem_s = h.next_id("seq_bad");
+    let mut seq_sub = vec![
+        CborValue::Text("build_num".into()),
+        CborValue::Uint(99), // Out-of-sequence (expected 1) -> guaranteed Pass 2 failure!
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text(idem_s.clone()),
+        CborValue::Null,
+        CborValue::Null,
+    ];
+    let seq_body_for_hash = vec![CborValue::Uint(0), CborValue::Array(seq_sub.clone())];
+    let rh_s = compute_logged_request_hash(B3, Some("acme"), 19, &seq_body_for_hash).unwrap();
+    seq_sub[5] = rh_s.to_cbor();
+    seq_sub[6] = h.sign_direct_cauth(
+        &h.alice,
+        "acme",
+        19,
+        "usr_alice",
+        "usr_alice",
+        &idem_s,
+        &rh_s,
+    );
+    let e_bad_seq = CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(19),
+        CborValue::Array(vec![CborValue::Uint(0), CborValue::Array(seq_sub)]),
+    ]);
+
+    assert!(
+        h.commit_frame(vec![e_withdraw, e_bad_seq]).is_err(),
+        "second entry must fail mid-frame"
+    );
+    assert_eq!(
+        h.state, pre_state,
+        "failed frame MUST roll back JournalReplayState bit-for-bit (including auto_enq_blocked!)"
+    );
+}
+
+// ============================================================================
+// 10. P1 #4: Empty-check release enters PendingChecks and requires explicit promotion
+// ============================================================================
+
+#[test]
+fn empty_check_release_starts_pending_and_requires_explicit_promotion() {
+    let mut h = Harness::new();
+    let acme = SegmentId::parse("acme").unwrap();
+
+    // Build CheckSpec + EnvFingerprint for track "empty_track" whose required_release_checks == [].
+    let cspec_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Text("build:app".into()),
+        CborValue::Array(vec![CborValue::Text("build".into())]),
+        CborValue::Bool(false),
+        CborValue::Bool(false),
+        CborValue::Bool(true),
+        CborValue::Bool(true),
+        CborValue::Map(vec![]),
+        CborValue::Array(vec![]),
+        CborValue::Null,
+        CborValue::Uint(0),
+    ]))
+    .unwrap();
+    let cspec_id = domain_digest(B3, domains::CHECK_SPEC, &cspec_cbor);
+    let img_dig = digest_bytes(B3, b"img:emptytrack");
+    let run_dig = digest_bytes(B3, b"runner:emptytrack");
+    let efp_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Array(vec![CborValue::Text("build".into())]),
+        CborValue::Null,
+        img_dig.to_cbor(),
+        run_dig.to_cbor(),
+        CborValue::Array(vec![]),
+    ]))
+    .unwrap();
+    let efp_id = domain_digest(B3, domains::ENV_FP, &efp_cbor);
+
+    let pol_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Array(vec![CborValue::Uint(0)]),
+        CborValue::Uint(1),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+        CborValue::Map(vec![(
+            CborValue::Text("build:app".into()),
+            CborValue::Array(vec![
+                cspec_id.to_cbor(),
+                CborValue::Text("linux-x86_64".into()),
+                CborValue::Uint(1),
+                CborValue::Array(vec![CborValue::Text("default".into())]),
+                CborValue::Array(vec![efp_id.to_cbor()]),
+                CborValue::Null,
+                CborValue::Null,
+            ]),
+        )]),
+        CborValue::Map(vec![]),
+        CborValue::Map(vec![(
+            CborValue::Text("main".into()),
+            CborValue::Array(vec![
+                CborValue::Bool(true),
+                CborValue::Bool(true),
+                CborValue::Uint(8),
+                CborValue::Uint(1),
+                CborValue::Uint(0),
+                CborValue::Array(vec![
+                    CborValue::Uint(0),
+                    CborValue::Uint(1),
+                    CborValue::Uint(2),
+                    CborValue::Uint(3),
+                ]),
+                CborValue::Bool(false),
+                CborValue::Bool(false),
+                CborValue::Array(vec![]),
+                CborValue::Array(vec![]),
+                CborValue::Array(vec![]),
+            ]),
+        )]),
+        CborValue::Map(vec![(
+            CborValue::Text("empty_track".into()),
+            CborValue::Array(vec![
+                CborValue::Array(vec![CborValue::Text("main".into())]),
+                CborValue::Text("build:app".into()),
+                CborValue::Array(vec![]), // required_release_checks == []!
+                CborValue::Uint(0),
+            ]),
+        )]),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+    ]))
+    .unwrap();
+    let pol_dig = domain_digest(B3, domains::POLICY, &pol_cbor);
+
+    let f1 = BTreeMap::from([
+        (".wvn/policy.cbor".to_owned(), pol_cbor.clone()),
+        ("src/main.rs".to_owned(), b"fn main() {}\n".to_vec()),
+    ]);
+    let (rev1, tree1, intent1, packs1) = h.build_revision(
+        "chg_rel",
+        None,
+        &[],
+        &f1,
+        &[],
+        1,
+        "usr_bob",
+        "usr_bob",
+        "thr_rel",
+        h.clock_ms + 10,
+        &[
+            (pol_dig.clone(), MemberKind::PolicyConfig, &pol_cbor),
+            (cspec_id.clone(), MemberKind::CheckSpec, &cspec_cbor),
+            (efp_id.clone(), MemberKind::EnvFingerprint, &efp_cbor),
+        ],
+    );
+    let e_pub = h.publish_bob(
+        "chg_rel",
+        &rev1,
+        &tree1,
+        &intent1,
+        &[],
+        std::slice::from_ref(&rev1),
+        1,
+        &packs1,
+    );
+    h.commit_frame(vec![e_pub]).unwrap();
+
+    // Land rev1 on main (Alice is GlobalAdmin => satisfies R_0.policy.policy_owners).
+    let app1 = h.sign_approval(
+        &h.alice,
+        "usr_alice",
+        "chg_rel",
+        "main",
+        &rev1,
+        &tree1,
+        None,
+        h.clock_ms + 10,
+    );
+    let lg1 = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, h.alloc_ulid()).unwrap();
+    let idem_l = h.next_id("land_rel");
+    let mut l_body = vec![
+        CborValue::Text(lg1.as_str().into()),
+        CborValue::Array(vec![
+            CborValue::Text("acme".into()),
+            CborValue::Text("main".into()),
+            CborValue::Null,
+            CborValue::Null,
+            pol_dig.to_cbor(),
+            CborValue::Array(vec![CborValue::Array(vec![
+                CborValue::Text("chg_rel".into()),
+                app1,
+                rev1.to_cbor(),
+                CborValue::Null,
+                tree1.to_cbor(),
+                CborValue::Null,
+                intent1.to_cbor(),
+                CborValue::Uint(h.clock_ms + 10),
+                CborValue::Bool(true),
+            ])]),
+            CborValue::Array(vec![]),
+            CborValue::Array(vec![]),
+            CborValue::Array(vec![]),
+            CborValue::Array(vec![packs1[0].to_cbor(), packs1[1].to_cbor()]),
+            CborValue::Null,
+            CborValue::Null,
+        ]),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text(idem_l.clone()),
+        CborValue::Null,
+        CborValue::Null,
+    ];
+    let rh_l = compute_logged_request_hash(B3, Some("acme"), 17, &l_body).unwrap();
+    l_body[5] = rh_l.to_cbor();
+    l_body[6] = h.sign_direct_cauth(
+        &h.alice,
+        "acme",
+        17,
+        "usr_alice",
+        "usr_alice",
+        &idem_l,
+        &rh_l,
+    );
+    h.commit_frame(vec![CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(17),
+        CborValue::Array(l_body),
+    ])])
+    .unwrap();
+
+    // Dispatch + settle passing whole-tree build:app receipt for tree1.
+    let sman_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Bool(true),
+        CborValue::Array(vec![tree1.to_cbor()]),
+        CborValue::Uint(2),
+        CborValue::Uint(3), // root + .wvn + src
+    ]))
+    .unwrap();
+    let sman_id = domain_digest(B3, domains::SCOPE, &sman_cbor);
+    let lease_inputs = vec![
+        tree1.to_cbor(),
+        CborValue::Null,
+        efp_id.to_cbor(),
+        sman_id.to_cbor(),
+        cspec_id.to_cbor(),
+        CborValue::Bool(false),
+        CborValue::Uint(0),
+        CborValue::Null,
+        CborValue::Null,
+        CborValue::Null,
+    ];
+    let mut jreq_vec = vec![
+        CborValue::Uint(1),
+        CborValue::Text("acme".into()),
+        CborValue::Uint(0),
+        CborValue::Text("build:app".into()),
+    ];
+    jreq_vec.extend(lease_inputs.clone());
+    let req_hash = domain_digest(
+        B3,
+        domains::JOB_REQ,
+        &cbor_encode(&CborValue::Array(jreq_vec)).unwrap(),
+    );
+    let origin = CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(0),
+        CborValue::Text("build:app".into()),
+        CborValue::Uint(1),
+        CborValue::Text("run_1".into()),
+        h.runner.kid.to_cbor(),
+        req_hash.to_cbor(),
+        CborValue::Uint(1),
+    ]);
+    // Prior-frame DispatchStatefulJob (`tag = 13`) for non-strict check.
+    h.commit_frame(vec![CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(13),
+        CborValue::Array(vec![origin.clone(), CborValue::Array(lease_inputs.clone())]),
+    ])])
+    .unwrap();
+
+    let rec_pay_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Text("acme".into()),
+        h.runner.kid.to_cbor(),
+        CborValue::Text("build:app".into()),
+        cspec_id.to_cbor(),
+        CborValue::Uint(1),
+        CborValue::Text("linux-x86_64".into()),
+        CborValue::Text("default".into()),
+        tree1.to_cbor(),
+        sman_id.to_cbor(),
+        CborValue::Null,
+        CborValue::Bool(false),
+        CborValue::Uint(0),
+        efp_id.to_cbor(),
+        CborValue::Uint(0),
+        CborValue::Bool(true),
+        CborValue::Bool(true),
+        CborValue::Uint(1),
+        CborValue::Map(vec![]),
+        CborValue::Null,
+        CborValue::Uint(h.clock_ms),
+        CborValue::Uint(h.clock_ms + 5),
+        CborValue::Null,
+    ]))
+    .unwrap();
+    let rec_sig = h.runner.sign(domains::RECEIPT, &rec_pay_cbor);
+    let rec_outer_val = CborValue::Array(vec![
+        CborValue::Bytes(rec_pay_cbor.clone()),
+        rec_sig.to_cbor(),
+    ]);
+    let rec_outer_cbor = cbor_encode(&rec_outer_val).unwrap();
+    let rec_id = domain_digest(B3, domains::RECEIPT, &rec_pay_cbor);
+
+    let s_pay_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        origin.clone(),
+        CborValue::Array(lease_inputs),
+        CborValue::Array(vec![CborValue::Uint(0), rec_outer_val]),
+    ]))
+    .unwrap();
+    let s_sig = h.runner.sign(domains::SETTLEMENT, &s_pay_cbor);
+    let s_outer_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Bytes(s_pay_cbor.clone()),
+        s_sig.to_cbor(),
+    ]))
+    .unwrap();
+    let sid = domain_digest(B3, domains::SETTLEMENT, &s_pay_cbor);
+    let sp_seq = h.alloc_ulid();
+    let sp_meta = h.store.add_pack(
+        &acme,
+        PackKind::TreePack,
+        sp_seq,
+        &[
+            (sman_id, MemberKind::ScopeManifest, &sman_cbor),
+            (sid.clone(), MemberKind::SignedJobSettlement, &s_outer_cbor),
+            (rec_id.clone(), MemberKind::SignedReceipt, &rec_outer_cbor),
+        ],
+    );
+    h.commit_frame(vec![CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(14),
+        CborValue::Array(vec![
+            sid.to_cbor(),
+            origin,
+            CborValue::Uint(0),
+            rec_id.to_cbor(),
+            CborValue::Null,
+            CborValue::Array(vec![sp_meta.to_cbor()]),
+        ]),
+    ])])
+    .unwrap();
+
+    // Frame A: PublishRelease on empty_track with required_release_checks == [].
+    let rel_ulid = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, h.alloc_ulid()).unwrap();
+    let idem_rel = h.next_id("pub_rel");
+    let rel_bundle = CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Text("acme".into()),
+        CborValue::Text(rel_ulid.as_str().into()),
+        CborValue::Text("empty_track".into()),
+        rev1.to_cbor(),
+        tree1.to_cbor(),
+        pol_dig.to_cbor(),
+        rec_id.to_cbor(),
+        efp_id.to_cbor(),
+        CborValue::Map(vec![]),
+        CborValue::Array(vec![
+            CborValue::Text("usr_alice".into()),
+            CborValue::Uint(0),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Null,
+            CborValue::Null,
+            CborValue::Text("thr_rel_pub".into()),
+            CborValue::Null,
+            CborValue::Null,
+        ]),
+        CborValue::Map(vec![]),
+        CborValue::Array(vec![]), // required_release_checks = []
+    ]);
+    let mut pr_sub = vec![
+        rel_bundle,
+        CborValue::Array(vec![
+            packs1[0].to_cbor(),
+            packs1[1].to_cbor(),
+            sp_meta.to_cbor(),
+        ]),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text(idem_rel.clone()),
+        CborValue::Null,
+        CborValue::Null,
+    ];
+    let pr_body_hash = vec![CborValue::Uint(0), CborValue::Array(pr_sub.clone())];
+    let rh_pr = compute_logged_request_hash(B3, Some("acme"), 18, &pr_body_hash).unwrap();
+    pr_sub[5] = rh_pr.to_cbor();
+    pr_sub[6] = h.sign_direct_cauth(
+        &h.alice,
+        "acme",
+        18,
+        "usr_alice",
+        "usr_alice",
+        &idem_rel,
+        &rh_pr,
+    );
+    h.commit_frame(vec![CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(18),
+        CborValue::Array(vec![CborValue::Uint(0), CborValue::Array(pr_sub)]),
+    ])])
+    .unwrap();
+
+    // PS-MUT-REL-01 & ReleaseHistory.lean: MUST start in PendingChecks (0), NEVER Verified (1)!
+    let rkey = ("acme".to_owned(), rel_ulid.as_str().to_owned());
+    assert_eq!(
+        h.state.releases[&rkey].status, 0,
+        "PublishRelease with empty required_release_checks MUST enter PendingChecks (0)"
+    );
+
+    let promote_entry = |new_status: u64, evs: Vec<CborValue>| -> CborValue {
+        CborValue::Array(vec![
+            CborValue::Text("acme".into()),
+            CborValue::Uint(18),
+            CborValue::Array(vec![
+                CborValue::Uint(1),
+                CborValue::Array(vec![
+                    CborValue::Text(rel_ulid.as_str().into()),
+                    CborValue::Uint(new_status),
+                    CborValue::Array(evs),
+                ]),
+            ]),
+        ])
+    };
+
+    // Non-empty evidence for Verified on 0-check release -> REJECTED!
+    assert!(
+        h.commit_frame(vec![promote_entry(1, vec![rec_id.to_cbor()])])
+            .is_err()
+    );
+    // FailedChecks on 0-check release -> REJECTED!
+    assert!(h.commit_frame(vec![promote_entry(2, vec![])]).is_err());
+    assert!(
+        h.commit_frame(vec![promote_entry(2, vec![sid.to_cbor()])])
+            .is_err()
+    );
+    assert_eq!(h.state.releases[&rkey].status, 0);
+
+    // Explicit PromoteOrFailRelease(Verified, []) -> SUCCEEDS and sets status == 1 (Verified)!
+    h.commit_frame(vec![promote_entry(1, vec![])]).unwrap();
+    assert_eq!(h.state.releases[&rkey].status, 1);
+
+    // Second promotion on an already-Verified release -> REJECTED!
+    assert!(h.commit_frame(vec![promote_entry(1, vec![])]).is_err());
 }

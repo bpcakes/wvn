@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   rust:
-    name: Rust Ring 0 workspace
+    name: Rust Ring 0 workspace (Ubuntu)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +24,63 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run Rust test suite
         run: cargo test --workspace
+
+  pqc-interop:
+    name: Real OpenSSL PQC & 16-frame reference interop (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install OpenSSL 3.5+ and zstd
+        run: |
+          brew install openssl@3 zstd
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin"
+          echo "$OPENSSL_BIN" >> "$GITHUB_PATH"
+          echo "OPENSSL=$OPENSSL_BIN/openssl" >> "$GITHUB_ENV"
+          "$OPENSSL_BIN/openssl" version
+      - name: Run workspace tests with required FIPS 204/205 PQC
+        env:
+          WVN_REQUIRE_PQC: "1"
+        run: cargo test --workspace
+      - name: Verify live 16-frame Python/Rust store and 4 portable bundles
+        env:
+          WVN_REQUIRE_PQC: "1"
+        run: cargo test --release -p wvn-sim --test replay_e2e rust_replays_reference_16_frame_store_and_4_bundles -- --ignored --nocapture
+
+  lean-oracle:
+    name: Lean 4 wvn-spec-oracle differential verification (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install OpenSSL 3.5+, zstd, and interop packages
+        run: |
+          brew install openssl@3 zstd
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin"
+          echo "$OPENSSL_BIN" >> "$GITHUB_PATH"
+          echo "OPENSSL=$OPENSSL_BIN/openssl" >> "$GITHUB_ENV"
+          "$OPENSSL_BIN/openssl" version
+          python3 -m pip install blake3==1.0.12 zstandard==0.26.0
+      - name: Install Lean 4 toolchain from formal/lean-toolchain
+        run: |
+          TOOLCHAIN="$(cat formal/lean-toolchain)"
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+      - name: Build native wvn-spec-oracle and run Rust differential checks
+        run: |
+          ORACLE="$RUNNER_TEMP/wvn-spec-oracle"
+          python3 -B formal/check.py --build-oracle "$ORACLE"
+          WVN_SPEC_ORACLE="$ORACLE" cargo test --release -p wvn-sim --test native_oracle -- --ignored --nocapture
 
   formal-status:
     name: Formal record & inventory check

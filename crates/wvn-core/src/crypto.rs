@@ -920,3 +920,122 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     }
     out
 }
+
+/// Incremental streaming SHA-384 / SHA-512 state (`O(1)` memory).
+#[derive(Debug, Clone)]
+struct Sha512FamilyHasher {
+    state: [u64; 8],
+    buf: [u8; 128],
+    buf_len: usize,
+    total_bytes: u128,
+}
+
+impl Sha512FamilyHasher {
+    fn new(iv: [u64; 8]) -> Self {
+        Self {
+            state: iv,
+            buf: [0u8; 128],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
+        if self.buf_len > 0 {
+            let take = (128 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 128 {
+                let blk = self.buf;
+                sha512_compress(&mut self.state, &blk);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(128);
+        for chunk in &mut chunks {
+            let mut blk = [0u8; 128];
+            blk.copy_from_slice(chunk);
+            sha512_compress(&mut self.state, &blk);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    fn finalize_words(mut self) -> [u64; 8] {
+        let mut pad = [0u8; 256];
+        pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        pad[self.buf_len] = 0x80;
+        let total_len = if self.buf_len < 112 { 128 } else { 256 };
+        let bit_len = self.total_bytes * 8;
+        pad[total_len - 16..total_len].copy_from_slice(&bit_len.to_be_bytes());
+        let mut b0 = [0u8; 128];
+        b0.copy_from_slice(&pad[..128]);
+        sha512_compress(&mut self.state, &b0);
+        if total_len == 256 {
+            let mut b1 = [0u8; 128];
+            b1.copy_from_slice(&pad[128..256]);
+            sha512_compress(&mut self.state, &b1);
+        }
+        self.state
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DigestHasherInner {
+    Blake3(Box<Blake3Hasher>),
+    Sha384(Sha512FamilyHasher),
+    Sha512(Sha512FamilyHasher),
+}
+
+/// Algorithm-agile incremental streaming digest hasher (`BLAKE3-256`, `SHA-384`, `SHA-512`)
+/// using strictly `O(1)` memory for verifying multi-chunk blobs without full-blob joining.
+#[derive(Debug, Clone)]
+pub struct DigestHasher(DigestHasherInner);
+
+impl DigestHasher {
+    #[must_use]
+    pub fn new(alg: HashAlg) -> Self {
+        Self(match alg {
+            HashAlg::Blake3_256 => DigestHasherInner::Blake3(Box::default()),
+            HashAlg::Sha384 => DigestHasherInner::Sha384(Sha512FamilyHasher::new(SHA384_IV)),
+            HashAlg::Sha512 => DigestHasherInner::Sha512(Sha512FamilyHasher::new(SHA512_IV)),
+        })
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        match &mut self.0 {
+            DigestHasherInner::Blake3(h) => h.update(data),
+            DigestHasherInner::Sha384(h) | DigestHasherInner::Sha512(h) => h.update(data),
+        }
+    }
+
+    #[must_use]
+    pub fn finalize(self) -> Digest {
+        match self.0 {
+            DigestHasherInner::Blake3(h) => {
+                Digest::new(HashAlg::Blake3_256, h.finalize().to_vec()).expect("32-byte BLAKE3-256")
+            }
+            DigestHasherInner::Sha384(h) => {
+                let words = h.finalize_words();
+                let mut out = [0u8; 48];
+                for (i, w) in words.iter().take(6).enumerate() {
+                    out[8 * i..8 * i + 8].copy_from_slice(&w.to_be_bytes());
+                }
+                Digest::new(HashAlg::Sha384, out.to_vec()).expect("48-byte SHA-384")
+            }
+            DigestHasherInner::Sha512(h) => {
+                let words = h.finalize_words();
+                let mut out = [0u8; 64];
+                for (i, w) in words.iter().enumerate() {
+                    out[8 * i..8 * i + 8].copy_from_slice(&w.to_be_bytes());
+                }
+                Digest::new(HashAlg::Sha512, out.to_vec()).expect("64-byte SHA-512")
+            }
+        }
+    }
+}

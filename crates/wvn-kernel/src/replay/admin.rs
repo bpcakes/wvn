@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use wvn_cas::{CatalogedPackMeta, RetiredPackRef, parse_pack_physical_key};
+use wvn_cas::{CatalogedPackMeta, parse_pack_physical_key};
 use wvn_core::cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
 use wvn_core::crypto::{
     Digest, HashAlg, PqcVerifier, Signature, VerifyingKey, domain_digest, domains,
@@ -14,9 +14,11 @@ use crate::auth::{
     OperationKind, SelfRotationSubject, VerifiedCallerAuth, compute_logged_request_hash,
     operation_permission, verify_signed_admin_cmd, verify_token_chain,
 };
+use crate::content::{MemberStore, PackCut};
 
-use super::JournalReplayState;
+use super::redaction::verify_pack_rewrite_closure;
 use super::undo::{UndoLog, UndoOp};
+use super::{FramePackOverlay, JournalReplayState};
 
 impl JournalReplayState {
     pub(super) fn record_idem(
@@ -77,12 +79,17 @@ impl JournalReplayState {
         Ok(rhash)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn register_added_pack(
         &mut self,
         undo: &mut UndoLog,
         repo_id: &str,
         raw_pm: &CborValue,
         frame_epoch: u64,
+        ord: u64,
+        filter_repo: Option<&str>,
+        frame_packs: &mut FramePackOverlay,
+        members: Option<&dyn MemberStore>,
     ) -> Result<CatalogedPackMeta> {
         let pm = CatalogedPackMeta::from_cbor(raw_pm)?;
         let repo_alg = *self
@@ -109,6 +116,21 @@ impl JournalReplayState {
             ));
         }
         undo.push(UndoOp::SeenPackUlid(ulid, false));
+        if filter_repo.is_none_or(|f| f == repo_id) {
+            if let Some(store) = members {
+                let mset = store.verify_registered_pack(repo_id, &pm, ord)?;
+                if let Some(already_red) = self.live_redacted_by_repo.get(repo_id) {
+                    for (mid, _) in &mset {
+                        if already_red.contains(mid) {
+                            return Err(CoreError::protocol(
+                                "ERR_REDACTED_CONTENT_REINTRODUCED",
+                                "pack contains previously redacted digest",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let prev = self
             .active_packs
             .entry(repo_id.to_owned())
@@ -119,6 +141,11 @@ impl JournalReplayState {
             pm.physical_key.clone(),
             prev,
         ));
+        frame_packs
+            .added_by_repo
+            .entry(repo_id.to_owned())
+            .or_default()
+            .insert(pm.physical_key.clone());
         Ok(pm)
     }
 
@@ -384,12 +411,9 @@ impl JournalReplayState {
         if inner_arr.len() != 7 {
             return Err(CoreError::InvalidFrame("malformed RotateKey inner".into()));
         }
-        let sub_pair = inner_arr[6].as_array()?[1].as_array()?[0].as_array()?;
-        if sub_pair.len() != 2 {
-            return Err(CoreError::InvalidFrame(
-                "malformed RotateKey subject".into(),
-            ));
-        }
+        let op_pair = super::cbor_arr_exact(&inner_arr[6], 2, "RotateKey op")?;
+        let op_body = super::cbor_arr_exact(&op_pair[1], 3, "RotateKey body")?;
+        let sub_pair = super::cbor_arr_exact(&op_body[0], 2, "RotateKey subject")?;
         let sub_kind = u8::try_from(sub_pair[0].as_u64()?)
             .map_err(|_| CoreError::InvalidFrame("invalid RotateKey subject_kind".into()))?;
         let sub_id = sub_pair[1].as_text()?;
@@ -655,12 +679,9 @@ impl JournalReplayState {
             ));
         }
         let inner_val = cbor_decode(outer[0].as_bytes()?)?;
-        let grant_pair = inner_val.as_array()?[6].as_array()?[1].as_array()?;
-        if grant_pair.len() != 2 {
-            return Err(CoreError::InvalidFrame(
-                "SetAccessGrant payload must be [grant_kind, grant_body]".into(),
-            ));
-        }
+        let inner_arr = super::cbor_arr_exact(&inner_val, 7, "SetAccessGrant inner")?;
+        let op_pair = super::cbor_arr_exact(&inner_arr[6], 2, "SetAccessGrant op")?;
+        let grant_pair = super::cbor_arr_exact(&op_pair[1], 2, "SetAccessGrant payload")?;
         let gk = grant_pair[0].as_u64()?;
         let gb = grant_pair[1].as_array()?;
 
@@ -1029,7 +1050,10 @@ impl JournalReplayState {
         h_ep: u64,
         h_clock: u64,
         h_node: &str,
+        filter_repo: Option<&str>,
+        frame_packs: &mut FramePackOverlay,
         verifier: &dyn PqcVerifier,
+        members: Option<&dyn MemberStore>,
     ) -> Result<()> {
         let body = body_val.as_array()?;
         if body.len() != 8 {
@@ -1156,39 +1180,40 @@ impl JournalReplayState {
             if !self.repos.contains(repo) {
                 return Err(CoreError::InvalidFrame(format!("unknown repo {repo:?}")));
             }
-            for pm in m_added {
-                self.register_added_pack(undo, repo, pm, h_ep)?;
-            }
-            if !m_retired.is_empty() {
+            let in_scope = filter_repo.is_none_or(|f| f == repo);
+            let (parsed_rrefs, all_retired_members) = if !m_retired.is_empty() {
                 if m_ns != "sys.packs" {
                     return Err(CoreError::InvalidFrame(
                         "only sys.packs ModuleEvent may retire packs".into(),
                     ));
                 }
+                self.validate_retired_pack_refs(
+                    repo,
+                    m_retired,
+                    in_scope,
+                    members,
+                    "ConsolidatePacks",
+                )?
+            } else {
+                (Vec::new(), BTreeSet::new())
+            };
+
+            for pm in m_added {
+                self.register_added_pack(
+                    undo,
+                    repo,
+                    pm,
+                    h_ep,
+                    ord,
+                    filter_repo,
+                    frame_packs,
+                    members,
+                )?;
+            }
+
+            if !parsed_rrefs.is_empty() {
                 undo.push(UndoOp::TruncateRetiredRefs(self.retired_refs.len()));
-                for rr_val in m_retired {
-                    let rr = RetiredPackRef::from_cbor(rr_val)?;
-                    if rr.repo_id.as_str() != repo {
-                        return Err(CoreError::InvalidPack(
-                            "ConsolidatePacks cross-repo RetiredPackRef".into(),
-                        ));
-                    }
-                    let apm = self
-                        .active_packs
-                        .get(repo)
-                        .and_then(|m| m.get(&rr.physical_key))
-                        .ok_or_else(|| {
-                            CoreError::InvalidPack(
-                                "ConsolidatePacks retiring non-active pack".into(),
-                            )
-                        })?;
-                    if (rr.pack_kind, rr.hash_alg, &rr.widx_digest)
-                        != (apm.pack_kind, apm.hash_alg, &apm.widx_digest)
-                    {
-                        return Err(CoreError::InvalidPack(
-                            "ConsolidatePacks RetiredPackRef widx_digest mismatch".into(),
-                        ));
-                    }
+                for rr in &parsed_rrefs {
                     let prev = self
                         .active_packs
                         .get_mut(repo)
@@ -1199,9 +1224,32 @@ impl JournalReplayState {
                         rr.physical_key.clone(),
                         prev,
                     ));
+                    frame_packs
+                        .retired_by_repo
+                        .entry(repo.to_owned())
+                        .or_default()
+                        .insert(rr.physical_key.clone());
                     let prev_ord = self.retired_at_ordinal.insert(rr.physical_key.clone(), ord);
                     undo.push(UndoOp::RetiredAtOrdinal(rr.physical_key.clone(), prev_ord));
-                    self.retired_refs.push(rr);
+                    self.retired_refs.push(rr.clone());
+                }
+
+                if in_scope {
+                    if let Some(store) = members {
+                        let cur_active = PackCut::from_active_map(self.active_packs.get(repo));
+                        let empty_red = BTreeSet::new();
+                        let excluded = self.live_redacted_by_repo.get(repo).unwrap_or(&empty_red);
+                        verify_pack_rewrite_closure(
+                            store,
+                            repo,
+                            ord,
+                            &parsed_rrefs,
+                            &all_retired_members,
+                            excluded,
+                            &cur_active,
+                            "ConsolidatePacks",
+                        )?;
+                    }
                 }
             }
         }

@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use wvn_cas::{MemberKind, fastcdc_cut};
+use wvn_cas::{CatalogedPackMeta, FastCdcSplitter, MemberKind};
 use wvn_core::bounds::{BoundedSqlInt, FASTCDC_MAX};
 use wvn_core::cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
-use wvn_core::crypto::{Digest, HashAlg, digest_bytes, domain_digest, domains};
+use wvn_core::crypto::{Digest, DigestHasher, HashAlg, domain_digest, domains};
 use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{validate_scoped_id, validate_segment_id, validate_slash_id};
 use wvn_core::unicode17::{is_nfc_u17, simple_casefold_u17, validate_repo_path};
@@ -29,11 +29,103 @@ pub const MAX_TREE_EXPANDED_INLINE_BYTES: u64 = 268_435_456;
 /// Parsed `.widx` `(member_id_bytes, MemberKind)` membership set for one pack.
 pub type PackMemberSet = BTreeSet<(Vec<u8>, MemberKind)>;
 
+/// Zero-clone membership view over the set of pack `physical_key`s visible to one repository at
+/// a journal ordinal (`pre_frame_active_packs ∪ entry_added_packs`), avoiding O(N^2) per-frame
+/// cloning of `active_packs` keys (`PS-CORE-05`).
+#[derive(Debug, Clone, Copy)]
+pub struct PackCut<'a> {
+    active_map: Option<&'a BTreeMap<String, CatalogedPackMeta>>,
+    key_set: Option<&'a BTreeSet<String>>,
+    frame_excluded: Option<&'a BTreeSet<String>>,
+    frame_retired: Option<&'a BTreeSet<String>>,
+    own_added: &'a [String],
+}
+
+impl<'a> PackCut<'a> {
+    /// Build a zero-clone pre-frame cut from the current `active_packs[repo]` map minus packs
+    /// added earlier in the same frame, union packs retired earlier in the same frame and packs
+    /// explicitly added by this entry.
+    #[must_use]
+    pub const fn new(
+        active_map: Option<&'a BTreeMap<String, CatalogedPackMeta>>,
+        frame_excluded: Option<&'a BTreeSet<String>>,
+        frame_retired: Option<&'a BTreeSet<String>>,
+        own_added: &'a [String],
+    ) -> Self {
+        Self {
+            active_map,
+            key_set: None,
+            frame_excluded,
+            frame_retired,
+            own_added,
+        }
+    }
+
+    /// Build a zero-clone cut matching the exact current `active_packs[repo]` map.
+    #[must_use]
+    pub const fn from_active_map(
+        active_map: Option<&'a BTreeMap<String, CatalogedPackMeta>>,
+    ) -> Self {
+        Self {
+            active_map,
+            key_set: None,
+            frame_excluded: None,
+            frame_retired: None,
+            own_added: &[],
+        }
+    }
+
+    /// Build a cut from an explicit `BTreeSet<String>` of pack keys (convenient for unit tests).
+    #[must_use]
+    pub const fn from_key_set(key_set: &'a BTreeSet<String>) -> Self {
+        Self {
+            active_map: None,
+            key_set: Some(key_set),
+            frame_excluded: None,
+            frame_retired: None,
+            own_added: &[],
+        }
+    }
+
+    /// Extend this cut with an additional slice of pack keys without cloning the base map.
+    #[must_use]
+    pub const fn with_extra(self, own_added: &'a [String]) -> Self {
+        Self { own_added, ..self }
+    }
+
+    /// Whether `physical_key` belongs to this visibility cut.
+    #[must_use]
+    pub fn contains(&self, physical_key: &str) -> bool {
+        if self.own_added.iter().any(|k| k == physical_key) {
+            return true;
+        }
+        if self
+            .frame_retired
+            .is_some_and(|retired| retired.contains(physical_key))
+        {
+            return true;
+        }
+        if self
+            .frame_excluded
+            .is_some_and(|excl| excl.contains(physical_key))
+        {
+            return false;
+        }
+        if let Some(m) = self.active_map {
+            return m.contains_key(physical_key);
+        }
+        if let Some(s) = self.key_set {
+            return s.contains(physical_key);
+        }
+        false
+    }
+}
+
 /// Sans-IO historical pack member resolver injected into `JournalReplayState` for the complete
 /// content-aware 2050 verification pass (`PS-CORE-05`).
 pub trait MemberStore {
     /// Resolve `(repo_id, member_id, kind)` strictly at journal ordinal `ordinal` against
-    /// `visible_pack_keys` (active packs at `ordinal` union any packs added by the entry).
+    /// `visible_packs` (active packs at `ordinal` union any packs added by the entry).
     #[allow(clippy::too_many_arguments)]
     fn resolve_member(
         &self,
@@ -41,12 +133,12 @@ pub trait MemberStore {
         member_id: &[u8],
         kind: MemberKind,
         ordinal: u64,
-        visible_pack_keys: &BTreeSet<String>,
+        visible_packs: &PackCut<'_>,
         allow_future_redaction: bool,
         allow_already_redacted: bool,
     ) -> Result<Option<Vec<u8>>>;
 
-    /// Check whether `(repo_id, member_id, kind)` exists in `visible_pack_keys` at `ordinal`
+    /// Check whether `(repo_id, member_id, kind)` exists in `visible_packs` at `ordinal`
     /// without decoding member bytes.
     fn member_in_cut(
         &self,
@@ -54,7 +146,7 @@ pub trait MemberStore {
         member_id: &[u8],
         kind: MemberKind,
         ordinal: u64,
-        visible_pack_keys: &BTreeSet<String>,
+        visible_packs: &PackCut<'_>,
     ) -> bool;
 
     /// Ordinal at which `(repo_id, member_id)` was redacted in this history, if any.
@@ -62,6 +154,17 @@ pub trait MemberStore {
 
     /// Parsed `.widx` `(member_id, MemberKind)` set for a surviving or `RetiredWidx`-archived pack.
     fn pack_member_set(&self, repo_id: &str, physical_key: &str) -> Result<Option<PackMemberSet>>;
+
+    /// Verify that a pack registered at `ordinal` exists in the store (either surviving or
+    /// `RetiredWidx`-archived with `retire_ordinal > ordinal`), matches its `.widx` dimensions
+    /// (`pack_kind`, `hash_alg`, `widx_digest`, `entry_count`, `pack_size_bytes`, `index_offset`,
+    /// `index_len`), and return its verified member set for registration-time checks.
+    fn verify_registered_pack(
+        &self,
+        repo_id: &str,
+        meta: &CatalogedPackMeta,
+        ordinal: u64,
+    ) -> Result<PackMemberSet>;
 }
 
 /// Whether `kind` is a `DataPack` member kind eligible for `RedactContent` (`{3, 4, 5}`).
@@ -93,10 +196,13 @@ pub enum FlatEntry {
 }
 
 /// Complete recursively verified Merkle `Tree` closure (`PS-WIRE-TREE-01`).
+///
+/// Retains ONLY structural `FlatEntry` metadata — never full file payloads (`PS-CORE-05`).
+/// Callers needing bytes for specific paths (`.wvn/policy.*`, 3-way differing paths, `ProseGuard`)
+/// resolve them lazily on demand via [`resolve_flat_file_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedTreeClosure {
     pub flat_files: BTreeMap<String, FlatEntry>,
-    pub file_bytes: BTreeMap<String, Option<Vec<u8>>>,
     pub total_dirs: u64,
     pub has_conflicts: bool,
 }
@@ -111,7 +217,7 @@ pub fn resolve_member_checked(
     digest: &Digest,
     kind: MemberKind,
     ordinal: u64,
-    visible_pack_keys: &BTreeSet<String>,
+    visible_packs: &PackCut<'_>,
     allow_future_redaction: bool,
     allow_already_redacted: bool,
 ) -> Result<Option<Vec<u8>>> {
@@ -133,14 +239,78 @@ pub fn resolve_member_checked(
         digest.bytes(),
         kind,
         ordinal,
-        visible_pack_keys,
+        visible_packs,
         allow_future_redaction,
         allow_already_redacted,
     )
 }
 
-/// Verify a `WholeBlob` (`<= 256 KiB`) or `ChunkManifest` + `FastCDCChunk` (`>= 262,145 B`) closure,
-/// enforcing pinned normalized FastCDC boundaries whenever all chunks are unredacted (`PS-WIRE-PACK-03`).
+/// Lazily resolve one `FlatEntry::File`'s payload bytes on demand from `MemberStore`.
+///
+/// - Returns `Ok(None)` when `entry` is absent, not a regular file, chunked while
+///   `allow_chunked == false`, already redacted when `allow_already_redacted == true`, or
+///   future-redacted when `allow_future_redaction == true`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_flat_file_bytes(
+    store: &dyn MemberStore,
+    live_redacted: Option<&BTreeSet<Vec<u8>>>,
+    repo_id: &str,
+    repo_alg: HashAlg,
+    entry: Option<&FlatEntry>,
+    ordinal: u64,
+    visible_packs: &PackCut<'_>,
+    allow_future_redaction: bool,
+    allow_already_redacted: bool,
+    allow_chunked: bool,
+) -> Result<Option<Vec<u8>>> {
+    let Some(FlatEntry::File(f)) = entry else {
+        return Ok(None);
+    };
+    if f.is_chunked && !allow_chunked {
+        return Ok(None);
+    }
+    if allow_already_redacted
+        && store
+            .redacted_at_ordinal(repo_id, f.blob_id.bytes())
+            .is_some_and(|r_ord| r_ord <= ordinal)
+    {
+        return Ok(None);
+    }
+    if !f.is_chunked {
+        return resolve_member_checked(
+            store,
+            live_redacted,
+            repo_id,
+            repo_alg,
+            &f.blob_id,
+            MemberKind::WholeBlob,
+            ordinal,
+            visible_packs,
+            allow_future_redaction,
+            allow_already_redacted,
+        );
+    }
+    let (_, bytes) = verify_blob_closure(
+        store,
+        live_redacted,
+        repo_id,
+        repo_alg,
+        &f.blob_id,
+        &f.repr_id,
+        true,
+        f.size_bytes,
+        ordinal,
+        visible_packs,
+        allow_future_redaction,
+        allow_already_redacted,
+        true,
+    )?;
+    Ok(bytes)
+}
+
+/// Verify a `WholeBlob` (`<= 256 KiB`) or `ChunkManifest` + `FastCDCChunk` (`>= 262,145 B`) closure
+/// in streaming `O(1)` memory when `collect_bytes == false`, enforcing pinned normalized FastCDC
+/// boundaries and whole-blob digest equality whenever all chunks are unredacted (`PS-WIRE-PACK-03`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_blob_closure(
     store: &dyn MemberStore,
@@ -152,9 +322,10 @@ pub fn verify_blob_closure(
     is_chunked: bool,
     size_bytes: u64,
     ordinal: u64,
-    visible_pack_keys: &BTreeSet<String>,
+    visible_packs: &PackCut<'_>,
     allow_future_redaction: bool,
     allow_already_redacted: bool,
+    collect_bytes: bool,
 ) -> Result<(PackMemberSet, Option<Vec<u8>>)> {
     let _ = BoundedSqlInt::new(size_bytes)?;
     let mut used = PackMemberSet::new();
@@ -172,7 +343,7 @@ pub fn verify_blob_closure(
             blob_id,
             MemberKind::WholeBlob,
             ordinal,
-            visible_pack_keys,
+            visible_packs,
             allow_future_redaction,
             allow_already_redacted,
         )?;
@@ -184,7 +355,7 @@ pub fn verify_blob_closure(
             }
         }
         used.insert((blob_id.bytes().to_vec(), MemberKind::WholeBlob));
-        return Ok((used, raw));
+        return Ok((used, if collect_bytes { raw } else { None }));
     }
 
     if size_bytes <= WHOLE_BLOB_MAX_BYTES {
@@ -200,7 +371,7 @@ pub fn verify_blob_closure(
         repr_id,
         MemberKind::ChunkManifest,
         ordinal,
-        visible_pack_keys,
+        visible_packs,
         false,
         allow_already_redacted,
     )?
@@ -227,7 +398,14 @@ pub fn verify_blob_closure(
     }
 
     let mut tot = 0u64;
-    let mut joined: Option<Vec<u8>> = Some(Vec::new());
+    let mut hasher: Option<DigestHasher> = Some(DigestHasher::new(repo_alg));
+    let mut splitter: Option<FastCdcSplitter> = Some(FastCdcSplitter::new());
+    let mut actual_lens: Vec<usize> = Vec::with_capacity(chunks_arr.len());
+    let mut joined: Option<Vec<u8>> = if collect_bytes {
+        Some(Vec::new())
+    } else {
+        None
+    };
     let mut declared_lens = Vec::with_capacity(chunks_arr.len());
     for pair in chunks_arr {
         let pa = pair.as_array()?;
@@ -252,7 +430,7 @@ pub fn verify_blob_closure(
             &cid,
             MemberKind::FastCdcChunk,
             ordinal,
-            visible_pack_keys,
+            visible_packs,
             allow_future_redaction,
             allow_already_redacted,
         )?;
@@ -263,11 +441,19 @@ pub fn verify_blob_closure(
                         "FastCDCChunk length mismatch".into(),
                     ));
                 }
+                if let Some(ref mut h) = hasher {
+                    h.update(&bytes);
+                }
+                if let Some(ref mut s) = splitter {
+                    s.feed(&bytes, &mut actual_lens);
+                }
                 if let Some(ref mut acc) = joined {
                     acc.extend_from_slice(&bytes);
                 }
             }
             None => {
+                hasher = None;
+                splitter = None;
                 joined = None;
             }
         }
@@ -281,14 +467,14 @@ pub fn verify_blob_closure(
             "ChunkManifest total_size_bytes mismatch".into(),
         ));
     }
-    if let Some(ref full) = joined {
-        if &digest_bytes(repo_alg, full) != blob_id {
+    if let (Some(h), Some(s)) = (hasher, splitter) {
+        if &h.finalize() != blob_id {
             return Err(CoreError::InvalidPack(
-                "ChunkManifest whole_blob_id disagrees with joined chunk bytes".into(),
+                "ChunkManifest whole_blob_id disagrees with streamed chunk bytes".into(),
             ));
         }
-        let cuts: Vec<usize> = fastcdc_cut(full).into_iter().map(|(a, b)| b - a).collect();
-        if cuts != declared_lens {
+        s.finish(&mut actual_lens);
+        if actual_lens != declared_lens {
             return Err(CoreError::protocol(
                 "ERR_NON_CANONICAL_FASTCDC_CUTS",
                 "ChunkManifest cuts disagree with pinned normalized FastCDC",
@@ -311,8 +497,9 @@ pub fn resolve_whole_or_chunked_blob(
     repo_alg: HashAlg,
     dig: &Digest,
     ordinal: u64,
-    visible_pack_keys: &BTreeSet<String>,
+    visible_packs: &PackCut<'_>,
     allow_future_redaction: bool,
+    collect_bytes: bool,
 ) -> Result<ResolvedBlobClosure> {
     if dig.alg() != repo_alg {
         return Err(CoreError::InvalidPack(
@@ -324,14 +511,14 @@ pub fn resolve_whole_or_chunked_blob(
         dig.bytes(),
         MemberKind::ChunkManifest,
         ordinal,
-        visible_pack_keys,
+        visible_packs,
     );
     let has_k3 = store.member_in_cut(
         repo_id,
         dig.bytes(),
         MemberKind::WholeBlob,
         ordinal,
-        visible_pack_keys,
+        visible_packs,
     );
     if has_k2 {
         if has_k3 {
@@ -347,7 +534,7 @@ pub fn resolve_whole_or_chunked_blob(
             dig,
             MemberKind::ChunkManifest,
             ordinal,
-            visible_pack_keys,
+            visible_packs,
             false,
             false,
         )?
@@ -378,9 +565,10 @@ pub fn resolve_whole_or_chunked_blob(
             true,
             total_sz,
             ordinal,
-            visible_pack_keys,
+            visible_packs,
             allow_future_redaction,
             false,
+            collect_bytes,
         )?;
         let mut blob_ids = BTreeSet::new();
         blob_ids.insert(dig.bytes().to_vec());
@@ -400,7 +588,7 @@ pub fn resolve_whole_or_chunked_blob(
         dig,
         MemberKind::WholeBlob,
         ordinal,
-        visible_pack_keys,
+        visible_packs,
         allow_future_redaction,
         false,
     )?;
@@ -408,11 +596,11 @@ pub fn resolve_whole_or_chunked_blob(
     used.insert((dig.bytes().to_vec(), MemberKind::WholeBlob));
     let mut blob_ids = BTreeSet::new();
     blob_ids.insert(dig.bytes().to_vec());
-    Ok((used, blob_ids, raw))
+    Ok((used, blob_ids, if collect_bytes { raw } else { None }))
 }
 
 /// Recursively verify every `Tree` (`kind = 1`) and `File`/`Conflict` blob (`kind = 2/3/4`)
-/// against `visible_pack_keys` at `ordinal`, enforcing sorting, NFC, Unicode 17 simple casefolding,
+/// against `visible_packs` at `ordinal`, enforcing sorting, NFC, Unicode 17 simple casefolding,
 /// conflict/submodule rollups, and DAG expansion limits (`PS-WIRE-TREE-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_tree_closure(
@@ -422,12 +610,11 @@ pub fn verify_tree_closure(
     repo_alg: HashAlg,
     root_tree_id: &Digest,
     ordinal: u64,
-    visible_pack_keys: &BTreeSet<String>,
+    visible_packs: &PackCut<'_>,
     allow_future_redaction: bool,
     allow_already_redacted: bool,
 ) -> Result<VerifiedTreeClosure> {
     let mut flat_files = BTreeMap::new();
-    let mut file_bytes = BTreeMap::new();
 
     #[allow(clippy::too_many_arguments)]
     fn walk(
@@ -438,11 +625,10 @@ pub fn verify_tree_closure(
         tid: &Digest,
         prefix: &str,
         ordinal: u64,
-        visible_pack_keys: &BTreeSet<String>,
+        visible_packs: &PackCut<'_>,
         allow_future_redaction: bool,
         allow_already_redacted: bool,
         flat_files: &mut BTreeMap<String, FlatEntry>,
-        file_bytes: &mut BTreeMap<String, Option<Vec<u8>>>,
     ) -> Result<(u64, u64, u64, bool, bool)> {
         let t_raw = resolve_member_checked(
             store,
@@ -452,7 +638,7 @@ pub fn verify_tree_closure(
             tid,
             MemberKind::Tree,
             ordinal,
-            visible_pack_keys,
+            visible_packs,
             false,
             allow_already_redacted,
         )?
@@ -545,7 +731,7 @@ pub fn verify_tree_closure(
                     let is_chk = ebody[2].as_bool()?;
                     let exe = ebody[3].as_bool()?;
                     let sz = BoundedSqlInt::new(ebody[4].as_u64()?)?.get();
-                    let (_, raw_b) = verify_blob_closure(
+                    let _ = verify_blob_closure(
                         store,
                         live_redacted,
                         repo_id,
@@ -555,12 +741,13 @@ pub fn verify_tree_closure(
                         is_chk,
                         sz,
                         ordinal,
-                        visible_pack_keys,
+                        visible_packs,
                         allow_future_redaction,
                         allow_already_redacted,
+                        false,
                     )?;
                     flat_files.insert(
-                        full_p.clone(),
+                        full_p,
                         FlatEntry::File(FlatFileInfo {
                             blob_id: bid,
                             repr_id: rid,
@@ -569,7 +756,6 @@ pub fn verify_tree_closure(
                             size_bytes: sz,
                         }),
                     );
-                    file_bytes.insert(full_p, raw_b);
                     exp_files += 1;
                     exp_bytes += fp_len + nb.len() as u64 + 80;
                 }
@@ -606,11 +792,10 @@ pub fn verify_tree_closure(
                         &ctid,
                         &full_p,
                         ordinal,
-                        visible_pack_keys,
+                        visible_packs,
                         allow_future_redaction,
                         allow_already_redacted,
                         flat_files,
-                        file_bytes,
                     )?;
                     if c_conf != actual_conf || c_sub != actual_sub {
                         return Err(CoreError::InvalidPack(
@@ -649,7 +834,7 @@ pub fn verify_tree_closure(
                         &ebody[0],
                         &ebody[1],
                         ordinal,
-                        visible_pack_keys,
+                        visible_packs,
                         allow_future_redaction,
                         allow_already_redacted,
                     )?;
@@ -691,15 +876,13 @@ pub fn verify_tree_closure(
         root_tree_id,
         "",
         ordinal,
-        visible_pack_keys,
+        visible_packs,
         allow_future_redaction,
         allow_already_redacted,
         &mut flat_files,
-        &mut file_bytes,
     )?;
     Ok(VerifiedTreeClosure {
         flat_files,
-        file_bytes,
         total_dirs,
         has_conflicts,
     })
@@ -733,7 +916,7 @@ fn validate_conflict_body(
     base_side: &CborValue,
     pos_sides: &CborValue,
     ordinal: u64,
-    visible_pack_keys: &BTreeSet<String>,
+    visible_packs: &PackCut<'_>,
     allow_future_redaction: bool,
     allow_already_redacted: bool,
 ) -> Result<()> {
@@ -802,9 +985,10 @@ fn validate_conflict_body(
                     is_chk,
                     sz,
                     ordinal,
-                    visible_pack_keys,
+                    visible_packs,
                     allow_future_redaction,
                     allow_already_redacted,
+                    false,
                 )?;
             }
             1 => {
@@ -840,7 +1024,7 @@ pub fn decode_file_change_set(
     repo_alg: HashAlg,
     fcset: &CborValue,
     ordinal: u64,
-    visible_pack_keys: &BTreeSet<String>,
+    visible_packs: &PackCut<'_>,
 ) -> Result<Vec<(String, CborValue)>> {
     let arr = fcset.as_array()?;
     if arr.len() != 2 {
@@ -872,7 +1056,7 @@ pub fn decode_file_change_set(
                     &pdig,
                     MemberKind::FileChangePage,
                     ordinal,
-                    visible_pack_keys,
+                    visible_packs,
                     false,
                     false,
                 )?
@@ -939,7 +1123,7 @@ pub fn apply_file_changes<F>(
     base_flat: &BTreeMap<String, FlatEntry>,
     fc_pairs: &[(String, CborValue)],
     ordinal: u64,
-    visible_pack_keys: &BTreeSet<String>,
+    visible_packs: &PackCut<'_>,
     has_prior_leaf: F,
 ) -> Result<(BTreeMap<String, FlatEntry>, BTreeSet<String>)>
 where
@@ -1013,7 +1197,7 @@ where
                         &lfs,
                         MemberKind::WholeBlob,
                         ordinal,
-                        visible_pack_keys,
+                        visible_packs,
                         true,
                         false,
                     )? {
@@ -1498,8 +1682,24 @@ pub fn seg_glob_match(rule: &str, path: &str) -> bool {
     dp[pn]
 }
 
+#[inline]
+const fn cbor_uint_len(v: u64) -> usize {
+    if v < 24 {
+        1
+    } else if v <= u8::MAX as u64 {
+        2
+    } else if v <= u16::MAX as u64 {
+        3
+    } else if v <= u32::MAX as u64 {
+        5
+    } else {
+        9
+    }
+}
+
 /// Pack `ScopeManifestPage`s greedily (`<= 65,536` items & `<= 24 MiB` CBOR/page, `<= 64` pages)
-/// and return the canonical `ScopeDigest` (`PS-WIRE-CHK-02`).
+/// in linear `O(N)` time using exact incremental canonical CBOR length accounting and return the
+/// canonical `ScopeDigest` (`PS-WIRE-CHK-02`).
 pub fn pack_scope_manifest_digest(
     sorted_entries: &[(String, CborValue)],
     sorted_dirs: &[(Option<String>, Vec<String>)],
@@ -1510,6 +1710,8 @@ pub fn pack_scope_manifest_digest(
     let mut di = 0usize;
     let ne = sorted_entries.len();
     let nd = sorted_dirs.len();
+    let mut pending_e: Option<(CborValue, CborValue, usize)> = None;
+    let mut pending_d: Option<(CborValue, usize)> = None;
 
     while ei < ne || di < nd || page_digests.is_empty() {
         let p_idx = page_digests.len();
@@ -1519,43 +1721,66 @@ pub fn pack_scope_manifest_digest(
                 "ScopeManifest exceeds 64 pages",
             ));
         }
+        // ScopeManifestPage = [1, p_idx, map(cur_e), arr(cur_d)]:
+        // 1 (4-elem array hdr) + 1 (Uint(1)) + cbor_uint_len(p_idx)
+        let fixed_hdr = 2 + cbor_uint_len(p_idx as u64);
         let mut cur_e: Vec<(CborValue, CborValue)> = Vec::new();
         let mut cur_d: Vec<CborValue> = Vec::new();
+        let mut e_bytes = 0usize;
+        let mut d_bytes = 0usize;
 
         while ei < ne && cur_e.len() < 65_536 {
-            cur_e.push((
-                CborValue::Text(sorted_entries[ei].0.clone()),
-                sorted_entries[ei].1.clone(),
-            ));
-            let trial = CborValue::Array(vec![
-                CborValue::Uint(1),
-                CborValue::Uint(p_idx as u64),
-                CborValue::Map(cur_e.clone()),
-                CborValue::Array(cur_d.clone()),
-            ]);
-            if cbor_encode(&trial)?.len() > MAX_SCOPE_PAGE_CBOR_BYTES {
-                cur_e.pop();
+            let (k_val, v_val, item_len) = match pending_e.take() {
+                Some(p) => p,
+                None => {
+                    let k = CborValue::Text(sorted_entries[ei].0.clone());
+                    let v = sorted_entries[ei].1.clone();
+                    let len = cbor_encode(&k)?.len() + cbor_encode(&v)?.len();
+                    (k, v, len)
+                }
+            };
+            let next_e_len = cur_e.len() + 1;
+            let next_e_bytes = e_bytes + item_len;
+            let trial_len = fixed_hdr
+                + cbor_uint_len(next_e_len as u64)
+                + next_e_bytes
+                + cbor_uint_len(cur_d.len() as u64)
+                + d_bytes;
+            if trial_len > MAX_SCOPE_PAGE_CBOR_BYTES {
+                pending_e = Some((k_val, v_val, item_len));
                 break;
             }
+            cur_e.push((k_val, v_val));
+            e_bytes = next_e_bytes;
             ei += 1;
         }
         while di < nd && cur_d.len() < 65_536 {
-            let (ref dp, ref dm) = sorted_dirs[di];
-            cur_d.push(CborValue::Array(vec![
-                dp.as_ref()
-                    .map_or(CborValue::Null, |s| CborValue::Text(s.clone())),
-                CborValue::Array(dm.iter().cloned().map(CborValue::Text).collect()),
-            ]));
-            let trial = CborValue::Array(vec![
-                CborValue::Uint(1),
-                CborValue::Uint(p_idx as u64),
-                CborValue::Map(cur_e.clone()),
-                CborValue::Array(cur_d.clone()),
-            ]);
-            if cbor_encode(&trial)?.len() > MAX_SCOPE_PAGE_CBOR_BYTES {
-                cur_d.pop();
+            let (d_val, item_len) = match pending_d.take() {
+                Some(p) => p,
+                None => {
+                    let (ref dp, ref dm) = sorted_dirs[di];
+                    let dv = CborValue::Array(vec![
+                        dp.as_ref()
+                            .map_or(CborValue::Null, |s| CborValue::Text(s.clone())),
+                        CborValue::Array(dm.iter().cloned().map(CborValue::Text).collect()),
+                    ]);
+                    let len = cbor_encode(&dv)?.len();
+                    (dv, len)
+                }
+            };
+            let next_d_len = cur_d.len() + 1;
+            let next_d_bytes = d_bytes + item_len;
+            let trial_len = fixed_hdr
+                + cbor_uint_len(cur_e.len() as u64)
+                + e_bytes
+                + cbor_uint_len(next_d_len as u64)
+                + next_d_bytes;
+            if trial_len > MAX_SCOPE_PAGE_CBOR_BYTES {
+                pending_d = Some((d_val, item_len));
                 break;
             }
+            cur_d.push(d_val);
+            d_bytes = next_d_bytes;
             di += 1;
         }
         if cur_e.is_empty() && cur_d.is_empty() && (ei < ne || di < nd) {
@@ -1564,12 +1789,18 @@ pub fn pack_scope_manifest_digest(
                 "single ScopeManifest item exceeds 24 MiB page budget",
             ));
         }
+        let expected_page_len = fixed_hdr
+            + cbor_uint_len(cur_e.len() as u64)
+            + e_bytes
+            + cbor_uint_len(cur_d.len() as u64)
+            + d_bytes;
         let page_cbor = cbor_encode(&CborValue::Array(vec![
             CborValue::Uint(1),
             CborValue::Uint(p_idx as u64),
             CborValue::Map(cur_e),
             CborValue::Array(cur_d),
         ]))?;
+        debug_assert_eq!(page_cbor.len(), expected_page_len);
         let pdig = domain_digest(alg, domains::SCOPE_PAGE, &page_cbor);
         page_digests.push(pdig.to_cbor());
     }

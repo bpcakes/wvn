@@ -7731,7 +7731,7 @@ def verify_history_2050(
                             if built_arts.get(ak_name) != ak_desc:
                                 raise ValueError(f"PublishRelease artifact {ak_name!r} was NOT produced by build_receipt_id")
                     releases[(scope_repo, rel_id)] = {
-                        "status": 1 if not req_rel_chks else 0,
+                        "status": 0,
                         "tree_id": btree_id,
                         "rev_id": brev_id,
                         "policy_digest": bpol_dig,

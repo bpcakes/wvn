@@ -14,7 +14,7 @@ use wvn_core::cbor::encode as cbor_encode;
 use wvn_core::crypto::{Digest, PqcVerifier};
 use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::SegmentId;
-use wvn_kernel::JournalReplayState;
+use wvn_kernel::{JournalReplayState, scan_bundle_frame_repo_seeds};
 
 use crate::historical_members::HistoricalPackStore;
 
@@ -115,9 +115,11 @@ pub fn verify_portable_bundle_reader<R: Read>(
     let spool = SpoolDirGuard::create()?;
     let frames_spool_path = spool.0.join("frames.spool");
 
-    // 2. Stream & atomically replay Pass 1 over every `SignedJournalFrame`, spooling raw frames
-    //    for Pass 2 without holding the entire journal in RAM.
-    let mut pass1 = JournalReplayState::new(Some(genesis_anchor.clone()));
+    // 2. Stream raw frames sequentially into `frames.spool` while pre-scanning disclosed
+    //    `CreateRepository` `repo_scope_seed` values (so filtered bundles whose target repository
+    //    is created AFTER earlier repositories' withheld frames can still verify non-omission),
+    //    then replay Pass 1 over the spooled frames.
+    let mut pre_scanned_seeds: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     let mut frame_count = 0u64;
     {
         let mut fw =
@@ -125,7 +127,7 @@ pub fn verify_portable_bundle_reader<R: Read>(
                 CoreError::InvalidBundle(format!("create frame spool failed: {e}"))
             })?);
         while let Some(frame_raw) = stream.next_frame()? {
-            pass1.apply_bundle_frame(&frame_raw, filter_repo.as_deref(), verifier)?;
+            scan_bundle_frame_repo_seeds(&frame_raw, &mut pre_scanned_seeds)?;
             let flen = u32::try_from(frame_raw.len())
                 .map_err(|_| CoreError::InvalidBundle("frame length exceeds u32".into()))?;
             fw.write_all(&flen.to_be_bytes())
@@ -135,6 +137,32 @@ pub fn verify_portable_bundle_reader<R: Read>(
         }
         fw.flush()
             .map_err(|e| CoreError::InvalidBundle(format!("flush frame spool failed: {e}")))?;
+    }
+
+    let mut pass1 = JournalReplayState::new(Some(genesis_anchor.clone()));
+    {
+        let mut fr = BufReader::new(
+            File::open(&frames_spool_path)
+                .map_err(|e| CoreError::InvalidBundle(format!("open frame spool failed: {e}")))?,
+        );
+        let mut len_buf = [0u8; 4];
+        let mut frame_buf = Vec::new();
+        for _ in 0..frame_count {
+            fr.read_exact(&mut len_buf).map_err(|e| {
+                CoreError::InvalidBundle(format!("read spooled frame len failed: {e}"))
+            })?;
+            let flen = u32::from_be_bytes(len_buf) as usize;
+            frame_buf.resize(flen, 0);
+            fr.read_exact(&mut frame_buf)
+                .map_err(|e| CoreError::InvalidBundle(format!("read spooled frame failed: {e}")))?;
+            pass1.apply_bundle_frame_with_seeds_and_store(
+                &frame_buf,
+                filter_repo.as_deref(),
+                Some(&pre_scanned_seeds),
+                verifier,
+                None,
+            )?;
+        }
     }
 
     let tip = pass1
@@ -232,9 +260,10 @@ pub fn verify_portable_bundle_reader<R: Read>(
         frame_buf.resize(flen, 0);
         fr.read_exact(&mut frame_buf)
             .map_err(|e| CoreError::InvalidBundle(format!("read spooled frame failed: {e}")))?;
-        pass2.apply_bundle_frame_with_store(
+        pass2.apply_bundle_frame_with_seeds_and_store(
             &frame_buf,
             filter_repo.as_deref(),
+            Some(&pass1.repo_seeds),
             verifier,
             Some(&pack_store),
         )?;

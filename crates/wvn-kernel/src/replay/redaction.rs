@@ -2,7 +2,7 @@
 //! redactable-kind enforcement, landed `.wvn/policy.cbor` protection, surviving-pack erasure
 //! proof, and 100% non-redacted member survival verification (`PS-MUT-GC-01`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use wvn_cas::{MemberKind, RedactedDigestEntry, RetiredPackRef};
 use wvn_core::bounds::BoundedSqlInt;
@@ -12,12 +12,120 @@ use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::SegmentId;
 
 use crate::auth::verify_signed_admin_cmd;
-use crate::content::{FlatEntry, MemberStore, PackMemberSet, is_redactable_kind};
+use crate::content::{FlatEntry, MemberStore, PackCut, PackMemberSet, is_redactable_kind};
 
-use super::JournalReplayState;
 use super::undo::{UndoLog, UndoOp};
+use super::{FramePackOverlay, JournalReplayState};
+
+/// Shared historical pack-rewrite closure validator used by both `RedactContent` (`tag = 20`)
+/// and `ModuleEvent("sys.packs", "ConsolidatePacks")` (`tag = 21`) (`PS-MUT-GC-01`, `PS-WIRE-MOD-01`).
+///
+/// Enforces:
+/// 1. Every `RetiredWidx` (`kind = 16`) for every retired pack is persisted in `cur_active` at `ord`.
+/// 2. 100% of retired members NOT in `excluded_digests` survive in `cur_active` at `ord`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_pack_rewrite_closure(
+    store: &dyn MemberStore,
+    repo: &str,
+    ord: u64,
+    retired_refs: &[RetiredPackRef],
+    retired_members: &PackMemberSet,
+    excluded_digests: &BTreeSet<Vec<u8>>,
+    cur_active: &PackCut<'_>,
+    op_label: &str,
+) -> Result<()> {
+    for rr in retired_refs {
+        if !store.member_in_cut(
+            repo,
+            rr.widx_digest.bytes(),
+            MemberKind::RetiredWidx,
+            ord,
+            cur_active,
+        ) {
+            return Err(CoreError::InvalidPack(format!(
+                "{op_label} failed to persist RetiredWidx (kind=16) in active TreePack"
+            )));
+        }
+    }
+    for (m_r, k_r) in retired_members {
+        if excluded_digests.contains(m_r) {
+            continue;
+        }
+        if !store.member_in_cut(repo, m_r, *k_r, ord, cur_active) {
+            return Err(CoreError::InvalidPack(format!(
+                "{op_label} dropped live non-redacted member from active closure"
+            )));
+        }
+    }
+    Ok(())
+}
 
 impl JournalReplayState {
+    /// Validate every `RetiredPackRef` against currently active packs and (in Pass 2) check its
+    /// archived `RetiredWidx` member count and collect the union of all retired members.
+    pub(super) fn validate_retired_pack_refs(
+        &self,
+        repo: &str,
+        ret_refs: &[CborValue],
+        in_scope: bool,
+        members: Option<&dyn MemberStore>,
+        op_label: &str,
+    ) -> Result<(Vec<RetiredPackRef>, PackMemberSet)> {
+        let mut parsed_rrefs = Vec::with_capacity(ret_refs.len());
+        let mut all_retired_members: PackMemberSet = BTreeSet::new();
+        let mut seen_keys = BTreeSet::new();
+        for rr_val in ret_refs {
+            let rr = RetiredPackRef::from_cbor(rr_val)?;
+            if rr.repo_id.as_str() != repo {
+                return Err(CoreError::InvalidPack(format!(
+                    "{op_label} RetiredPackRef cross-repo mismatch"
+                )));
+            }
+            if !seen_keys.insert(rr.physical_key.clone()) {
+                return Err(CoreError::InvalidPack(format!(
+                    "{op_label} duplicate RetiredPackRef {:?}",
+                    rr.physical_key
+                )));
+            }
+            let apm = self
+                .active_packs
+                .get(repo)
+                .and_then(|m| m.get(&rr.physical_key))
+                .ok_or_else(|| {
+                    CoreError::InvalidPack(format!(
+                        "{op_label} retiring non-active pack {:?}",
+                        rr.physical_key
+                    ))
+                })?;
+            if (rr.pack_kind, rr.hash_alg, &rr.widx_digest)
+                != (apm.pack_kind, apm.hash_alg, &apm.widx_digest)
+            {
+                return Err(CoreError::InvalidPack(format!(
+                    "{op_label} RetiredPackRef widx_digest disagrees with CatalogedPackMeta"
+                )));
+            }
+            if in_scope {
+                if let Some(store) = members {
+                    if let Some(st_mset) = store.pack_member_set(repo, &rr.physical_key)? {
+                        if st_mset.len() != apm.entry_count as usize {
+                            return Err(CoreError::InvalidPack(format!(
+                                "{op_label} RetiredWidx entry_count mismatch"
+                            )));
+                        }
+                        all_retired_members.extend(st_mset);
+                    } else {
+                        return Err(CoreError::InvalidPack(format!(
+                            "{op_label} missing RetiredWidx member set for retired pack {:?}",
+                            rr.physical_key
+                        )));
+                    }
+                }
+            }
+            parsed_rrefs.push(rr);
+        }
+        Ok((parsed_rrefs, all_retired_members))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_redact_content(
         &mut self,
@@ -28,7 +136,7 @@ impl JournalReplayState {
         h_ep: u64,
         h_clock: u64,
         filter_repo: Option<&str>,
-        _pre_pack_keys: &BTreeMap<String, BTreeSet<String>>,
+        frame_packs: &mut FramePackOverlay,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
     ) -> Result<()> {
@@ -108,59 +216,23 @@ impl JournalReplayState {
         }
 
         let in_scope = filter_repo.is_none_or(|f| f == repo);
-        let mut parsed_rrefs = Vec::with_capacity(ret_refs.len());
-        let mut all_retired_members: PackMemberSet = BTreeSet::new();
-        for rr_val in ret_refs {
-            let rr = RetiredPackRef::from_cbor(rr_val)?;
-            if rr.repo_id.as_str() != repo {
-                return Err(CoreError::InvalidPack(
-                    "RedactContent RetiredPackRef cross-repo mismatch".into(),
-                ));
-            }
-            let apm = self
-                .active_packs
-                .get(repo)
-                .and_then(|m| m.get(&rr.physical_key))
-                .ok_or_else(|| {
-                    CoreError::InvalidPack(format!(
-                        "RedactContent retiring non-active pack {:?}",
-                        rr.physical_key
-                    ))
-                })?;
-            if (rr.pack_kind, rr.hash_alg, &rr.widx_digest)
-                != (apm.pack_kind, apm.hash_alg, &apm.widx_digest)
-            {
-                return Err(CoreError::InvalidPack(
-                    "RedactContent RetiredPackRef widx_digest disagrees with CatalogedPackMeta"
-                        .into(),
-                ));
-            }
-            if in_scope {
-                if let Some(store) = members {
-                    if let Some(st_mset) = store.pack_member_set(repo, &rr.physical_key)? {
-                        if st_mset.len() != apm.entry_count as usize {
-                            return Err(CoreError::InvalidPack(
-                                "RedactContent RetiredWidx entry_count mismatch".into(),
-                            ));
-                        }
-                        all_retired_members.extend(st_mset);
-                    } else {
-                        return Err(CoreError::InvalidPack(format!(
-                            "RedactContent missing RetiredWidx member set for retired pack {:?}",
-                            rr.physical_key
-                        )));
-                    }
-                }
-            }
-            parsed_rrefs.push(rr);
-        }
+        let (parsed_rrefs, all_retired_members) =
+            self.validate_retired_pack_refs(repo, ret_refs, in_scope, members, "RedactContent")?;
 
         for pm_val in rep_packs {
-            self.register_added_pack(undo, repo, pm_val, h_ep)?;
+            let pm = self.register_added_pack(
+                undo,
+                repo,
+                pm_val,
+                h_ep,
+                ord,
+                filter_repo,
+                frame_packs,
+                members,
+            )?;
             if in_scope {
                 if let Some(store) = members {
-                    let pk = pm_val.as_array()?[0].as_text()?;
-                    if let Some(rep_mset) = store.pack_member_set(repo, pk)? {
+                    if let Some(rep_mset) = store.pack_member_set(repo, &pm.physical_key)? {
                         for (mid, _) in &rep_mset {
                             if red_bytes_set.contains(mid) {
                                 return Err(CoreError::InvalidPack(
@@ -183,6 +255,11 @@ impl JournalReplayState {
                     prev,
                 ));
             }
+            frame_packs
+                .retired_by_repo
+                .entry(repo.to_owned())
+                .or_default()
+                .insert(rr.physical_key.clone());
             let prev_ord = self.retired_at_ordinal.insert(rr.physical_key.clone(), ord);
             undo.push(UndoOp::RetiredAtOrdinal(rr.physical_key.clone(), prev_ord));
             self.retired_refs.push(rr.clone());
@@ -191,27 +268,23 @@ impl JournalReplayState {
         // Full Pass 2 RedactContent surviving-closure & RetiredWidx verification (`PS-MUT-GC-01`).
         if in_scope {
             if let Some(store) = members {
-                let cur_active_keys: BTreeSet<String> = self
-                    .active_packs
-                    .get(repo)
-                    .map(|m| m.keys().cloned().collect())
-                    .unwrap_or_default();
+                let cur_active = PackCut::from_active_map(self.active_packs.get(repo));
 
-                // 1. Every RetiredWidx (kind = 16) MUST be persisted in `cur_active_keys`.
-                for rr in &parsed_rrefs {
-                    if !store.member_in_cut(
-                        repo,
-                        rr.widx_digest.bytes(),
-                        MemberKind::RetiredWidx,
-                        ord,
-                        &cur_active_keys,
-                    ) {
-                        return Err(CoreError::InvalidPack(
-                            "RedactContent failed to persist RetiredWidx (kind=16) in active TreePack"
-                                .into(),
-                        ));
-                    }
+                // 1 & 3. Shared RetiredWidx persistence + 100% non-redacted survival check.
+                let mut excluded = red_bytes_set.clone();
+                if let Some(prev_red) = self.live_redacted_by_repo.get(repo) {
+                    excluded.extend(prev_red.iter().cloned());
                 }
+                verify_pack_rewrite_closure(
+                    store,
+                    repo,
+                    ord,
+                    &parsed_rrefs,
+                    &all_retired_members,
+                    &excluded,
+                    &cur_active,
+                    "RedactContent",
+                )?;
 
                 // 2. Verify every target digest: present in retired packs, strictly DataPack kind,
                 //    not landed `.wvn/policy.cbor`, absent from every surviving/active pack.
@@ -251,35 +324,25 @@ impl JournalReplayState {
                             }
                         }
                     }
-                    for pk in &cur_active_keys {
-                        if let Some(pmset) = store.pack_member_set(repo, pk)? {
-                            for (m_s, k_s) in &pmset {
-                                if m_s.as_slice() == tb {
-                                    if !is_redactable_kind(*k_s) {
-                                        return Err(CoreError::InvalidPack(format!(
-                                            "RedactContent forbidden on protected kind {:?}",
-                                            k_s
-                                        )));
+                    if let Some(active_map) = self.active_packs.get(repo) {
+                        for pk in active_map.keys() {
+                            if let Some(pmset) = store.pack_member_set(repo, pk)? {
+                                for (m_s, k_s) in &pmset {
+                                    if m_s.as_slice() == tb {
+                                        if !is_redactable_kind(*k_s) {
+                                            return Err(CoreError::InvalidPack(format!(
+                                                "RedactContent forbidden on protected kind {:?}",
+                                                k_s
+                                            )));
+                                        }
+                                        return Err(CoreError::InvalidPack(
+                                            "redacted target still physically present in surviving pack"
+                                                .into(),
+                                        ));
                                     }
-                                    return Err(CoreError::InvalidPack(
-                                        "redacted target still physically present in surviving pack"
-                                            .into(),
-                                    ));
                                 }
                             }
                         }
-                    }
-                }
-
-                // 3. Verify 100% of non-redacted members from retired packs survive in `cur_active_keys`.
-                for (m_r, k_r) in &all_retired_members {
-                    if red_bytes_set.contains(m_r) {
-                        continue;
-                    }
-                    if !store.member_in_cut(repo, m_r, *k_r, ord, &cur_active_keys) {
-                        return Err(CoreError::InvalidPack(
-                            "RedactContent dropped non-redacted member from active closure".into(),
-                        ));
                     }
                 }
             }

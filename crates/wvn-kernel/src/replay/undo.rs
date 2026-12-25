@@ -111,10 +111,16 @@ impl UndoLog {
         ));
         for ((r, b, c), qe) in &state.train.queue_entries {
             if r == repo && c == chg {
-                self.ops.push(UndoOp::TrainQueueEntry(
-                    (r.clone(), b.clone(), c.clone()),
-                    Some(qe.clone()),
+                let qk = (r.clone(), b.clone(), c.clone());
+                self.ops
+                    .push(UndoOp::TrainQueueEntry(qk.clone(), Some(qe.clone())));
+                self.ops.push(UndoOp::TrainAutoEnqBlocked(
+                    qk.clone(),
+                    state.train.auto_enq_blocked.contains(&qk),
                 ));
+                let was_constrained = state.train.constrained_auto_enq_blocked.contains(&qk);
+                self.ops
+                    .push(UndoOp::TrainConstrainedBlocked(qk, was_constrained));
             }
         }
         for (r, b, c) in &state.train.auto_enq_blocked {
@@ -224,6 +230,9 @@ impl UndoLog {
                             .insert(dig);
                     } else if let Some(s) = state.live_redacted_by_repo.get_mut(&r) {
                         s.remove(&dig);
+                        if s.is_empty() {
+                            state.live_redacted_by_repo.remove(&r);
+                        }
                     }
                 }
                 UndoOp::RepoTaintEpoch(r, prev) => {
@@ -278,6 +287,9 @@ impl UndoLog {
                             .insert(ext);
                     } else if let Some(s) = state.linked_external_ops_by_repo.get_mut(&r) {
                         s.remove(&ext);
+                        if s.is_empty() {
+                            state.linked_external_ops_by_repo.remove(&r);
+                        }
                     }
                 }
                 UndoOp::LandingGroupOrd(lg, prev) => {
@@ -291,6 +303,9 @@ impl UndoLog {
                         state.all_landed_in_repo.entry(r).or_default().insert(rev);
                     } else if let Some(s) = state.all_landed_in_repo.get_mut(&r) {
                         s.remove(&rev);
+                        if s.is_empty() {
+                            state.all_landed_in_repo.remove(&r);
+                        }
                     }
                 }
                 UndoOp::QueueCallerReads(k, prev) => {
@@ -319,6 +334,9 @@ impl UndoLog {
                             .insert(rev);
                     } else if let Some(s) = state.train.landed_on_branch.get_mut(&br) {
                         s.remove(&rev);
+                        if s.is_empty() {
+                            state.train.landed_on_branch.remove(&br);
+                        }
                     }
                 }
                 UndoOp::TrainDepLandedOnBranch(br, chg, rev, existed) => {
@@ -337,6 +355,9 @@ impl UndoLog {
                             if s.is_empty() {
                                 cmap.remove(&chg);
                             }
+                        }
+                        if cmap.is_empty() {
+                            state.train.dep_landed_on_branch.remove(&br);
                         }
                     }
                 }

@@ -22,7 +22,7 @@ pub use auth::{
     logged_request_preimage, operation_permission, parse_path_rule_set, path_rule_prefix,
     verify_caller_auth, verify_signed_admin_cmd, verify_token_chain,
 };
-pub use content::{MemberStore, PackMemberSet, is_redactable_kind};
+pub use content::{MemberStore, PackCut, PackMemberSet, is_redactable_kind};
 pub use footprint::{
     EntryFootprint, FootprintKey, TokenChainGrantLink, assert_frame_disjoint,
     delegated_caller_grant_reads, direct_caller_grant_reads, keys_conflict,
@@ -38,6 +38,7 @@ pub use lease::{ReadFreshness, ReadLeaseState};
 pub use replay::{
     ChangeAuthorSet, JobAttemptRef, JournalReplayState, ReplayDispatchedJob, ReplayReceipt,
     ReplayRelease, ReplayRevision, ReplaySettlement, ScopeQualKey, ScopeQualRecord,
+    scan_bundle_frame_repo_seeds,
 };
 pub use trace::{KernelTraceEvent, TraceKind, machines};
 pub use train::{

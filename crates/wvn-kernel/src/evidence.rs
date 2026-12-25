@@ -4,7 +4,7 @@
 //! Shared identically across `PublishRevision` (`WriterAutonomous Regenerate`),
 //! `QueueTransition` (`EvictToNeedsRepair` veto), `CommitLanding`, and `ReleaseLifecycle`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use wvn_cas::MemberKind;
 use wvn_core::cbor::{CborValue, decode as cbor_decode};
@@ -12,7 +12,7 @@ use wvn_core::crypto::{Digest, HashAlg};
 use wvn_core::error::Result;
 
 use crate::content::{
-    FlatEntry, MemberStore, compute_scope_digest_for_tree, resolve_member_checked,
+    FlatEntry, MemberStore, PackCut, compute_scope_digest_for_tree, resolve_member_checked,
     validate_env_fp_obj, validate_salted_env_map,
 };
 use crate::replay::{JournalReplayState, ReplayReceipt};
@@ -30,7 +30,7 @@ pub fn lookup_env_fp_rec(
     repo_alg: HashAlg,
     efp_dig: &Digest,
     ord: u64,
-    vis_pks: &BTreeSet<String>,
+    vis_pks: &PackCut<'_>,
 ) -> Option<ResolvedEnvFp> {
     let live_red = state.live_redacted_by_repo.get(repo_id);
     let efp_raw = resolve_member_checked(
@@ -88,7 +88,7 @@ pub fn env_fp_matches_approved(
     got_efp_dig: &Digest,
     app_envs: &[CborValue],
     ord: u64,
-    vis_pks: &BTreeSet<String>,
+    vis_pks: &PackCut<'_>,
 ) -> bool {
     let got_cbor = got_efp_dig.to_cbor();
     if app_envs.iter().any(|ae| ae == &got_cbor) {
@@ -193,7 +193,7 @@ pub struct CheckEvalCtx<'a> {
     pub expected_upstream_binding: Option<&'a Digest>,
     pub min_assurance: u8,
     pub ord: u64,
-    pub vis_pks: &'a BTreeSet<String>,
+    pub vis_pks: &'a PackCut<'a>,
 }
 
 /// Evaluate all 11 numbered `CheckSatisfied` conditions (`PS-MUT-CHK-01`, `PS-MUT-LAND-01`).

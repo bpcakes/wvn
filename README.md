@@ -2,7 +2,7 @@
 
 **An open-source, agent-native source control and delivery system in Rust—built for high-concurrency coding-agent swarms and designed to remain offline-verifiable for decades.**
 
-> **Status:** Early active development. The **Ring 0 Permanent Core** specification is formally verified (`21/21` Ring 0 specification groups closed with zero conflicts), and Stage 2 implementation of the zero-dependency Rust Ring 0 crates (`wvn-core`, `wvn-cas`, `wvn-kernel`, `wvn-sim`) is underway. Server and CLI binaries (`wvnd`, `wvn`, `wvn-host`, `wvn-runner`) are not yet built.
+> **Status:** Early active development. The **Ring 0 Permanent Core** specification is formally verified (`21/21` Ring 0 specification groups closed with zero conflicts). All six zero-dependency Rust Ring 0 workspace crates (`wvn-core`, `wvn-cas`, `wvn-kernel`, `wvn-verify`, `wvn-sim`, `wvn-cli`)—including the standalone offline `wvn` verifier CLI (`wvn verify-store` and `wvn verify-bundle`) implementing full two-pass `PS-CORE-05` verification—are built and verified against the signed 16-frame reference history and Lean 4 oracle. Server and daemon binaries (`wvnd`, `wvn-host`, `wvn-runner`) are not yet built.
 
 ---
 
@@ -34,8 +34,8 @@ To let the core stay small and permanent for 20–30 years while execution and d
    - Zero-dependency Python + OpenSSL 3.5+/4.x reference vector generator and standalone 2050 CLI verifier ([docs/vectors/verify_ring0_vectors.py](docs/vectors/verify_ring0_vectors.py)).
    - Mechanized formal verification suite in [formal/](formal/README.md): **375 Lean 4 modules** (3,100+ audited declarations and a compiled native `wvn-spec-oracle`), **8 TLA+/TLC bounded state-machine models** checked under dual independent traversals, SQLite regression checks, and signed-history interoperability tests—iterated through multi-round adversarial review until all `21/21` Ring 0 specification obligation groups reached `Closed` with `0` conflicts.
 2. **Stage 2 — `#![forbid(unsafe_code)]`, Zero-Dependency Sans-IO Rust Core (In Progress):**
-   - Ring 0 Rust crates (`wvn-core`, `wvn-cas`, `wvn-kernel`) are written in safe Rust 2024 with **zero external crate dependencies**, isolating I/O, PQC libraries, and compression behind Sans-IO traits.
-   - Every primitive and state transition is differentially verified against the frozen byte vectors, the Python/OpenSSL 2050 verifier, and the compiled Lean 4 `wvn-spec-oracle` inside `wvn-sim` before moving on to the full two-pass `apply_frame` fold, `wvnd`, `wvn`, and Ring 1 modules.
+   - All Ring 0 Rust crates (`wvn-core`, `wvn-cas`, `wvn-kernel`, `wvn-verify`, `wvn-sim`, `wvn-cli`) are written in safe Rust 2024 (MSRV 1.85) with **zero external crate dependencies**, isolating I/O, PQC libraries, and compression behind Sans-IO traits.
+   - `wvn-kernel` implements the complete atomic two-pass `apply_frame` journal replay across all 22 entry tags (`0..=21`) with O(frame-size) rollback; `wvn-verify` and `wvn-cli` deliver the bounded-memory offline `wvn` verifier (`verify-store` and `verify-bundle`); and `wvn-sim` differentially verifies primitives, state machines, and full histories against the frozen byte vectors, the Python/OpenSSL 2050 verifier, and the compiled Lean 4 `wvn-spec-oracle` before moving on to `wvnd`, `wvn-host`, `wvn-runner`, and Ring 1 modules.
 
 ---
 
@@ -54,9 +54,11 @@ formal/
   specs/                         # Lean 4 proofs, TLA+ models, and native wvn-spec-oracle
 crates/
   wvn-core/                      # Canonical CBOR, BLAKE3/SHA-384/512, PQC traits, Unicode 17, 3-way merge & ProseGuard
-  wvn-cas/                       # 1 MiB FastCDC 2020, WVNPACK1/.widx (kinds 1..16), WVNBNDL1 framing
-  wvn-kernel/                    # Sans-IO journal frame verifier, ReadLease, PS-MUT-00 footprints, Ring 0 MergeTrain
-  wvn-sim/                       # OpenSSL PQC test adapter, Lean oracle client & conformance suites
+  wvn-cas/                       # 1 MiB FastCDC 2020, WVNPACK1/.widx (kinds 1..16), WVNBNDL1 streaming framing
+  wvn-kernel/                    # Sans-IO two-pass apply_frame (tags 0..21), ReadLease, footprints, policy, receipts, MergeTrain
+  wvn-verify/                    # Bounded-memory offline store & WVNBNDL1 bundle verifier, HistoricalPackStore, SystemZstdCodec
+  wvn-sim/                       # OpenSSL PQC test adapter, Lean oracle client, conformance & adversarial test suites
+  wvn-cli/                       # Standalone offline `wvn` verifier CLI (`wvn verify-store`, `wvn verify-bundle`)
 ```
 
 ---
@@ -69,8 +71,13 @@ cargo test --offline --workspace
 cargo clippy --offline --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 
-# Require OpenSSL 3.5+/4.x FIPS 204/205 PQC signature checks in Rust tests
+# Require OpenSSL 3.5+/4.x FIPS 204/205 PQC signature checks and run live 16-frame Python/Rust interop
 WVN_REQUIRE_PQC=1 cargo test --offline --workspace
+WVN_REQUIRE_PQC=1 cargo test --release -p wvn-sim --test replay_e2e rust_replays_reference_16_frame_store_and_4_bundles -- --ignored --nocapture
+
+# Verify a local Pack store or WVNBNDL1 PortableBundle offline with the Rust CLI
+cargo run --release -p wvn-cli -- verify-store --store <dir> --genesis-anchor <hex>
+cargo run --release -p wvn-cli -- verify-bundle --bundle <file.wvn> --genesis-anchor <hex>
 
 # Check the formal verification record and obligation register status (Python 3.11+)
 python3 formal/check.py --status

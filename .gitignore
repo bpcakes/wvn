@@ -10,5 +10,5 @@ __pycache__/
 
 # Pre-scrub or large binary formal history bundles & Lean build cache
 /formal/history/*.zip
-/formal/history/*-traces.json
+/formal/history/*-traces*.json
 /formal/**/.lake/

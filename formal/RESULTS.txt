@@ -2,10 +2,10 @@ wvn v0.34 formal verification record
 RFC SHA-256 b1b142e24a8b5965312dfbb8d76815b152afef8010f5dc72fd1baffbe9ac97b0
 Glossary SHA-256 72b85b09bffaf16d17dc9a50c3d510a778ecbaf9573a600a5a320257e1f9cb04
 Protocol SHA-256 287b33650583d7c0fd7b79576ff634289d98c4441c3929c40b96c7f2dbec1a1c
-Vectors SHA-256 950f4fcacb0ac77576ca1de3763d7c2d42ad4f01137df22240c422f4c48493a8
-Input SHA-256 445509352f5263948abf057c737c6ac5310bffc34a52bf35c7467814b1b954a4
-Corpus SHA-256 0b0f8f9db3ab26adf688d9f7b4b52aeadc25cdc71f462ac9bd5d05d35996f3f3
-Recorded 2026-12-25 07:20:01 UTC
+Vectors SHA-256 932e197f3ff088d07561828871f790135ef58b4a7a061c4e4eb504744175aff5
+Input SHA-256 47f60584c02ba4590b807277876db9dabf65743f08cee67c5f6399d8968b55a3
+Corpus SHA-256 e4f72e248dad555d964096c022120e04e6909ec688a72497282334d8e5d1f2a8
+Recorded 2026-12-25 14:58:05 UTC
 Spec Ring 0  0 Conflict, 0 Partial, 0 Open, 21/21 Closed
 Spec Ring 1  0 Conflict, 8 Partial, 0 Open, 0/8 Closed
 Impl Ring 0  21 Open, 0 Partial, 0/21 Closed
@@ -767,4 +767,4 @@ PASS ParallelMergeTrainMachine  744 distinct states
   reachable  NoForwardDependency  RetractRange -> EraseLater -> RebuildRange
   reachable  NoFullErase  RetractRange -> EraseLater -> RebuildRange
   reachable  NoEarlyReject  ErasedAtCut
-Record SHA-256 8fbc33bb7cb301ac2fe433a83c8eeefaa903f49a5439155e2deb8f52da759208
+Record SHA-256 52d1ac8331bab105fd27bb2b00ed3ea01c86ec91cf60ebbe87cdf6adfde5c7a3

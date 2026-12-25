@@ -1,26 +1,30 @@
 //! Inputs the frozen `v0.33` rules reject, or must survive, that valid vectors alone do not exercise.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
 
 use wvn_cas::{
-    BundleStreamReader, CatalogedPackMeta, ChunkManifest, MemberKind, PackFooter, PackKind,
-    WVNPACK_FOOTER_LEN, ZSTD_MAX_WINDOW_BYTES, ZstdCodec, build_raw_pack,
-    decode_local_nibble_segment, encode_local_nibble_segment, parse_and_verify_pack,
+    BundleStreamReader, CatalogedPackMeta, ChunkManifest, FastCdcSplitter, MemberKind, PackFooter,
+    PackKind, WVNPACK_FOOTER_LEN, ZSTD_MAX_WINDOW_BYTES, ZstdCodec, build_raw_pack,
+    decode_local_nibble_segment, encode_local_nibble_segment, fastcdc_cut, parse_and_verify_pack,
     parse_pack_frame_envelope, parse_pack_physical_key, partition_bundle_meta_pages,
-    verify_rfc8878_header,
+    read_verified_member_seek_for_repo, verify_pack_seek_streaming, verify_rfc8878_header,
 };
 use wvn_core::{
-    Blake3Hasher, BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, M_SQL_MAX,
-    PositiveSqlInt, QueueAdmissionId, SegmentId, blake3_hash, cbor_encode, clean_auto_restack_3way,
-    digest_bytes, domain_digest, domains, extract_markdown_code_fences, is_prose_guard_path,
+    Blake3Hasher, BoundedSqlInt, CborValue, CoreError, Digest, DigestHasher, FixedUlid, HashAlg,
+    M_SQL_MAX, PositiveSqlInt, PqcVerifier, QueueAdmissionId, SegmentId, SigAlg, Signature,
+    VerifyingKey, blake3_hash, blake3_xof, cbor_encode, clean_auto_restack_3way, digest_bytes,
+    domain_digest, domains, extract_markdown_code_fences, is_prose_guard_path,
 };
 use wvn_kernel::{
     ChangeRecord, ChangeStatus, CoLandGroupSpec, CommitLandingItem, CredentialStatus,
-    EnqueueParams, EnqueuedBy, FrameHeader, MergeTrainState, ReadFreshness, ReadLeaseState,
-    RepoCommitLanding, TokenChainGrantLink, compute_coland_group_commit, compute_coland_member_tag,
-    compute_disclosed_entry_commitments, compute_entries_root, delegated_caller_grant_reads,
-    entry_leaf, verify_projected_bundle_frame,
+    EnqueueParams, EnqueuedBy, FrameHeader, JournalReplayState, MergeTrainState, ReadFreshness,
+    ReadLeaseState, RepoCommitLanding, TokenChainGrantLink, compute_coland_group_commit,
+    compute_coland_member_tag, compute_disclosed_entry_commitments, compute_entries_root,
+    content::pack_scope_manifest_digest, delegated_caller_grant_reads, entry_leaf,
+    scan_bundle_frame_repo_seeds, verify_projected_bundle_frame,
 };
+use wvn_verify::HistoricalPackStore;
 
 const B3: HashAlg = HashAlg::Blake3_256;
 
@@ -1416,4 +1420,488 @@ fn streaming_bundle_reader_verifies_packs_incrementally_and_rejects_violations()
         creader.stream_verify_next_pack(&meta),
         Err(CoreError::InvalidPack(_))
     ));
+}
+
+// =============================================================================================
+// P1 #5: Pack-level repository ownership isolation (`PS-WIRE-REL-01`)
+// =============================================================================================
+
+#[test]
+fn pack_ingestion_rejects_cross_repo_unreferenced_records_ps_wire_rel_01() {
+    let repo_a = SegmentId::parse("repo_a").unwrap();
+    let fake_sig = CborValue::Array(vec![CborValue::Uint(1), CborValue::Bytes(vec![0u8; 8])]);
+    let zero_d = Digest::new(B3, vec![0x11; 32]).unwrap();
+
+    let make_rev_hdr = |repo: &str| -> (Digest, Vec<u8>) {
+        let raw = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Text(repo.into()),
+            CborValue::Text("chg_1".into()),
+            CborValue::Null,
+            CborValue::Array(vec![]),
+            CborValue::Array(vec![CborValue::Uint(0), CborValue::Map(vec![])]),
+            zero_d.to_cbor(),
+            zero_d.to_cbor(),
+            CborValue::Bool(false),
+            CborValue::Uint(1),
+            CborValue::Null,
+            CborValue::Array(vec![]),
+            CborValue::Uint(1000),
+        ]))
+        .unwrap();
+        (domain_digest(B3, domains::REV, &raw), raw)
+    };
+
+    let make_settlement = |origin_repo: &str, qt_repo: Option<&str>| -> (Digest, Vec<u8>) {
+        let qt = match qt_repo {
+            None => CborValue::Null,
+            Some(qr) => CborValue::Array(vec![
+                CborValue::Text(qr.into()),
+                CborValue::Text("main".into()),
+                CborValue::Text("chg_1".into()),
+            ]),
+        };
+        let pay = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Array(vec![
+                CborValue::Text(origin_repo.into()),
+                CborValue::Uint(0),
+                CborValue::Text("chk:a".into()),
+                CborValue::Uint(1),
+                CborValue::Uint(1),
+                CborValue::Text("run_1".into()),
+                zero_d.to_cbor(),
+                zero_d.to_cbor(),
+            ]),
+            CborValue::Array(vec![
+                zero_d.to_cbor(),
+                CborValue::Null,
+                zero_d.to_cbor(),
+                zero_d.to_cbor(),
+                zero_d.to_cbor(),
+                CborValue::Bool(true),
+                CborValue::Uint(0),
+                qt,
+                CborValue::Null,
+                CborValue::Null,
+            ]),
+            CborValue::Array(vec![CborValue::Uint(0), CborValue::Null]),
+        ]))
+        .unwrap();
+        let outer = cbor_encode(&CborValue::Array(vec![
+            CborValue::Bytes(pay.clone()),
+            fake_sig.clone(),
+        ]))
+        .unwrap();
+        (domain_digest(B3, domains::SETTLEMENT, &pay), outer)
+    };
+
+    let make_receipt = |repo: &str| -> (Digest, Vec<u8>) {
+        let pay = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Text(repo.into()),
+            CborValue::Uint(0),
+            CborValue::Text("chk:a".into()),
+        ]))
+        .unwrap();
+        let outer = cbor_encode(&CborValue::Array(vec![
+            CborValue::Bytes(pay.clone()),
+            fake_sig.clone(),
+        ]))
+        .unwrap();
+        (domain_digest(B3, domains::RECEIPT, &pay), outer)
+    };
+
+    let build_and_check = |ulid_seq: u64, members: &[(Digest, MemberKind, &[u8])]| -> bool {
+        let ulid = FixedUlid::from_epoch_seq(PositiveSqlInt::ONE, ulid_seq).unwrap();
+        let (bytes, footer, pkey, widx) =
+            build_raw_pack(&repo_a, PackKind::TreePack, B3, &ulid, members).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("wvn-iso-test-{}-{ulid_seq}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ppath = dir.join("pack.bin");
+        std::fs::write(&ppath, &bytes).unwrap();
+        let meta = CatalogedPackMeta {
+            physical_key: pkey.clone(),
+            repo_id: repo_a.clone(),
+            pack_digest: Digest::new(B3, footer.pack_blake3_32.to_vec()).unwrap(),
+            widx_digest: widx,
+            pack_kind: PackKind::TreePack,
+            hash_alg: B3,
+            pack_size_bytes: bytes.len() as u64,
+            entry_count: footer.entry_count,
+            index_offset: footer.index_offset,
+            index_len: footer.index_len,
+        };
+        let mut cursor = Cursor::new(&bytes);
+        let (f_chk, _, entries) = verify_pack_seek_streaming(&mut cursor).unwrap();
+        let seek_ok = entries.iter().all(|e| {
+            read_verified_member_seek_for_repo(
+                &mut cursor,
+                &f_chk,
+                e,
+                None,
+                &BTreeMap::new(),
+                Some("repo_a"),
+            )
+            .is_ok()
+        });
+        let store_ok = HistoricalPackStore::build_and_verify(
+            &[meta],
+            &BTreeMap::from([(pkey, ppath)]),
+            &[],
+            &BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .is_ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(seek_ok, store_ok);
+        store_ok
+    };
+
+    // Valid pack where every record belongs to repo_a -> ACCEPTED.
+    let (rh_ok_d, rh_ok_b) = make_rev_hdr("repo_a");
+    let (st_ok_d, st_ok_b) = make_settlement("repo_a", Some("repo_a"));
+    let (rc_ok_d, rc_ok_b) = make_receipt("repo_a");
+    assert!(build_and_check(
+        1,
+        &[
+            (rh_ok_d, MemberKind::RevisionHeader, &rh_ok_b),
+            (st_ok_d, MemberKind::SignedJobSettlement, &st_ok_b),
+            (rc_ok_d, MemberKind::SignedReceipt, &rc_ok_b),
+        ]
+    ));
+
+    // Foreign RevisionHeader (`kind = 6`) -> REJECTED.
+    let (rh_bad_d, rh_bad_b) = make_rev_hdr("repo_b");
+    assert!(!build_and_check(
+        2,
+        &[(rh_bad_d, MemberKind::RevisionHeader, &rh_bad_b)]
+    ));
+
+    // Foreign SignedJobSettlement origin (`kind = 8`) -> REJECTED.
+    let (st_bad1_d, st_bad1_b) = make_settlement("repo_b", None);
+    assert!(!build_and_check(
+        3,
+        &[(st_bad1_d, MemberKind::SignedJobSettlement, &st_bad1_b)]
+    ));
+
+    // Matching origin but foreign queue_target (`kind = 8`) -> REJECTED.
+    let (st_bad2_d, st_bad2_b) = make_settlement("repo_a", Some("repo_b"));
+    assert!(!build_and_check(
+        4,
+        &[(st_bad2_d, MemberKind::SignedJobSettlement, &st_bad2_b)]
+    ));
+
+    // Foreign SignedReceipt (`kind = 9`) -> REJECTED.
+    let (rc_bad_d, rc_bad_b) = make_receipt("repo_b");
+    assert!(!build_and_check(
+        5,
+        &[(rc_bad_d, MemberKind::SignedReceipt, &rc_bad_b)]
+    ));
+}
+
+// =============================================================================================
+// P1 #6: Panic-safe malformed / truncated CBOR decoding across all entry tags
+// =============================================================================================
+
+#[test]
+fn truncated_malformed_cbor_entries_never_panic_across_all_tags() {
+    struct StubVerifier;
+    impl PqcVerifier for StubVerifier {
+        fn verify(
+            &self,
+            _vk: &VerifyingKey,
+            _domain: &[u8],
+            _msg: &[u8],
+            _sig: &Signature,
+        ) -> wvn_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_vk = |lbl: &[u8]| {
+        let mut pk = vec![0u8; SigAlg::MlDsa87.pk_len()];
+        pk[..32].copy_from_slice(&blake3_xof(lbl, 32));
+        let vk = VerifyingKey::new(SigAlg::MlDsa87, pk).unwrap();
+        let kid = vk.key_id(B3).unwrap();
+        (kid, vk)
+    };
+    let (a_kid, a_vk) = make_vk(b"trunc_alice");
+    let (i_kid, i_vk) = make_vk(b"trunc_iss");
+    let (n_kid, n_vk) = make_vk(b"trunc_node");
+    let dummy_sig = Signature::new(SigAlg::MlDsa87, vec![0u8; SigAlg::MlDsa87.sig_len()]).unwrap();
+
+    let acme_seed: [u8; 32] = blake3_xof(b"trunc_seed_acme", 32).try_into().unwrap();
+    let sign_on_disk =
+        |ord: u64, prev: Option<&Digest>, clk: u64, entries: &[CborValue]| -> Vec<u8> {
+            let seeds = BTreeMap::from([("acme".to_owned(), acme_seed)]);
+            let leaves: Vec<Digest> = entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    compute_disclosed_entry_commitments(B3, ord, i as u16, e, &seeds)
+                        .unwrap()
+                        .2
+                })
+                .collect();
+            let hdr = FrameHeader {
+                ordinal: n(ord),
+                prev_frame_digest: prev.cloned(),
+                writer_epoch: PositiveSqlInt::ONE,
+                writer_node_id: SegmentId::parse("node_1").unwrap(),
+                journal_clock_ms: n(clk),
+                entry_count: entries.len() as u16,
+                entries_root: compute_entries_root(B3, &leaves).unwrap(),
+            };
+            let hdr_cbor = hdr.encode_canonical().unwrap();
+            cbor_encode(&CborValue::Array(vec![
+                CborValue::Bytes(hdr_cbor),
+                n_kid.to_cbor(),
+                dummy_sig.to_cbor(),
+                CborValue::Array(entries.to_vec()),
+            ]))
+            .unwrap()
+        };
+
+    // Bootstrap valid genesis at ordinal 0 and CreateRepository("acme") at ordinal 1 so every
+    // subsequent truncated entry reaches classify_frame_clock, derive_entry_footprint, and Pass 2.
+    let mut state = JournalReplayState::new(None);
+    let f0 = sign_on_disk(
+        0,
+        None,
+        1_000,
+        &[CborValue::Array(vec![
+            CborValue::Null,
+            CborValue::Uint(0),
+            CborValue::Array(vec![
+                CborValue::Text("usr_alice".into()),
+                CborValue::Uint(0),
+                a_kid.to_cbor(),
+                a_vk.to_cbor(),
+                CborValue::Text("iss_1".into()),
+                i_kid.to_cbor(),
+                i_vk.to_cbor(),
+                CborValue::Text("node_1".into()),
+                n_kid.to_cbor(),
+                n_vk.to_cbor(),
+            ]),
+        ])],
+    );
+    let g_dig = state.apply_on_disk_frame(&f0, &StubVerifier).unwrap();
+    let create_acme_cmd = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Uint(1),
+        CborValue::Text("usr_alice".into()),
+        CborValue::Text("cr_acme".into()),
+        CborValue::Uint(1_010),
+        CborValue::Uint(61_010),
+        CborValue::Array(vec![
+            CborValue::Uint(2),
+            CborValue::Array(vec![
+                CborValue::Text("acme".into()),
+                CborValue::Uint(1),
+                CborValue::Bytes(acme_seed.to_vec()),
+            ]),
+        ]),
+    ]))
+    .unwrap();
+    let f1 = sign_on_disk(
+        1,
+        Some(&g_dig),
+        1_010,
+        &[CborValue::Array(vec![
+            CborValue::Text("acme".into()),
+            CborValue::Uint(2),
+            CborValue::Array(vec![CborValue::Array(vec![
+                CborValue::Bytes(create_acme_cmd),
+                a_kid.to_cbor(),
+                dummy_sig.to_cbor(),
+            ])]),
+        ])],
+    );
+    let f1_dig = state.apply_on_disk_frame(&f1, &StubVerifier).unwrap();
+
+    // 1. Truncated CreateRepository command in `scan_bundle_frame_repo_seeds` must return Err, not panic.
+    let trunc_cmd = cbor_encode(&CborValue::Array(vec![CborValue::Uint(1)])).unwrap();
+    let bad_bundle_frame = cbor_encode(&CborValue::Array(vec![
+        CborValue::Bytes(vec![]),
+        n_kid.to_cbor(),
+        dummy_sig.to_cbor(),
+        CborValue::Array(vec![CborValue::Array(vec![
+            CborValue::Uint(0),
+            CborValue::Array(vec![
+                CborValue::Text("acme".into()),
+                CborValue::Uint(2),
+                CborValue::Array(vec![CborValue::Array(vec![
+                    CborValue::Bytes(trunc_cmd.clone()),
+                    a_kid.to_cbor(),
+                    dummy_sig.to_cbor(),
+                ])]),
+            ]),
+        ])]),
+    ]))
+    .unwrap();
+    let mut scan_seeds = BTreeMap::new();
+    assert!(scan_bundle_frame_repo_seeds(&bad_bundle_frame, &mut scan_seeds).is_err());
+
+    // 2. Adversarial truncated/empty bodies across EVERY tag 2..=21 in `apply_on_disk_frame`!
+    let mut bad_entries: Vec<CborValue> = Vec::new();
+    for tag in 2u64..=21 {
+        let scope = if tag >= 10 && tag != 21 {
+            CborValue::Text("acme".into())
+        } else {
+            CborValue::Null
+        };
+        // Completely empty body
+        bad_entries.push(CborValue::Array(vec![
+            scope.clone(),
+            CborValue::Uint(tag),
+            CborValue::Array(vec![]),
+        ]));
+    }
+    // Specific nested truncation hazards:
+    // - tag 10 / 16 / 17 with right outer length but empty CallerAuth `[]` (classify_frame_clock)
+    bad_entries.push(CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(10),
+        CborValue::Array(vec![CborValue::Array(vec![]); 13]),
+    ]));
+    bad_entries.push(CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(16),
+        CborValue::Array(vec![CborValue::Array(vec![]); 6]),
+    ]));
+    bad_entries.push(CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(17),
+        CborValue::Array(vec![CborValue::Array(vec![]); 7]),
+    ]));
+    // - tag 21 with non-null auth whose token_chain is EMPTY `[]` (former `len() - 1` underflow!)
+    bad_entries.push(CborValue::Array(vec![
+        CborValue::Text("acme".into()),
+        CborValue::Uint(21),
+        CborValue::Array(vec![
+            CborValue::Text("mod.x".into()),
+            CborValue::Uint(1),
+            CborValue::Text("k".into()),
+            CborValue::Bytes(vec![]),
+            CborValue::Array(vec![]),
+            CborValue::Array(vec![]),
+            CborValue::Text("idem".into()),
+            CborValue::Array(vec![CborValue::Array(vec![])]),
+        ]),
+    ]));
+    // - tags 2, 4, 7 with valid 3-element SignedRootOperatorCommand wrapping truncated inner CBOR
+    for tag in [2u64, 4, 7] {
+        bad_entries.push(CborValue::Array(vec![
+            CborValue::Null,
+            CborValue::Uint(tag),
+            CborValue::Array(vec![CborValue::Array(vec![
+                CborValue::Bytes(trunc_cmd.clone()),
+                a_kid.to_cbor(),
+                dummy_sig.to_cbor(),
+            ])]),
+        ]));
+    }
+
+    for entry in bad_entries {
+        let mut s = state.clone();
+        let raw = sign_on_disk(2, Some(&f1_dig), 1_020, &[entry]);
+        assert!(
+            s.apply_on_disk_frame(&raw, &StubVerifier).is_err(),
+            "malformed/truncated entry unexpectedly succeeded"
+        );
+    }
+}
+
+// =============================================================================================
+// Perf verification: streaming DigestHasher, FastCdcSplitter, and O(N) pack_scope_manifest_digest
+// =============================================================================================
+
+#[test]
+fn streaming_hasher_fastcdc_splitter_and_linear_scope_manifest_match_reference() {
+    // 1. Streaming DigestHasher matches one-shot digest_bytes across BLAKE3 / SHA-384 / SHA-512.
+    let buf = blake3_xof(b"wvn-streaming-digest-test", 20_000);
+    let splits = [0usize, 1, 7, 63, 64, 65, 127, 128, 129, 513, 4097, 99999];
+    for alg in [HashAlg::Blake3_256, HashAlg::Sha384, HashAlg::Sha512] {
+        let one_shot = digest_bytes(alg, &buf);
+        let mut h = DigestHasher::new(alg);
+        let mut off = 0usize;
+        for &sz in splits.iter().cycle() {
+            if off >= buf.len() {
+                break;
+            }
+            let take = sz.min(buf.len() - off);
+            h.update(&buf[off..off + take]);
+            off += take;
+        }
+        assert_eq!(h.finalize(), one_shot, "streaming mismatch for {alg:?}");
+    }
+
+    // 2. Streaming FastCdcSplitter matches one-shot fastcdc_cut over a 3.5 MiB buffer.
+    let big = blake3_xof(b"wvn-streaming-fastcdc-3.5mib", 3_500_000);
+    let expected_lens: Vec<usize> = fastcdc_cut(&big).into_iter().map(|(a, b)| b - a).collect();
+    assert!(expected_lens.len() >= 2, "expected multiple FastCDC chunks");
+    for step_pattern in [
+        &[13usize, 1024, 65_536, 300_000][..],
+        &[500_000, 7, 1_500_000][..],
+    ] {
+        let mut sp = FastCdcSplitter::new();
+        let mut got_lens = Vec::new();
+        let mut pos = 0usize;
+        for &step in step_pattern.iter().cycle() {
+            if pos >= big.len() {
+                break;
+            }
+            let take = step.min(big.len() - pos);
+            sp.feed(&big[pos..pos + take], &mut got_lens);
+            pos += take;
+        }
+        sp.finish(&mut got_lens);
+        assert_eq!(got_lens, expected_lens);
+    }
+
+    // 3. Linear O(N) pack_scope_manifest_digest crosses 24- and 256-item CBOR header boundaries
+    //    and matches direct single-page encoding bit-for-bit.
+    let mut entries = Vec::with_capacity(1_500);
+    let mut map_pairs = Vec::with_capacity(1_500);
+    for i in 0..1_500usize {
+        let k = format!("src/mod_{i:04}/file.rs");
+        let v = CborValue::Uint(i as u64);
+        map_pairs.push((CborValue::Text(k.clone()), v.clone()));
+        entries.push((k, v));
+    }
+    let mut dirs = Vec::with_capacity(300);
+    let mut dir_vals = Vec::with_capacity(300);
+    for i in 0..300usize {
+        let dp = Some(format!("src/mod_{i:04}"));
+        let dm = vec!["file.rs".to_owned()];
+        dir_vals.push(CborValue::Array(vec![
+            CborValue::Text(format!("src/mod_{i:04}")),
+            CborValue::Array(vec![CborValue::Text("file.rs".into())]),
+        ]));
+        dirs.push((dp, dm));
+    }
+    let got_scope = pack_scope_manifest_digest(&entries, &dirs, B3).unwrap();
+    let page_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Uint(0),
+        CborValue::Map(map_pairs),
+        CborValue::Array(dir_vals),
+    ]))
+    .unwrap();
+    let page_dig = domain_digest(B3, domains::SCOPE_PAGE, &page_cbor);
+    let sman_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Bool(false),
+        CborValue::Array(vec![page_dig.to_cbor()]),
+        CborValue::Uint(1_500),
+        CborValue::Uint(300),
+    ]))
+    .unwrap();
+    let want_scope = domain_digest(B3, domains::SCOPE, &sman_cbor);
+    assert_eq!(got_scope, want_scope);
 }

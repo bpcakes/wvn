@@ -18,8 +18,8 @@ use crate::footprint::{
 };
 use crate::frame::parse_log_entry_envelope;
 
-use super::JournalReplayState;
 use super::settlement::parse_job_origin_key;
+use super::{JournalReplayState, cbor_arr_exact, cbor_arr_min};
 
 const ALL_ROLE_IDS: &[RoleId] = &[
     RoleId::GlobalAdmin,
@@ -79,7 +79,8 @@ pub(super) fn extract_token_grant_links(
 ) -> Result<Vec<TokenChainGrantLink>> {
     let mut links = Vec::with_capacity(tchain.len());
     for st in tchain {
-        let claims_val = cbor_decode(st.as_array()?[0].as_bytes()?)?;
+        let st_arr = cbor_arr_min(st, 1, "SignedToken")?;
+        let claims_val = cbor_decode(st_arr[0].as_bytes()?)?;
         let claims = claims_val.as_array()?;
         if claims.len() != 14 {
             return Err(CoreError::InvalidSignature(
@@ -104,7 +105,8 @@ pub(super) fn extract_token_grant_links(
         let holder_key_id = if claims[4].is_null() {
             None
         } else {
-            Some(Digest::from_cbor(&claims[4].as_array()?[0])?)
+            let hk = cbor_arr_min(&claims[4], 1, "TokenClaims.holder_key")?;
+            Some(Digest::from_cbor(&hk[0])?)
         };
         let actor_id = claims[5].as_text()?.to_owned();
         links.push(TokenChainGrantLink {
@@ -223,14 +225,15 @@ pub(super) fn derive_entry_footprint(
                 "control entry expects 1 SignedRootOperatorCommand".into(),
             ));
         }
-        let signed_cmd = body[0].as_array()?;
+        let signed_cmd = cbor_arr_exact(&body[0], 3, "SignedRootOperatorCommand")?;
         let cmd_val = cbor_decode(signed_cmd[0].as_bytes()?)?;
-        let cmd = cmd_val.as_array()?;
+        let cmd = cbor_arr_exact(&cmd_val, 7, "RootOperatorCommand")?;
         let sponsor = cmd[2].as_text()?;
         let idem = cmd[3].as_text()?;
         let kid = Digest::from_cbor(&signed_cmd[1])?;
-        let ctag = cmd[6].as_array()?[0].as_u64()?;
-        let cbody = cmd[6].as_array()?[1].as_array()?;
+        let op_pair = cbor_arr_exact(&cmd[6], 2, "RootOperatorCommand.op")?;
+        let ctag = op_pair[0].as_u64()?;
+        let cbody = op_pair[1].as_array()?;
 
         fp.read(FootprintKey::Principal(sponsor.to_owned()));
         fp.read(FootprintKey::KeyOwner(0, sponsor.to_owned()));
@@ -255,11 +258,13 @@ pub(super) fn derive_entry_footprint(
 
         match ctag {
             2 => {
+                let cbody = cbor_arr_exact(&op_pair[1], 3, "CreateRepository")?;
                 let rid = cbody[0].as_text()?;
                 fp.write(FootprintKey::GlobalId(rid.to_owned()));
                 fp.write(FootprintKey::RepoRoster(rid.to_owned()));
             }
             3 => {
+                let cbody = cbor_arr_exact(&op_pair[1], 4, "EnrollPrincipal")?;
                 let pid = cbody[0].as_text()?;
                 let sp = cbody[2].as_text()?;
                 fp.read(FootprintKey::Principal(sp.to_owned()));
@@ -267,30 +272,30 @@ pub(super) fn derive_entry_footprint(
                 fp.write(FootprintKey::Principal(pid.to_owned()));
                 fp.write(FootprintKey::KeyOwner(0, pid.to_owned()));
                 if !cbody[3].is_null() {
-                    fp.write(FootprintKey::GlobalKey(Digest::from_cbor(
-                        &cbody[3].as_array()?[0],
-                    )?));
+                    let ik = cbor_arr_min(&cbody[3], 1, "EnrollPrincipal.initial_key")?;
+                    fp.write(FootprintKey::GlobalKey(Digest::from_cbor(&ik[0])?));
                 }
             }
             4 => {
-                let subj = cbody[0].as_array()?;
+                let cbody = cbor_arr_exact(&op_pair[1], 3, "RotateKey")?;
+                let subj = cbor_arr_exact(&cbody[0], 2, "RotateKey.subject")?;
                 let sk = u8::try_from(subj[0].as_u64()?)
                     .map_err(|_| CoreError::InvalidFrame("invalid subject_kind".into()))?;
                 let sid = subj[1].as_text()?;
                 fp.read(FootprintKey::KeyOwner(sk, sid.to_owned()));
                 fp.write(FootprintKey::KeyOwner(sk, sid.to_owned()));
                 if !cbody[1].is_null() {
-                    fp.write(FootprintKey::GlobalKey(Digest::from_cbor(
-                        &cbody[1].as_array()?[0],
-                    )?));
+                    let ak = cbor_arr_min(&cbody[1], 1, "RotateKey.add_key")?;
+                    fp.write(FootprintKey::GlobalKey(Digest::from_cbor(&ak[0])?));
                 }
                 if !cbody[2].is_null() {
                     fp.write(FootprintKey::GlobalKey(Digest::from_cbor(&cbody[2])?));
                 }
             }
             5 => {
+                let cbody = cbor_arr_exact(&op_pair[1], 2, "EnrollIssuerOrNode")?;
                 let sk = cbody[0].as_u64()?;
-                let sb = cbody[1].as_array()?;
+                let sb = cbor_arr_min(&cbody[1], 2, "EnrollIssuerOrNode.body")?;
                 let eid = sb[0].as_text()?;
                 let okind = if sk == 0 { 1 } else { 3 };
                 fp.write(FootprintKey::GlobalId(eid.to_owned()));
@@ -298,6 +303,7 @@ pub(super) fn derive_entry_footprint(
                 fp.write(FootprintKey::GlobalKey(Digest::from_cbor(&sb[1])?));
             }
             6 => {
+                let cbody = cbor_arr_min(&op_pair[1], 2, "EnrollRunner")?;
                 let run_id = cbody[0].as_text()?;
                 fp.write(FootprintKey::GlobalId(run_id.to_owned()));
                 fp.write(FootprintKey::Runner(run_id.to_owned()));
@@ -305,10 +311,11 @@ pub(super) fn derive_entry_footprint(
                 fp.write(FootprintKey::GlobalKey(Digest::from_cbor(&cbody[1])?));
             }
             7 => {
+                let cbody = cbor_arr_exact(&op_pair[1], 2, "SetAccessGrant")?;
                 let gk = cbody[0].as_u64()?;
-                let gb = cbody[1].as_array()?;
                 match gk {
                     0 => {
+                        let gb = cbor_arr_exact(&cbody[1], 4, "SetAccessGrant::SetRole")?;
                         let target_repo = if gb[1].is_null() {
                             None
                         } else {
@@ -327,6 +334,7 @@ pub(super) fn derive_entry_footprint(
                         }
                     }
                     1 => {
+                        let gb = cbor_arr_exact(&cbody[1], 3, "SetAccessGrant::SetRunnerRepo")?;
                         let rrepo = gb[1].as_text()?.to_owned();
                         let run_id = gb[2].as_text()?.to_owned();
                         fp.read(FootprintKey::RepoRoster(rrepo.clone()));
@@ -334,6 +342,7 @@ pub(super) fn derive_entry_footprint(
                         fp.write(FootprintKey::RunnerRepo(rrepo, run_id));
                     }
                     2 => {
+                        let gb = cbor_arr_exact(&cbody[1], 2, "SetAccessGrant::SetPrimaryBranch")?;
                         let rrepo = gb[0].as_text()?.to_owned();
                         let pbr = gb[1].as_text()?.to_owned();
                         fp.read(FootprintKey::RepoRoster(rrepo.clone()));
@@ -344,7 +353,9 @@ pub(super) fn derive_entry_footprint(
                 }
             }
             8 => {
-                let subj = cbody[0].as_array()?;
+                let _ = cbody;
+                let cbody = cbor_arr_min(&op_pair[1], 1, "RevokeIdentity")?;
+                let subj = cbor_arr_exact(&cbody[0], 2, "RevokeIdentity.subject")?;
                 match subj[0].as_u64()? {
                     0 => {
                         fp.write(FootprintKey::GlobalKey(Digest::from_cbor(&subj[1])?));
@@ -354,7 +365,8 @@ pub(super) fn derive_entry_footprint(
                         fp.write(FootprintKey::GlobalAdminSet);
                     }
                     2 => {
-                        let r = subj[1].as_array()?[0].as_text()?.to_owned();
+                        let r_arr = cbor_arr_min(&subj[1], 1, "RevokeIdentity::Runner")?;
+                        let r = r_arr[0].as_text()?.to_owned();
                         fp.write(FootprintKey::Runner(r.clone()));
                         fp.write(FootprintKey::KeyOwner(2, r));
                     }
@@ -380,7 +392,8 @@ pub(super) fn derive_entry_footprint(
 
     match tag {
         9 => {
-            if body.len() == 6 && !body[5].as_array()?.is_empty() {
+            let body = cbor_arr_exact(body_val, 6, "PublishCheckpoint")?;
+            if !body[5].as_array()?.is_empty() {
                 fp.read(FootprintKey::EpochFenceAll);
                 fp.write(FootprintKey::EpochFenceAll);
             } else {
@@ -391,6 +404,7 @@ pub(super) fn derive_entry_footprint(
             let repo = scope_repo.ok_or_else(|| {
                 CoreError::InvalidFrame("PublishRevision missing scope_repo".into())
             })?;
+            let body = cbor_arr_exact(body_val, 13, "PublishRevision")?;
             let chg = body[0].as_text()?;
             let actor = body[8].as_text()?;
             let sponsor = body[9].as_text()?;
@@ -408,9 +422,10 @@ pub(super) fn derive_entry_footprint(
                 idem.to_owned(),
             ));
             for pm in body[7].as_array()? {
+                let pm_arr = cbor_arr_min(pm, 1, "PublishRevision added_pack")?;
                 fp.write(FootprintKey::RepoPack(
                     repo.to_owned(),
-                    pm.as_array()?[0].as_text()?.to_owned(),
+                    pm_arr[0].as_text()?.to_owned(),
                 ));
             }
         }
@@ -418,6 +433,7 @@ pub(super) fn derive_entry_footprint(
             let repo = scope_repo.ok_or_else(|| {
                 CoreError::InvalidFrame("ChangeLifecycle missing scope_repo".into())
             })?;
+            let body = cbor_arr_exact(body_val, 7, "ChangeLifecycle")?;
             let chg = body[0].as_text()?;
             let act = body[1].as_u64()?;
             let actor = body[2].as_text()?;
@@ -450,9 +466,10 @@ pub(super) fn derive_entry_footprint(
             let repo = scope_repo.ok_or_else(|| {
                 CoreError::InvalidFrame("ApproveRevision missing scope_repo".into())
             })?;
-            let s_app = body[0].as_array()?;
+            let body = cbor_arr_min(body_val, 2, "ApproveRevision")?;
+            let s_app = cbor_arr_min(&body[0], 2, "SignedApproval")?;
             let app = cbor_decode(s_app[0].as_bytes()?)?;
-            let app_arr = app.as_array()?;
+            let app_arr = cbor_arr_min(&app, 9, "ApprovalRecord")?;
             let chg = app_arr[2].as_text()?;
             let actor = app_arr[7].as_text()?;
             let sponsor = app_arr[8].as_text()?;
@@ -462,12 +479,12 @@ pub(super) fn derive_entry_footprint(
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             fp.read(FootprintKey::KeyOwner(0, sponsor.to_owned()));
             add_role_reads(&mut fp, Some(repo), sponsor, ROLE_PERMS_APPROVE_LOG);
-            let auth = s_app[1].as_array()?;
+            let auth = cbor_arr_exact(&s_app[1], 2, "ApprovalAuth")?;
             if auth[0].as_u64()? == 0 {
                 fp.read(FootprintKey::GlobalKey(Digest::from_cbor(&auth[1])?));
             } else if auth[0].as_u64()? == 1 {
-                let links =
-                    extract_token_grant_links(&state.identity, auth[1].as_array()?[0].as_array()?)?;
+                let del_arr = cbor_arr_min(&auth[1], 1, "ApprovalAuth::Delegated")?;
+                let links = extract_token_grant_links(&state.identity, del_arr[0].as_array()?)?;
                 for k in delegated_caller_grant_reads(
                     Some(repo),
                     sponsor,
@@ -488,6 +505,7 @@ pub(super) fn derive_entry_footprint(
             let repo = scope_repo.ok_or_else(|| {
                 CoreError::InvalidFrame("DispatchStatefulJob missing scope_repo".into())
             })?;
+            let body = cbor_arr_min(body_val, 2, "DispatchStatefulJob")?;
             let origin = parse_job_origin_key(&body[0])?;
             fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Runner(origin.runner_id.clone()));
@@ -517,6 +535,7 @@ pub(super) fn derive_entry_footprint(
             let repo = scope_repo.ok_or_else(|| {
                 CoreError::InvalidFrame("RecordSettlement missing scope_repo".into())
             })?;
+            let body = cbor_arr_min(body_val, 6, "RecordSettlement")?;
             let sid = Digest::from_cbor(&body[0])?;
             let origin = parse_job_origin_key(&body[1])?;
             let tkind = body[2].as_u64()?;
@@ -551,15 +570,17 @@ pub(super) fn derive_entry_footprint(
                 fp.write(FootprintKey::RepoReceipt(repo.to_owned(), rid));
             }
             for pm in body[5].as_array()? {
+                let pm_arr = cbor_arr_min(pm, 1, "RecordSettlement added_pack")?;
                 fp.write(FootprintKey::RepoPack(
                     repo.to_owned(),
-                    pm.as_array()?[0].as_text()?.to_owned(),
+                    pm_arr[0].as_text()?.to_owned(),
                 ));
             }
         }
         15 => {
             let repo = scope_repo
                 .ok_or_else(|| CoreError::InvalidFrame("QualifyScope missing scope_repo".into()))?;
+            let body = cbor_arr_min(body_val, 17, "QualifyScope")?;
             let chk = body[0].as_text()?;
             let cspec = Digest::from_cbor(&body[1])?;
             let plat = body[2].as_text()?;
@@ -582,9 +603,10 @@ pub(super) fn derive_entry_footprint(
                 fp.read(k);
             }
             for pm in body[11].as_array()? {
+                let pm_arr = cbor_arr_min(pm, 1, "QualifyScope pinned_pack")?;
                 fp.read(FootprintKey::RepoPack(
                     repo.to_owned(),
-                    pm.as_array()?[0].as_text()?.to_owned(),
+                    pm_arr[0].as_text()?.to_owned(),
                 ));
             }
             fp.write(FootprintKey::RepoScopeQual(
@@ -604,17 +626,13 @@ pub(super) fn derive_entry_footprint(
             let repo = scope_repo.ok_or_else(|| {
                 CoreError::InvalidFrame("QueueTransition missing scope_repo".into())
             })?;
-            let op = body[0].as_array()?;
+            let body = cbor_arr_exact(body_val, 6, "QueueTransition")?;
+            let op = cbor_arr_exact(&body[0], 2, "QueueOp")?;
             let op_kind = op[0].as_u64()?;
             let op_args = op[1].as_array()?;
             let actor = body[1].as_text()?;
             let sponsor = body[2].as_text()?;
             let idem = body[3].as_text()?;
-            let branch = if op_kind == 0 {
-                op_args[1].as_text()?
-            } else {
-                op_args[0].as_text()?
-            };
             fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             for k in caller_auth_reads(state, &body[5], actor, sponsor, repo, ROLE_PERMS_QUEUE)? {
@@ -622,6 +640,8 @@ pub(super) fn derive_entry_footprint(
             }
             match op_kind {
                 0 => {
+                    let op_args = cbor_arr_exact(&op[1], 6, "QueueOp::Enqueue")?;
+                    let branch = op_args[1].as_text()?;
                     let chg = op_args[2].as_text()?;
                     fp.read(FootprintKey::RepoApproval(repo.to_owned(), chg.to_owned()));
                     if !op_args[4].is_null() {
@@ -631,7 +651,8 @@ pub(super) fn derive_entry_footprint(
                         ));
                     }
                     if !op_args[5].is_null() {
-                        let gid = FixedUlid::parse(op_args[5].as_array()?[0].as_text()?)?;
+                        let cgs = cbor_arr_min(&op_args[5], 1, "CoLandGroupSpec")?;
+                        let gid = FixedUlid::parse(cgs[0].as_text()?)?;
                         fp.enqueued_coland_groups.push(gid);
                     }
                     fp.write(FootprintKey::RepoChange(repo.to_owned(), chg.to_owned()));
@@ -639,17 +660,16 @@ pub(super) fn derive_entry_footprint(
                     fp.write(FootprintKey::RepoQueue(repo.to_owned(), branch.to_owned()));
                 }
                 1 => {
+                    let op_args = cbor_arr_min(&op[1], 2, "QueueOp::Withdraw")?;
+                    let branch = op_args[0].as_text()?;
                     let chg = op_args[1].as_text()?;
                     fp.read(FootprintKey::RepoQueue(repo.to_owned(), branch.to_owned()));
                     fp.read(FootprintKey::RepoQueueSeq(repo.to_owned()));
                     fp.write(FootprintKey::RepoChange(repo.to_owned(), chg.to_owned()));
                 }
                 2 => {
-                    if op_args.len() != 4 {
-                        return Err(CoreError::InvalidFrame(
-                            "QueueOp::EvictToNeedsRepair expects 4 args".into(),
-                        ));
-                    }
+                    let op_args = cbor_arr_exact(&op[1], 4, "QueueOp::EvictToNeedsRepair")?;
+                    let branch = op_args[0].as_text()?;
                     let chg = op_args[1].as_text()?;
                     fp.read(FootprintKey::RepoBranchTip(
                         repo.to_owned(),
@@ -660,12 +680,7 @@ pub(super) fn derive_entry_footprint(
                     add_active_qual_reads(state, &mut fp, repo);
                     let why = op_args[3].as_array()?;
                     if why.len() == 2 && why[0].as_u64()? == 1 {
-                        let details = why[1].as_array()?;
-                        if details.len() != 5 {
-                            return Err(CoreError::InvalidFrame(
-                                "EvictReason::CheckFailed expects 5 fields".into(),
-                            ));
-                        }
+                        let details = cbor_arr_exact(&why[1], 5, "EvictReason::CheckFailed")?;
                         add_all_receipt_scan_reads(state, &mut fp, repo);
                         for sid_ev in details[4].as_array()? {
                             let sid = Digest::from_cbor(sid_ev)?;
@@ -675,7 +690,9 @@ pub(super) fn derive_entry_footprint(
                     fp.write(FootprintKey::RepoChange(repo.to_owned(), chg.to_owned()));
                     fp.write(FootprintKey::RepoQueue(repo.to_owned(), branch.to_owned()));
                 }
-                _ => {}
+                _ => {
+                    let _ = op_args;
+                }
             }
             fp.write(FootprintKey::Idem(
                 Some(repo.to_owned()),
@@ -687,7 +704,8 @@ pub(super) fn derive_entry_footprint(
             let repo = scope_repo.ok_or_else(|| {
                 CoreError::InvalidFrame("CommitLanding missing scope_repo".into())
             })?;
-            let win = body[1].as_array()?;
+            let body = cbor_arr_exact(body_val, 7, "CommitLanding")?;
+            let win = cbor_arr_exact(&body[1], 12, "CommitLanding.window")?;
             let branch = win[1].as_text()?;
             let actor = body[2].as_text()?;
             let sponsor = body[3].as_text()?;
@@ -712,12 +730,7 @@ pub(super) fn derive_entry_footprint(
                 }
             }
             for cr_item in win[7].as_array()? {
-                let ca = cr_item.as_array()?;
-                if ca.len() != 4 {
-                    return Err(CoreError::InvalidFrame(
-                        "consumer_receipt_ids entry must be 4-tuple".into(),
-                    ));
-                }
+                let ca = cbor_arr_exact(cr_item, 4, "consumer_receipt_ids entry")?;
                 let cr_repo = ca[0].as_text()?;
                 let cr_br = ca[1].as_text()?;
                 let cr_rid = Digest::from_cbor(&ca[2])?;
@@ -734,9 +747,10 @@ pub(super) fn derive_entry_footprint(
                 fp.read(FootprintKey::RepoBranchTip(repo.to_owned(), None));
             }
             for pm in win[9].as_array()? {
+                let pm_arr = cbor_arr_min(pm, 1, "CommitLanding pinned_pack")?;
                 fp.read(FootprintKey::RepoPack(
                     repo.to_owned(),
-                    pm.as_array()?[0].as_text()?.to_owned(),
+                    pm_arr[0].as_text()?.to_owned(),
                 ));
             }
             fp.write(FootprintKey::RepoBranchTip(
@@ -750,16 +764,11 @@ pub(super) fn derive_entry_footprint(
                 idem.to_owned(),
             ));
             if !win[10].is_null() {
-                let po = win[10].as_array()?;
-                if po.len() != 4 {
-                    return Err(CoreError::InvalidFrame(
-                        "PolicyOverrideRecord must have 4 fields".into(),
-                    ));
-                }
+                let po = cbor_arr_exact(&win[10], 4, "PolicyOverrideRecord")?;
                 for vcmd in po[2].as_array()? {
-                    let va = vcmd.as_array()?;
+                    let va = cbor_arr_min(vcmd, 2, "PolicyOverrideRecord command")?;
                     let vobj = cbor_decode(va[0].as_bytes()?)?;
-                    let vfields = vobj.as_array()?;
+                    let vfields = cbor_arr_min(&vobj, 4, "PolicyOverrideRecord inner")?;
                     let vsp = vfields[2].as_text()?;
                     let videm = vfields[3].as_text()?;
                     fp.read(FootprintKey::Principal(vsp.to_owned()));
@@ -774,8 +783,9 @@ pub(super) fn derive_entry_footprint(
                 }
             }
             if !win[11].is_null() {
+                let ret = cbor_arr_min(&win[11], 3, "RetractRecord")?;
                 fp.write(FootprintKey::RepoTaint(repo.to_owned(), None));
-                for aff in win[11].as_array()?[2].as_array()? {
+                for aff in ret[2].as_array()? {
                     fp.write(FootprintKey::RepoTaint(
                         repo.to_owned(),
                         Some(Digest::from_cbor(aff)?),
@@ -786,12 +796,7 @@ pub(super) fn derive_entry_footprint(
                 .as_array()
                 .is_ok_and(|a| a.len() == 2 && a[0].as_u64() == Ok(2));
             for raw_it in win[5].as_array()? {
-                let it = raw_it.as_array()?;
-                if it.len() != 9 {
-                    return Err(CoreError::InvalidFrame(
-                        "CommitLanding item expects 9 fields".into(),
-                    ));
-                }
+                let it = cbor_arr_exact(raw_it, 9, "CommitLanding item")?;
                 let chg = it[0].as_text()?;
                 fp.read(FootprintKey::RepoApproval(repo.to_owned(), chg.to_owned()));
                 fp.write(FootprintKey::RepoChange(repo.to_owned(), chg.to_owned()));
@@ -809,21 +814,19 @@ pub(super) fn derive_entry_footprint(
                 if !it[5].is_null() {
                     fp.read(FootprintKey::RepoTier3Wildcard(repo.to_owned()));
                 }
-                let s_app = it[1].as_array()?;
+                let s_app = cbor_arr_min(&it[1], 2, "CommitLanding SignedApproval")?;
                 let app_val = cbor_decode(s_app[0].as_bytes()?)?;
-                let app_arr = app_val.as_array()?;
+                let app_arr = cbor_arr_min(&app_val, 9, "CommitLanding ApprovalRecord")?;
                 let it_sp = app_arr[8].as_text()?;
                 fp.read(FootprintKey::Principal(it_sp.to_owned()));
                 fp.read(FootprintKey::KeyOwner(0, it_sp.to_owned()));
                 add_role_reads(&mut fp, Some(repo), it_sp, ALL_ROLE_IDS);
-                let aauth = s_app[1].as_array()?;
+                let aauth = cbor_arr_exact(&s_app[1], 2, "CommitLanding ApprovalAuth")?;
                 if aauth[0].as_u64()? == 0 {
                     fp.read(FootprintKey::GlobalKey(Digest::from_cbor(&aauth[1])?));
                 } else if aauth[0].as_u64()? == 1 {
-                    let links = extract_token_grant_links(
-                        &state.identity,
-                        aauth[1].as_array()?[0].as_array()?,
-                    )?;
+                    let del = cbor_arr_min(&aauth[1], 1, "CommitLanding ApprovalAuth::Delegated")?;
+                    let links = extract_token_grant_links(&state.identity, del[0].as_array()?)?;
                     for k in delegated_caller_grant_reads(Some(repo), it_sp, ALL_ROLE_IDS, &links)?
                     {
                         fp.read(k);
@@ -844,9 +847,10 @@ pub(super) fn derive_entry_footprint(
             let repo = scope_repo.ok_or_else(|| {
                 CoreError::InvalidFrame("ReleaseLifecycle missing scope_repo".into())
             })?;
-            let sub = body[1].as_array()?;
+            let body = cbor_arr_exact(body_val, 2, "ReleaseLifecycle")?;
             if body[0].as_u64()? == 0 {
-                let b = sub[0].as_array()?;
+                let sub = cbor_arr_exact(&body[1], 7, "PublishRelease")?;
+                let b = cbor_arr_min(&sub[0], 8, "PublishRelease.body")?;
                 let rel_id = b[2].as_text()?;
                 let build_rid = Digest::from_cbor(&b[7])?;
                 let actor = sub[2].as_text()?;
@@ -867,9 +871,10 @@ pub(super) fn derive_entry_footprint(
                     fp.read(k);
                 }
                 for pm in sub[1].as_array()? {
+                    let pm_arr = cbor_arr_min(pm, 1, "PublishRelease pinned_pack")?;
                     fp.read(FootprintKey::RepoPack(
                         repo.to_owned(),
-                        pm.as_array()?[0].as_text()?.to_owned(),
+                        pm_arr[0].as_text()?.to_owned(),
                     ));
                 }
                 fp.write(FootprintKey::RepoRelease(
@@ -882,6 +887,7 @@ pub(super) fn derive_entry_footprint(
                     idem.to_owned(),
                 ));
             } else {
+                let sub = cbor_arr_exact(&body[1], 3, "PromoteOrFailRelease")?;
                 let rel_id = sub[0].as_text()?;
                 let new_status = sub[1].as_u64()?;
                 fp.read(FootprintKey::RepoRoster(repo.to_owned()));
@@ -909,8 +915,9 @@ pub(super) fn derive_entry_footprint(
             let repo = scope_repo.ok_or_else(|| {
                 CoreError::InvalidFrame("SequenceEvent missing scope_repo".into())
             })?;
-            let sub = body[1].as_array()?;
+            let body = cbor_arr_exact(body_val, 2, "SequenceEvent")?;
             if body[0].as_u64()? == 0 {
+                let sub = cbor_arr_exact(&body[1], 7, "AllocateSequence")?;
                 let sname = sub[0].as_text()?;
                 let actor = sub[2].as_text()?;
                 let sponsor = sub[3].as_text()?;
@@ -932,6 +939,7 @@ pub(super) fn derive_entry_footprint(
                     idem.to_owned(),
                 ));
             } else {
+                let sub = cbor_arr_exact(&body[1], 9, "RecordIrreversibleState")?;
                 let ikey_enc = cbor_encode(&sub[0])?;
                 let actor = sub[4].as_text()?;
                 let sponsor = sub[5].as_text()?;
@@ -964,15 +972,24 @@ pub(super) fn derive_entry_footprint(
             }
         }
         21 => {
+            let body = cbor_arr_exact(body_val, 8, "ModuleEvent")?;
             let ns = body[0].as_text()?;
             let ek = body[2].as_text()?;
             let idem = body[6].as_text()?;
             let mut actor_idem = frame_node.to_owned();
             if !body[7].is_null() {
-                let tchain = body[7].as_array()?[0].as_array()?;
+                let auth7 = cbor_arr_min(&body[7], 1, "ModuleEvent.auth")?;
+                let tchain = auth7[0].as_array()?;
+                if tchain.is_empty() {
+                    return Err(CoreError::InvalidFrame(
+                        "ModuleEvent token chain must be non-empty".into(),
+                    ));
+                }
                 let links = extract_token_grant_links(&state.identity, tchain)?;
-                let leaf_claims = cbor_decode(tchain[tchain.len() - 1].as_array()?[0].as_bytes()?)?;
-                let lc = leaf_claims.as_array()?;
+                let leaf_tok =
+                    cbor_arr_min(&tchain[tchain.len() - 1], 1, "ModuleEvent leaf token")?;
+                let leaf_claims = cbor_decode(leaf_tok[0].as_bytes()?)?;
+                let lc = cbor_arr_min(&leaf_claims, 8, "ModuleEvent leaf TokenClaims")?;
                 actor_idem = lc[5].as_text()?.to_owned();
                 let sp = lc[7].as_text()?;
                 for k in delegated_caller_grant_reads(scope_repo, sp, ROLE_PERMS_MODULE, &links)? {
@@ -991,15 +1008,17 @@ pub(super) fn derive_entry_footprint(
             ));
             if let Some(r) = scope_repo {
                 for pm in body[4].as_array()? {
+                    let pm_arr = cbor_arr_min(pm, 1, "ModuleEvent added_pack")?;
                     fp.write(FootprintKey::RepoPack(
                         r.to_owned(),
-                        pm.as_array()?[0].as_text()?.to_owned(),
+                        pm_arr[0].as_text()?.to_owned(),
                     ));
                 }
                 for rr in body[5].as_array()? {
+                    let rr_arr = cbor_arr_min(rr, 2, "ModuleEvent retired_pack")?;
                     fp.write(FootprintKey::RepoPack(
                         r.to_owned(),
-                        rr.as_array()?[1].as_text()?.to_owned(),
+                        rr_arr[1].as_text()?.to_owned(),
                     ));
                 }
             }

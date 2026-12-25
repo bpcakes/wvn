@@ -21,7 +21,7 @@ use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{FixedUlid, RoleId, validate_segment_id};
 
 use crate::auth::{IdentityState, MAX_CMD_CBOR_BYTES, ROLE_PERMS_QUEUE};
-use crate::content::{FlatEntry, MemberStore};
+use crate::content::{FlatEntry, MemberStore, PackCut};
 use crate::footprint::{FootprintKey, assert_frame_disjoint};
 use crate::frame::{
     BundleSlot, ClockChainState, FrameClockClass, FrameHeader, SignedJournalFrame,
@@ -53,6 +53,15 @@ pub struct ScopeQualRecord {
     pub signers: Vec<(Digest, String)>,
 }
 
+/// Lightweight O(frame-size) pack-key overlay tracking packs added or retired within the
+/// currently executing frame so every entry views the exact pre-frame active pack cut without
+/// cloning `active_packs` per frame.
+#[derive(Debug, Default)]
+pub(super) struct FramePackOverlay {
+    pub added_by_repo: BTreeMap<String, BTreeSet<String>>,
+    pub retired_by_repo: BTreeMap<String, BTreeSet<String>>,
+}
+
 /// Ring 0 Revision metadata indexed during journal replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayRevision {
@@ -63,7 +72,6 @@ pub struct ReplayRevision {
     pub parent_revisions: Vec<Digest>,
     pub tree_id: Digest,
     pub flat_files: BTreeMap<String, FlatEntry>,
-    pub file_bytes: BTreeMap<String, Option<Vec<u8>>>,
     pub intent_id: Digest,
     pub description_blob: Option<Digest>,
     pub origin: u8,
@@ -312,20 +320,32 @@ impl JournalReplayState {
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
     ) -> Result<Digest> {
-        let mut seeds = self.repo_seeds.clone();
-        let outer = cbor_decode(raw_cbor)?;
-        let outer_arr = outer.as_array()?;
-        if outer_arr.len() != 4 {
-            return Err(CoreError::InvalidFrame(
-                "projected bundle frame expects 4 elements".into(),
-            ));
+        self.apply_bundle_frame_with_seeds_and_store(raw_cbor, filter_repo, None, verifier, members)
+    }
+
+    /// Apply one streamed `WVNBNDL1` projected bundle frame atomically using optional pre-scanned
+    /// repository seeds for withheld-slot non-omission proofs (required when a target repository is
+    /// created after earlier repositories' withheld frames, `PS-WIRE-REL-01`).
+    pub fn apply_bundle_frame_with_seeds_and_store(
+        &mut self,
+        raw_cbor: &[u8],
+        filter_repo: Option<&str>,
+        pre_scanned_seeds: Option<&BTreeMap<String, [u8; 32]>>,
+        verifier: &dyn PqcVerifier,
+        members: Option<&dyn MemberStore>,
+    ) -> Result<Digest> {
+        let mut seeds = pre_scanned_seeds.cloned().unwrap_or_default();
+        for (repo, seed) in &self.repo_seeds {
+            seeds.insert(repo.clone(), *seed);
         }
+        let outer = cbor_decode(raw_cbor)?;
+        let outer_arr = cbor_arr_exact(&outer, 4, "projected bundle frame")?;
         let header_cbor = outer_arr[0].as_bytes()?;
         let raw_slots = outer_arr[3].as_array()?;
         let mut disclosed_pre = Vec::new();
         for sl in raw_slots {
-            let sa = sl.as_array()?;
-            if sa.len() == 2 && sa[0].as_u64()? == 0 {
+            let sa = cbor_arr_exact(sl, 2, "projected bundle slot")?;
+            if sa[0].as_u64()? == 0 {
                 disclosed_pre.push(sa[1].clone());
             }
         }
@@ -651,6 +671,20 @@ impl JournalReplayState {
         }
     }
 
+    pub(super) fn pre_frame_pack_cut<'a>(
+        &'a self,
+        repo: &str,
+        overlay: &'a FramePackOverlay,
+        own_added: &'a [String],
+    ) -> PackCut<'a> {
+        PackCut::new(
+            self.active_packs.get(repo),
+            overlay.added_by_repo.get(repo),
+            overlay.retired_by_repo.get(repo),
+            own_added,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_frame_pass2(
         &mut self,
@@ -704,11 +738,7 @@ impl JournalReplayState {
                 }
             }
         }
-        let pre_pack_keys: BTreeMap<String, BTreeSet<String>> = self
-            .active_packs
-            .iter()
-            .map(|(r, m)| (r.clone(), m.keys().cloned().collect()))
-            .collect();
+        let mut frame_packs = FramePackOverlay::default();
 
         for entry in disclosed_entries {
             let (scope_repo, tag, body_val) = parse_log_entry_envelope(entry)?;
@@ -746,7 +776,7 @@ impl JournalReplayState {
                     h_clock,
                     h_node,
                     filter_repo,
-                    &pre_pack_keys,
+                    &mut frame_packs,
                     verifier,
                     members,
                 )?,
@@ -767,7 +797,7 @@ impl JournalReplayState {
                     ord,
                     h_clock,
                     filter_repo,
-                    &pre_pack_keys,
+                    &frame_packs,
                     verifier,
                     members,
                 )?,
@@ -780,7 +810,7 @@ impl JournalReplayState {
                     h_ep,
                     h_clock,
                     filter_repo,
-                    &pre_pack_keys,
+                    &mut frame_packs,
                     verifier,
                     members,
                 )?,
@@ -803,7 +833,7 @@ impl JournalReplayState {
                     h_clock,
                     h_node,
                     filter_repo,
-                    &pre_pack_keys,
+                    &frame_packs,
                     verifier,
                     members,
                 )?,
@@ -818,7 +848,7 @@ impl JournalReplayState {
                         h_node,
                         withheld_count,
                         filter_repo,
-                        &pre_pack_keys,
+                        &frame_packs,
                         &frame_landed_by_lg,
                         verifier,
                         members,
@@ -842,7 +872,7 @@ impl JournalReplayState {
                     h_clock,
                     h_node,
                     filter_repo,
-                    &pre_pack_keys,
+                    &frame_packs,
                     verifier,
                     members,
                 )?,
@@ -856,12 +886,22 @@ impl JournalReplayState {
                     h_ep,
                     h_clock,
                     filter_repo,
-                    &pre_pack_keys,
+                    &mut frame_packs,
                     verifier,
                     members,
                 )?,
                 21 => self.apply_module_event(
-                    undo, scope_repo, body_val, ord, h_ep, h_clock, h_node, verifier,
+                    undo,
+                    scope_repo,
+                    body_val,
+                    ord,
+                    h_ep,
+                    h_clock,
+                    h_node,
+                    filter_repo,
+                    &mut frame_packs,
+                    verifier,
+                    members,
                 )?,
                 _ => {
                     return Err(CoreError::InvalidFrame(format!(
@@ -1031,6 +1071,58 @@ impl JournalReplayState {
     }
 }
 
+pub(super) fn cbor_arr_exact<'a>(
+    val: &'a CborValue,
+    expected: usize,
+    ctx: &str,
+) -> Result<&'a [CborValue]> {
+    let arr = val.as_array()?;
+    if arr.len() != expected {
+        return Err(CoreError::InvalidFrame(format!(
+            "{ctx}: expected {expected} elements, got {}",
+            arr.len()
+        )));
+    }
+    Ok(arr)
+}
+
+pub(super) fn cbor_arr_min<'a>(
+    val: &'a CborValue,
+    min_len: usize,
+    ctx: &str,
+) -> Result<&'a [CborValue]> {
+    let arr = val.as_array()?;
+    if arr.len() < min_len {
+        return Err(CoreError::InvalidFrame(format!(
+            "{ctx}: expected at least {min_len} elements, got {}",
+            arr.len()
+        )));
+    }
+    Ok(arr)
+}
+
+/// Panic-safely scan a raw projected `WVNBNDL1` bundle frame for disclosed `CreateRepository`
+/// (`tag = 2`) entries and record their `repo_scope_seed` values.
+///
+/// Streaming bundle verifiers call this while spooling frames before Pass 1 so withheld entries
+/// from repositories that predate `filter_repo` can still be proven non-omitting (`PS-WIRE-REL-01`).
+pub fn scan_bundle_frame_repo_seeds(
+    raw_cbor: &[u8],
+    seeds: &mut BTreeMap<String, [u8; 32]>,
+) -> Result<()> {
+    let outer = cbor_decode(raw_cbor)?;
+    let outer_arr = cbor_arr_exact(&outer, 4, "projected bundle frame")?;
+    let raw_slots = outer_arr[3].as_array()?;
+    let mut disclosed_pre = Vec::new();
+    for sl in raw_slots {
+        let sa = cbor_arr_exact(sl, 2, "projected bundle slot")?;
+        if sa[0].as_u64()? == 0 {
+            disclosed_pre.push(sa[1].clone());
+        }
+    }
+    collect_frame_create_repo_seeds(&disclosed_pre, seeds)
+}
+
 pub(super) fn collect_frame_create_repo_seeds(
     entries: &[CborValue],
     seeds: &mut BTreeMap<String, [u8; 32]>,
@@ -1038,18 +1130,9 @@ pub(super) fn collect_frame_create_repo_seeds(
     for entry in entries {
         let (_scope, tag, body_val) = parse_log_entry_envelope(entry)?;
         if tag == 2 {
-            let body = body_val.as_array()?;
-            if body.len() != 1 {
-                return Err(CoreError::InvalidFrame(
-                    "CreateRepository expects 1 command".into(),
-                ));
-            }
-            let signed_cmd = body[0].as_array()?;
-            if signed_cmd.len() != 3 {
-                return Err(CoreError::InvalidFrame(
-                    "malformed CreateRepository SignedRootOperatorCommand".into(),
-                ));
-            }
+            let body = cbor_arr_exact(body_val, 1, "CreateRepository entry")?;
+            let signed_cmd =
+                cbor_arr_exact(&body[0], 3, "CreateRepository SignedRootOperatorCommand")?;
             let cmd_cbor = signed_cmd[0].as_bytes()?;
             if cmd_cbor.len() > MAX_CMD_CBOR_BYTES {
                 return Err(CoreError::protocol(
@@ -1058,12 +1141,9 @@ pub(super) fn collect_frame_create_repo_seeds(
                 ));
             }
             let cmd = cbor_decode(cmd_cbor)?;
-            let cb = cmd.as_array()?[6].as_array()?[1].as_array()?;
-            if cb.len() != 3 {
-                return Err(CoreError::InvalidFrame(
-                    "CreateRepository body expects 3 fields".into(),
-                ));
-            }
+            let cmd_arr = cbor_arr_exact(&cmd, 7, "CreateRepository RootOperatorCommand")?;
+            let op_pair = cbor_arr_exact(&cmd_arr[6], 2, "CreateRepository op")?;
+            let cb = cbor_arr_exact(&op_pair[1], 3, "CreateRepository body")?;
             let rid = cb[0].as_text()?;
             validate_segment_id(rid)?;
             let seed: [u8; 32] = cb[2].as_bytes()?.try_into().map_err(|_| {
@@ -1101,9 +1181,18 @@ pub(super) fn classify_frame_clock(
         let entry_auto = match tag {
             1 | 13 | 14 => true,
             9 => body.len() == 6 && body[5].as_array()?.is_empty(),
-            10 => body.len() == 13 && body[12].as_array()?[0].as_u64()? == 2,
-            16 => body.len() == 6 && body[5].as_array()?[0].as_u64()? == 2,
-            17 => body.len() == 7 && body[6].as_array()?[0].as_u64()? == 2,
+            10 => {
+                body.len() == 13
+                    && cbor_arr_min(&body[12], 1, "PublishRevision CallerAuth")?[0].as_u64()? == 2
+            }
+            16 => {
+                body.len() == 6
+                    && cbor_arr_min(&body[5], 1, "QueueTransition CallerAuth")?[0].as_u64()? == 2
+            }
+            17 => {
+                body.len() == 7
+                    && cbor_arr_min(&body[6], 1, "CommitLanding CallerAuth")?[0].as_u64()? == 2
+            }
             18 => body.len() == 2 && body[0].as_u64()? == 1,
             21 => body.len() == 8 && body[7].is_null(),
             _ => false,
@@ -1115,9 +1204,10 @@ pub(super) fn classify_frame_clock(
             9 => body.len() == 6 && !body[5].as_array()?.is_empty(),
             20 => body.len() == 5 && !body[4].as_array()?.is_empty(),
             2..=8 if !body.is_empty() => {
-                let cmd_cbor = body[0].as_array()?[0].as_bytes()?;
+                let signed = cbor_arr_min(&body[0], 1, "SignedRootOperatorCommand")?;
+                let cmd_cbor = signed[0].as_bytes()?;
                 let cmd = cbor_decode(cmd_cbor)?;
-                let sp = cmd.as_array()?[2].as_text()?;
+                let sp = cbor_arr_min(&cmd, 3, "RootOperatorCommand")?[2].as_text()?;
                 !id_state.revoked_principals.contains(sp)
                     && id_state
                         .roles

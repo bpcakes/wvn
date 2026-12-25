@@ -20,9 +20,9 @@ use crate::auth::{
     verify_signed_admin_cmd,
 };
 use crate::content::{
-    FlatEntry, MemberStore, compute_scope_digest_for_tree, compute_upstream_bind_commit,
-    is_tier3_irreversible_path, resolve_member_checked, seg_glob_match, validate_check_spec_obj,
-    verify_blob_closure, verify_tier2_lockfile_union, verify_tree_closure,
+    FlatEntry, MemberStore, PackCut, compute_scope_digest_for_tree, compute_upstream_bind_commit,
+    is_tier3_irreversible_path, resolve_flat_file_bytes, resolve_member_checked, seg_glob_match,
+    validate_check_spec_obj, verify_blob_closure, verify_tier2_lockfile_union, verify_tree_closure,
 };
 use crate::evidence::{CheckEvalCtx, check_satisfied_11};
 use crate::policy::{
@@ -34,10 +34,10 @@ use crate::train::{
     CoLandGroupSpec, CommitLandingItem, EnqueueParams, EnqueuedBy, RepoCommitLanding,
 };
 
-use super::JournalReplayState;
 use super::footprint_eval::caller_auth_reads;
 use super::publication::verify_clean_3way_path;
 use super::undo::{UndoLog, UndoOp};
+use super::{FramePackOverlay, JournalReplayState};
 
 /// Staged `RetractRecord` branch-set retraction applied atomically right after
 /// `MergeTrainState::commit_landing_group` succeeds.
@@ -62,7 +62,7 @@ impl JournalReplayState {
         h_clock: u64,
         h_node: &str,
         filter_repo: Option<&str>,
-        pre_pack_keys: &BTreeMap<String, BTreeSet<String>>,
+        frame_packs: &FramePackOverlay,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
     ) -> Result<()> {
@@ -156,9 +156,9 @@ impl JournalReplayState {
         }
 
         // Resolve effective branch policy when `MemberStore` is provided.
-        let vis_q = pre_pack_keys.get(repo).cloned().unwrap_or_default();
         let bp_dig = bootstrap_policy_digest(repo_alg);
         let (pol_q_opt, br_pol_q_opt, auto_enqueue_enabled) = if let Some(store) = members {
+            let vis_q = self.pre_frame_pack_cut(repo, frame_packs, &[]);
             let (pol_q, br_pol_q) =
                 self.resolve_branch_policy(store, repo, repo_alg, qbranch, ord, &vis_q)?;
             let auto_enq = br_pol_q.as_array()?[0].as_bool()?;
@@ -277,6 +277,7 @@ impl JournalReplayState {
                         auto_base_chain_landed =
                             self.check_auto_base_chain_landed(repo, &expected_rev);
                     }
+                    let vis_q = self.pre_frame_pack_cut(repo, frame_packs, &[]);
                     let live_red = self.live_redacted_by_repo.get(repo);
                     if let Some((cand_pol_d, cand_pol_obj)) = effective_policy_from_tree(
                         store,
@@ -284,7 +285,6 @@ impl JournalReplayState {
                         repo,
                         repo_alg,
                         &r_rec.flat_files,
-                        &r_rec.file_bytes,
                         ord,
                         &vis_q,
                         true,
@@ -337,6 +337,7 @@ impl JournalReplayState {
                 if let (Some(store), Some(pol_q), Some(br_pol_q)) =
                     (members, pol_q_opt.as_ref(), br_pol_q_opt.as_ref())
                 {
+                    let vis_q = self.pre_frame_pack_cut(repo, frame_packs, &[]);
                     self.verify_evict_evidence(
                         store,
                         repo,
@@ -408,7 +409,7 @@ impl JournalReplayState {
         br_pol_q: &CborValue,
         ord: u64,
         h_clock: u64,
-        vis_q: &BTreeSet<String>,
+        vis_q: &PackCut<'_>,
     ) -> Result<()> {
         let qrec = self
             .train
@@ -454,9 +455,8 @@ impl JournalReplayState {
                     .as_ref()
                     .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
                 let empty_f: BTreeMap<String, FlatEntry> = BTreeMap::new();
-                let empty_b: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
                 let eb_flat = eb_rec.map_or(&empty_f, |r| &r.flat_files);
-                let eb_bytes = eb_rec.map_or(&empty_b, |r| &r.file_bytes);
+                let live_red = self.live_redacted_by_repo.get(repo);
 
                 let mut all_p: BTreeSet<&str> = eb_flat.keys().map(String::as_str).collect();
                 all_p.extend(qe_rev.flat_files.keys().map(String::as_str));
@@ -478,13 +478,21 @@ impl JournalReplayState {
                                 && fb.executable == fa.executable
                                 && fa.executable == ft.executable =>
                             {
-                                match (
-                                    eb_bytes.get(p).and_then(|o| o.as_deref()),
-                                    qe_rev.file_bytes.get(p).and_then(|o| o.as_deref()),
-                                    cb_rev.file_bytes.get(p).and_then(|o| o.as_deref()),
-                                ) {
+                                let bb = resolve_flat_file_bytes(
+                                    store, live_red, repo, repo_alg, vb, ord, vis_q, true, true,
+                                    false,
+                                )?;
+                                let ba = resolve_flat_file_bytes(
+                                    store, live_red, repo, repo_alg, va, ord, vis_q, true, true,
+                                    false,
+                                )?;
+                                let bt = resolve_flat_file_bytes(
+                                    store, live_red, repo, repo_alg, vt, ord, vis_q, true, true,
+                                    false,
+                                )?;
+                                match (bb, ba, bt) {
                                     (Some(bb), Some(ba), Some(bt)) => {
-                                        clean_auto_restack_3way(bb, ba, bt).is_some()
+                                        clean_auto_restack_3way(&bb, &ba, &bt).is_some()
                                     }
                                     _ => false,
                                 }
@@ -696,9 +704,7 @@ impl JournalReplayState {
                                 .as_ref()
                                 .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
                             let empty_f: BTreeMap<String, FlatEntry> = BTreeMap::new();
-                            let empty_b: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
                             let ab_flat = ab_rec.map_or(&empty_f, |r| &r.flat_files);
-                            let ab_bytes = ab_rec.map_or(&empty_b, |r| &r.file_bytes);
 
                             let mut all_p: BTreeSet<&str> =
                                 ab_flat.keys().map(String::as_str).collect();
@@ -733,15 +739,16 @@ impl JournalReplayState {
                                     }
                                 } else {
                                     verify_clean_3way_path(
+                                        store,
+                                        repo,
+                                        repo_alg,
+                                        ord,
+                                        vis_q,
                                         p,
                                         vb,
                                         va,
                                         vt,
                                         vp,
-                                        ab_bytes.get(p).and_then(|o| o.as_deref()),
-                                        qe_rev.file_bytes.get(p).and_then(|o| o.as_deref()),
-                                        tip_rec.file_bytes.get(p).and_then(|o| o.as_deref()),
-                                        cand_cl.file_bytes.get(p).and_then(|o| o.as_deref()),
                                         None,
                                         "EvictToNeedsRepair candidate_tree",
                                     )?;
@@ -823,7 +830,7 @@ impl JournalReplayState {
         repo_alg: HashAlg,
         branch: &str,
         ord: u64,
-        vis_pks: &BTreeSet<String>,
+        vis_pks: &PackCut<'_>,
     ) -> Result<(CborValue, CborValue)> {
         let bp_dig = bootstrap_policy_digest(repo_alg);
         let cur_dig = self
@@ -907,7 +914,7 @@ impl JournalReplayState {
         h_node: &str,
         withheld_count: usize,
         filter_repo: Option<&str>,
-        pre_pack_keys: &BTreeMap<String, BTreeSet<String>>,
+        frame_packs: &FramePackOverlay,
         frame_landed_by_lg: &BTreeMap<FixedUlid, BTreeMap<(String, String), CborValue>>,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
@@ -1064,7 +1071,7 @@ impl JournalReplayState {
                 h_node,
                 withheld_count,
                 filter_repo,
-                pre_pack_keys,
+                frame_packs,
                 frame_landed_by_lg,
                 verifier,
                 store,
@@ -1203,7 +1210,7 @@ impl JournalReplayState {
         h_node: &str,
         withheld_count: usize,
         filter_repo: Option<&str>,
-        pre_pack_keys: &BTreeMap<String, BTreeSet<String>>,
+        frame_packs: &FramePackOverlay,
         frame_landed_by_lg: &BTreeMap<FixedUlid, BTreeMap<(String, String), CborValue>>,
         verifier: &dyn PqcVerifier,
         store: &dyn MemberStore,
@@ -1217,7 +1224,7 @@ impl JournalReplayState {
         let retract_val = &win[11];
 
         let bp_dig = bootstrap_policy_digest(repo_alg);
-        let vis_pks = pre_pack_keys.get(repo).cloned().unwrap_or_default();
+        let vis_pks = self.pre_frame_pack_cut(repo, frame_packs, &[]);
         let live_red = self.live_redacted_by_repo.get(repo);
 
         // 1. Primary-branch protection when cutting a brand-new branch (`PS-MUT-LAND-01`).
@@ -1267,7 +1274,7 @@ impl JournalReplayState {
             Some(Digest::from_cbor(&first_it[3])?)
         };
         let mut need_root_ga_approval = false;
-        let (r0_tree, r0_flat, r0_bytes, r0_dirs) = if let Some(ref et) = exp_tip {
+        let (r0_tree, r0_flat, r0_dirs) = if let Some(ref et) = exp_tip {
             if first_base_rev.as_ref() != Some(et) {
                 return Err(CoreError::InvalidFrame(
                     "LandedRevisionItem[0].base_revision must equal expected_tip".into(),
@@ -1288,7 +1295,6 @@ impl JournalReplayState {
             (
                 Some(r0.tree_id.clone()),
                 r0.flat_files.clone(),
-                r0.file_bytes.clone(),
                 r0.total_dirs,
             )
         } else if let Some(ref fbr) = first_base_rev {
@@ -1311,7 +1317,6 @@ impl JournalReplayState {
                 repo,
                 repo_alg,
                 &r0.flat_files,
-                &r0.file_bytes,
                 ord,
                 &vis_pks,
                 false,
@@ -1328,7 +1333,6 @@ impl JournalReplayState {
             (
                 Some(r0.tree_id.clone()),
                 r0.flat_files.clone(),
-                r0.file_bytes.clone(),
                 r0.total_dirs,
             )
         } else {
@@ -1346,7 +1350,7 @@ impl JournalReplayState {
                     "root branch CommitLanding must have b_policy_digest == null".into(),
                 ));
             }
-            (None, BTreeMap::new(), BTreeMap::new(), 1u64)
+            (None, BTreeMap::new(), 1u64)
         };
 
         // 3. Load base PolicyConfig (`b_pol`) and final candidate PolicyConfig (`c_pol`).
@@ -1398,7 +1402,6 @@ impl JournalReplayState {
             repo,
             repo_alg,
             &rk_closure.flat_files,
-            &rk_closure.file_bytes,
             ord,
             &vis_pks,
             false,
@@ -1545,6 +1548,7 @@ impl JournalReplayState {
         let mut staged_retract: Option<StagedRetract> = None;
         let mut retract_taint_info: Option<(bool, Vec<Digest>)> = None;
         if !retract_val.is_null() {
+            let vis_ret = self.pre_frame_pack_cut(repo, frame_packs, &[]);
             let (st_ret, bump_ep, aff_digs) = self.verify_retract_record(
                 store,
                 repo,
@@ -1553,13 +1557,12 @@ impl JournalReplayState {
                 exp_tip.as_ref(),
                 &rk_rev,
                 &rk_closure.flat_files,
-                &rk_closure.file_bytes,
                 raw_items.len(),
                 retract_val,
                 &c_checks_map,
                 pinned_land_raw,
                 ord,
-                &vis_pks,
+                &vis_ret,
             )?;
             staged_retract = Some(st_ret);
             retract_taint_info = Some((bump_ep, aff_digs));
@@ -1709,7 +1712,6 @@ impl JournalReplayState {
         // 8. Validate each landed item in window order: approval, ancestry, roles, carry-forward!
         let mut prev_tree_id = r0_tree.clone();
         let mut prev_flat = r0_flat.clone();
-        let mut prev_bytes = r0_bytes;
         let mut prev_dirs = r0_dirs;
         let mut prev_rev_id = first_base_rev;
 
@@ -1770,30 +1772,33 @@ impl JournalReplayState {
             }
 
             // Re-verify item tree closure against current live packs & policy consistency.
-            let live_red_now = self.live_redacted_by_repo.get(repo);
-            let cand_cl = verify_tree_closure(
-                store,
-                live_red_now,
-                repo,
-                repo_alg,
-                &tree_id,
-                ord,
-                &vis_pks,
-                true,
-                false,
-            )?;
-            let _ = effective_policy_from_tree(
-                store,
-                live_red_now,
-                repo,
-                repo_alg,
-                &cand_cl.flat_files,
-                &cand_cl.file_bytes,
-                ord,
-                &vis_pks,
-                false,
-                false,
-            )?;
+            let cand_cl = {
+                let vis_it = self.pre_frame_pack_cut(repo, frame_packs, &[]);
+                let live_red_now = self.live_redacted_by_repo.get(repo);
+                let cl = verify_tree_closure(
+                    store,
+                    live_red_now,
+                    repo,
+                    repo_alg,
+                    &tree_id,
+                    ord,
+                    &vis_it,
+                    true,
+                    false,
+                )?;
+                let _ = effective_policy_from_tree(
+                    store,
+                    live_red_now,
+                    repo,
+                    repo_alg,
+                    &cl.flat_files,
+                    ord,
+                    &vis_it,
+                    false,
+                    false,
+                )?;
+                cl
+            };
 
             let ainfo = self.verify_signed_approval(
                 undo,
@@ -1865,6 +1870,7 @@ impl JournalReplayState {
 
             // Approval tree binding OR full 3-way projection + carry-forward (`ProseGuard` / Tier 1 / Tier 2 / Tier 3).
             if let Some(ref pt_dig) = proj_tree {
+                let vis_cf = self.pre_frame_pack_cut(repo, frame_packs, &[]);
                 self.verify_item_carry_forward(
                     store,
                     repo,
@@ -1873,10 +1879,8 @@ impl JournalReplayState {
                     pt_dig,
                     prev_tree_id.as_ref(),
                     &prev_flat,
-                    &prev_bytes,
                     prev_dirs,
                     &cand_cl.flat_files,
-                    &cand_cl.file_bytes,
                     b_br_pol,
                     c_br_pol,
                     enforce_b_approver,
@@ -1887,7 +1891,7 @@ impl JournalReplayState {
                     &driver_paths,
                     ord,
                     h_clock,
-                    &vis_pks,
+                    &vis_cf,
                 )?;
             } else if ainfo.approved_rev != rev_id || ainfo.approved_tree != tree_id {
                 return Err(CoreError::InvalidFrame(
@@ -1899,7 +1903,6 @@ impl JournalReplayState {
             prev_rev_id = Some(rev_id.clone());
             prev_tree_id = Some(tree_id);
             prev_flat = cand_cl.flat_files;
-            prev_bytes = cand_cl.file_bytes;
             prev_dirs = cand_cl.total_dirs;
 
             items.push(CommitLandingItem {
@@ -1910,6 +1913,7 @@ impl JournalReplayState {
         }
 
         // 9. Verify all required checks across `b_br_pol[9]`, `protecting_pols`, and `c_br_pol[8..=9]`.
+        let vis_pks = self.pre_frame_pack_cut(repo, frame_packs, &[]);
         let b_min_assur = u8::try_from(b_br_pol.as_array()?[4].as_u64()?).unwrap_or(0);
         for b_chk_v in b_br_pol.as_array()?[9].as_array()? {
             let b_chk = b_chk_v.as_text()?;
@@ -2034,7 +2038,7 @@ impl JournalReplayState {
             &waived_cons,
             withheld_count,
             filter_repo,
-            pre_pack_keys,
+            frame_packs,
             frame_landed_by_lg,
             ord,
             h_clock,
@@ -2086,13 +2090,12 @@ impl JournalReplayState {
         exp_tip: Option<&Digest>,
         rk_rev: &Digest,
         rk_flat: &BTreeMap<String, FlatEntry>,
-        rk_bytes: &BTreeMap<String, Option<Vec<u8>>>,
         item_count: usize,
         retract_val: &CborValue,
         c_checks_map: &BTreeMap<String, CborValue>,
         pinned_land_raw: &[CborValue],
         ord: u64,
-        vis_pks: &BTreeSet<String>,
+        vis_pks: &PackCut<'_>,
     ) -> Result<(StagedRetract, bool, Vec<Digest>)> {
         let rk_rec = self
             .revisions
@@ -2179,14 +2182,10 @@ impl JournalReplayState {
             .as_ref()
             .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
         let empty_f: BTreeMap<String, FlatEntry> = BTreeMap::new();
-        let empty_b: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
         let pre_bad_flat = pre_bad_rec.map_or(&empty_f, |r| &r.flat_files);
-        let pre_bad_bytes = pre_bad_rec.map_or(&empty_b, |r| &r.file_bytes);
         let bad_flat = &rev_t_rec.flat_files;
-        let bad_bytes = &rev_t_rec.file_bytes;
         let exp_tip_rec = &self.revisions[&(repo.to_owned(), et.clone())];
         let exp_tip_flat = &exp_tip_rec.flat_files;
-        let exp_tip_bytes = &exp_tip_rec.file_bytes;
         let live_red = self.live_redacted_by_repo.get(repo);
 
         let shape1_ok = rk_flat == pre_bad_flat;
@@ -2222,15 +2221,16 @@ impl JournalReplayState {
                             break;
                         }
                     } else if verify_clean_3way_path(
+                        store,
+                        repo,
+                        repo_alg,
+                        ord,
+                        vis_pks,
                         p,
                         vb,
                         va,
                         vt,
                         vp,
-                        bad_bytes.get(p).and_then(|o| o.as_deref()),
-                        pre_bad_bytes.get(p).and_then(|o| o.as_deref()),
-                        exp_tip_bytes.get(p).and_then(|o| o.as_deref()),
-                        rk_bytes.get(p).and_then(|o| o.as_deref()),
                         live_red,
                         "RetractRecord Shape 2",
                     )
@@ -2267,7 +2267,7 @@ impl JournalReplayState {
             }
             let pre_bad_tree = pre_bad_rec.map(|r| &r.tree_id);
             let pre_bad_dirs = pre_bad_rec.map_or(1, |r| r.total_dirs);
-            let mut cur_vis_ret = vis_pks.clone();
+            let mut extra_ret = Vec::with_capacity(pinned_land_raw.len());
             for pm in pinned_land_raw {
                 if let Some(pk) = pm
                     .as_array()
@@ -2275,9 +2275,10 @@ impl JournalReplayState {
                     .and_then(|a| a.first())
                     .and_then(|v| v.as_text().ok())
                 {
-                    cur_vis_ret.insert(pk.to_owned());
+                    extra_ret.push(pk.to_owned());
                 }
             }
+            let cur_vis_ret = (*vis_pks).with_extra(&extra_ret);
             let mut exact_affected: BTreeSet<Vec<u8>> = BTreeSet::new();
             for sp_rev in &retract_span {
                 let sp_rec = &self.revisions[&(repo.to_owned(), sp_rev.clone())];
@@ -2352,10 +2353,8 @@ impl JournalReplayState {
         proj_tree: &Digest,
         prev_tree_id: Option<&Digest>,
         prev_flat: &BTreeMap<String, FlatEntry>,
-        prev_bytes: &BTreeMap<String, Option<Vec<u8>>>,
         prev_dirs: u64,
         cand_flat: &BTreeMap<String, FlatEntry>,
-        cand_bytes: &BTreeMap<String, Option<Vec<u8>>>,
         b_br_pol: &CborValue,
         c_br_pol: &CborValue,
         enforce_b_approver: bool,
@@ -2366,7 +2365,7 @@ impl JournalReplayState {
         driver_paths: &BTreeSet<String>,
         ord: u64,
         h_clock: u64,
-        vis_pks: &BTreeSet<String>,
+        vis_pks: &PackCut<'_>,
     ) -> Result<()> {
         let live_red = self.live_redacted_by_repo.get(repo);
         let proj_cl = verify_tree_closure(
@@ -2384,9 +2383,7 @@ impl JournalReplayState {
             .as_ref()
             .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
         let empty_f: BTreeMap<String, FlatEntry> = BTreeMap::new();
-        let empty_b: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
         let ab_flat = ab_rec.map_or(&empty_f, |r| &r.flat_files);
-        let ab_bytes = ab_rec.map_or(&empty_b, |r| &r.file_bytes);
 
         let mut all_3w: BTreeSet<&str> = ab_flat.keys().map(String::as_str).collect();
         all_3w.extend(app_rev_rec.flat_files.keys().map(String::as_str));
@@ -2417,15 +2414,16 @@ impl JournalReplayState {
                 }
             } else {
                 verify_clean_3way_path(
+                    store,
+                    repo,
+                    repo_alg,
+                    ord,
+                    vis_pks,
                     p3,
                     vb,
                     va,
                     vt,
                     vp,
-                    ab_bytes.get(p3).and_then(|o| o.as_deref()),
-                    app_rev_rec.file_bytes.get(p3).and_then(|o| o.as_deref()),
-                    prev_bytes.get(p3).and_then(|o| o.as_deref()),
-                    proj_cl.file_bytes.get(p3).and_then(|o| o.as_deref()),
                     live_red,
                     "3-way projection",
                 )?;
@@ -2525,9 +2523,13 @@ impl JournalReplayState {
                         _ => false,
                     };
                     if c_ok && p_ok && is_prose_guard_path(dp, false, driver_paths) {
-                        let pb_md = proj_cl.file_bytes.get(dp).and_then(|o| o.as_deref());
-                        let cb_md = cand_bytes.get(dp).and_then(|o| o.as_deref());
-                        match (p_ent, pb_md, cb_md) {
+                        let pb_md = resolve_flat_file_bytes(
+                            store, live_red, repo, repo_alg, p_ent, ord, vis_pks, true, false, true,
+                        )?;
+                        let cb_md = resolve_flat_file_bytes(
+                            store, live_red, repo, repo_alg, c_ent, ord, vis_pks, true, false, true,
+                        )?;
+                        match (p_ent, pb_md.as_deref(), cb_md.as_deref()) {
                             (None, _, None) => ok_cf = true,
                             (None, _, Some(cb)) if extract_markdown_code_fences(cb).is_empty() => {
                                 ok_cf = true;
@@ -2674,7 +2676,7 @@ impl JournalReplayState {
                                         }
                                         let (_, w_raw) = verify_blob_closure(
                                             store, live_red, repo, repo_alg, &wbid, &wrid, wchk,
-                                            wsz, ord, vis_pks, true, false,
+                                            wsz, ord, vis_pks, true, false, true,
                                         )?;
                                         match w_raw {
                                             Some(bytes) => w_blobs.push(bytes),
@@ -2748,7 +2750,7 @@ impl JournalReplayState {
         h_clock: u64,
         min_assurance: u8,
         ord: u64,
-        vis_pks: &BTreeSet<String>,
+        vis_pks: &PackCut<'_>,
     ) -> Result<bool> {
         for er_dig in ev_digests {
             let er = &self.receipts[&(repo.to_owned(), er_dig.clone())];
@@ -2793,7 +2795,7 @@ impl JournalReplayState {
         waived_cons: &BTreeSet<(String, String, String)>,
         withheld_count: usize,
         filter_repo: Option<&str>,
-        pre_pack_keys: &BTreeMap<String, BTreeSet<String>>,
+        frame_packs: &FramePackOverlay,
         frame_landed_by_lg: &BTreeMap<FixedUlid, BTreeMap<(String, String), CborValue>>,
         ord: u64,
         h_clock: u64,
@@ -2934,14 +2936,18 @@ impl JournalReplayState {
                 .repo_hash_algs
                 .get(d_repo)
                 .ok_or_else(|| CoreError::InvalidFrame("unknown consumer repo".into()))?;
-            let d_vis = pre_pack_keys.get(d_repo).cloned().unwrap_or_default();
+            let d_vis = self.pre_frame_pack_cut(d_repo, frame_packs, &[]);
             let d_live_red = self.live_redacted_by_repo.get(d_repo);
             let (d_target_tree, d_pol_d, d_base_rev) = if co_cons_set
                 .contains(&(d_repo.to_owned(), d_branch.to_owned()))
             {
                 let d_co_win = co_map_lg[&(d_repo.to_owned(), d_branch.to_owned())].as_array()?;
                 let co_items = d_co_win[5].as_array()?;
-                let t_tree = Digest::from_cbor(&co_items[co_items.len() - 1].as_array()?[4])?;
+                let last_co = co_items.last().ok_or_else(|| {
+                    CoreError::InvalidFrame("co-landed consumer window has empty items".into())
+                })?;
+                let last_co_arr = super::cbor_arr_exact(last_co, 9, "co-landed consumer item")?;
+                let t_tree = Digest::from_cbor(&last_co_arr[4])?;
                 let p_dig = Digest::from_cbor(&d_co_win[4])?;
                 let b_rev = if d_co_win[2].is_null() {
                     None

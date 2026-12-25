@@ -761,6 +761,105 @@ fn member_content_id(kind: MemberKind, hash_alg: HashAlg, body: &[u8]) -> Result
     Ok(domain_digest(hash_alg, domain, body))
 }
 
+/// Enforce pack-level repository ownership isolation (`PS-WIRE-REL-01`) on `RevisionHeader` (`6`),
+/// `SignedJobSettlement` (`8`), and `SignedReceipt` (`9`) members during pack ingestion so even
+/// unreferenced pack records cannot smuggle foreign-repository disclosures.
+pub fn verify_member_repo_ownership(
+    kind: MemberKind,
+    body: &[u8],
+    expected_repo_id: &str,
+) -> Result<()> {
+    match kind {
+        MemberKind::RevisionHeader => {
+            let val = cbor_decode(body)?;
+            let arr = val.as_array()?;
+            let repo = arr
+                .get(1)
+                .ok_or_else(|| {
+                    CoreError::InvalidPack("TreePack RevisionHeader missing repo_id".into())
+                })?
+                .as_text()?;
+            if repo != expected_repo_id {
+                return Err(CoreError::InvalidPack(format!(
+                    "TreePack RevisionHeader (kind=6) discloses foreign repo_id {repo:?} != {expected_repo_id:?}"
+                )));
+            }
+        }
+        MemberKind::SignedJobSettlement => {
+            let outer = cbor_decode(body)?;
+            let [payload_val, _sig] = outer.as_array()? else {
+                return Err(CoreError::InvalidPack(
+                    "TreePack SignedJobSettlement must be [payload, sig]".into(),
+                ));
+            };
+            let spay = cbor_decode(payload_val.as_bytes()?)?;
+            let sa = spay.as_array()?;
+            let origin_repo = sa
+                .get(1)
+                .and_then(|v| v.as_array().ok())
+                .and_then(|a| a.first())
+                .ok_or_else(|| {
+                    CoreError::InvalidPack(
+                        "TreePack SignedJobSettlement missing origin.repo_id".into(),
+                    )
+                })?
+                .as_text()?;
+            if origin_repo != expected_repo_id {
+                return Err(CoreError::InvalidPack(format!(
+                    "TreePack SignedJobSettlement (kind=8) discloses foreign repo_id {origin_repo:?} != {expected_repo_id:?}"
+                )));
+            }
+            let lease_inputs = sa.get(2).and_then(|v| v.as_array().ok()).ok_or_else(|| {
+                CoreError::InvalidPack("TreePack SignedJobSettlement missing lease_inputs".into())
+            })?;
+            let qt_val = lease_inputs.get(7).ok_or_else(|| {
+                CoreError::InvalidPack(
+                    "TreePack SignedJobSettlement lease_inputs missing queue_target slot".into(),
+                )
+            })?;
+            if !qt_val.is_null() {
+                let qt_repo = qt_val
+                    .as_array()?
+                    .first()
+                    .ok_or_else(|| {
+                        CoreError::InvalidPack(
+                            "TreePack SignedJobSettlement QueueTarget missing repo_id".into(),
+                        )
+                    })?
+                    .as_text()?;
+                if qt_repo != expected_repo_id {
+                    return Err(CoreError::InvalidPack(format!(
+                        "TreePack SignedJobSettlement (kind=8) QueueTarget discloses foreign repo_id {qt_repo:?} != {expected_repo_id:?}"
+                    )));
+                }
+            }
+        }
+        MemberKind::SignedReceipt => {
+            let outer = cbor_decode(body)?;
+            let [payload_val, _sig] = outer.as_array()? else {
+                return Err(CoreError::InvalidPack(
+                    "TreePack SignedReceipt must be [payload, sig]".into(),
+                ));
+            };
+            let rpay = cbor_decode(payload_val.as_bytes()?)?;
+            let ra = rpay.as_array()?;
+            let repo = ra
+                .get(1)
+                .ok_or_else(|| {
+                    CoreError::InvalidPack("TreePack SignedReceipt missing repo_id".into())
+                })?
+                .as_text()?;
+            if repo != expected_repo_id {
+                return Err(CoreError::InvalidPack(format!(
+                    "TreePack SignedReceipt (kind=9) discloses foreign repo_id {repo:?} != {expected_repo_id:?}"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn verify_member_content(entry: &WidxEntry, hash_alg: HashAlg, body: &[u8]) -> Result<()> {
     if body.len() != entry.uncompressed_len as usize {
         return Err(CoreError::InvalidPack(format!(
@@ -1033,6 +1132,19 @@ pub fn read_verified_member_seek<R: Read + Seek>(
     codec: Option<&dyn ZstdCodec>,
     known_dicts: &BTreeMap<Vec<u8>, Vec<u8>>,
 ) -> Result<Vec<u8>> {
+    read_verified_member_seek_for_repo(reader, footer, entry, codec, known_dicts, None)
+}
+
+/// Read, decode, content-verify, and (when `expected_repo_id` is `Some`) enforce repository
+/// ownership isolation (`PS-WIRE-REL-01`) on a `.widx`-indexed pack member.
+pub fn read_verified_member_seek_for_repo<R: Read + Seek>(
+    reader: &mut R,
+    footer: &PackFooter,
+    entry: &WidxEntry,
+    codec: Option<&dyn ZstdCodec>,
+    known_dicts: &BTreeMap<Vec<u8>, Vec<u8>>,
+    expected_repo_id: Option<&str>,
+) -> Result<Vec<u8>> {
     reader
         .seek(SeekFrom::Start(entry.offset))
         .map_err(|e| CoreError::InvalidPack(format!("seek pack member failed: {e}")))?;
@@ -1068,6 +1180,9 @@ pub fn read_verified_member_seek<R: Read + Seek>(
         _ => unreachable!("parse_pack_frame_envelope only returns 0x00, 0x01, or 0x03"),
     };
     verify_member_content(entry, footer.hash_alg, &body)?;
+    if let Some(repo) = expected_repo_id {
+        verify_member_repo_ownership(entry.kind, &body, repo)?;
+    }
     Ok(body)
 }
 

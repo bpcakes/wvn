@@ -1,7 +1,7 @@
 //! Stateful job dispatch (`tag = 13`), settlement/receipt recording (`tag = 14`), and scope
 //! qualification (`tag = 15`) replay handlers, including full Pass 2 `PS-MUT-CHK-01` verification.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use wvn_cas::MemberKind;
 use wvn_core::bounds::{BoundedSqlInt, MAX_RUNNER_CLOCK_SKEW_MS, PositiveSqlInt};
@@ -22,7 +22,8 @@ use crate::footprint::FootprintKey;
 use super::footprint_eval::runner_evidence_reads;
 use super::undo::{UndoLog, UndoOp};
 use super::{
-    JournalReplayState, ReplayDispatchedJob, ReplayReceipt, ReplaySettlement, ScopeQualRecord,
+    FramePackOverlay, JournalReplayState, ReplayDispatchedJob, ReplayReceipt, ReplaySettlement,
+    ScopeQualRecord,
 };
 
 /// Maximum pack members referenced across one `Receipt`'s artifacts + log (`PS-WIRE-CHK-03`).
@@ -179,7 +180,7 @@ impl JournalReplayState {
         h_ep: u64,
         h_clock: u64,
         filter_repo: Option<&str>,
-        pre_pack_keys: &BTreeMap<String, BTreeSet<String>>,
+        frame_packs: &mut FramePackOverlay,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
     ) -> Result<()> {
@@ -255,14 +256,19 @@ impl JournalReplayState {
             ));
         }
 
-        let mut vis_pks = pre_pack_keys.get(repo).cloned().unwrap_or_default();
+        let mut own_added = Vec::with_capacity(added.len());
         for pm in added {
-            self.register_added_pack(undo, repo, pm, h_ep)?;
-            if let Ok(arr) = pm.as_array() {
-                if let Some(pk) = arr.first().and_then(|v| v.as_text().ok()) {
-                    vis_pks.insert(pk.to_owned());
-                }
-            }
+            let reg = self.register_added_pack(
+                undo,
+                repo,
+                pm,
+                h_ep,
+                ord,
+                filter_repo,
+                frame_packs,
+                members,
+            )?;
+            own_added.push(reg.physical_key);
         }
 
         if filter_repo.is_some_and(|f| f != repo) {
@@ -273,8 +279,22 @@ impl JournalReplayState {
 
         if let Some(store) = members {
             return self.apply_record_settlement_full(
-                undo, repo, repo_alg, sid, &body[1], origin, tkind, rid, &body[4], jkey, ord,
-                h_clock, &vis_pks, verifier, store,
+                undo,
+                repo,
+                repo_alg,
+                sid,
+                &body[1],
+                origin,
+                tkind,
+                rid,
+                &body[4],
+                jkey,
+                ord,
+                h_clock,
+                frame_packs,
+                &own_added,
+                verifier,
+                store,
             );
         }
 
@@ -348,7 +368,8 @@ impl JournalReplayState {
         jkey: (String, u8, String, u64),
         ord: u64,
         h_clock: u64,
-        vis_pks: &BTreeSet<String>,
+        frame_packs: &FramePackOverlay,
+        own_added: &[String],
         verifier: &dyn PqcVerifier,
         store: &dyn MemberStore,
     ) -> Result<()> {
@@ -357,6 +378,7 @@ impl JournalReplayState {
                 "RecordSettlement request_hash HashAlg mismatch".into(),
             ));
         }
+        let vis_pks = &self.pre_frame_pack_cut(repo, frame_packs, own_added);
         let live_red = self.live_redacted_by_repo.get(repo);
         let runner_vk = self
             .identity
@@ -724,7 +746,7 @@ impl JournalReplayState {
                         let asz = ab[3].as_u64()?;
                         let (m_used, _) = verify_blob_closure(
                             store, live_red, repo, repo_alg, &abid, &arid, achk, asz, ord, vis_pks,
-                            true, false,
+                            true, false, false,
                         )?;
                         art_members.extend(m_used);
                         art_blob_ids.insert(abid.bytes().to_vec());
@@ -732,7 +754,7 @@ impl JournalReplayState {
                 }
                 if let Some(ref log_dig) = rp_log {
                     let (log_m, log_b, _) = resolve_whole_or_chunked_blob(
-                        store, live_red, repo, repo_alg, log_dig, ord, vis_pks, true,
+                        store, live_red, repo, repo_alg, log_dig, ord, vis_pks, true, false,
                     )?;
                     art_members.extend(log_m);
                     art_blob_ids.extend(log_b);
@@ -787,7 +809,7 @@ impl JournalReplayState {
                 if !f_pay[10].is_null() {
                     let log_dig = Digest::from_cbor(&f_pay[10])?;
                     let _ = resolve_whole_or_chunked_blob(
-                        store, live_red, repo, repo_alg, &log_dig, ord, vis_pks, true,
+                        store, live_red, repo, repo_alg, &log_dig, ord, vis_pks, true, false,
                     )?;
                 }
                 if !f_pay[11].is_null() {

@@ -70,6 +70,52 @@ pub fn fastcdc_cut(buf: &[u8]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Incremental `O(1)`-memory streaming normalized FastCDC 2020 boundary splitter (`PS-WIRE-PACK-03`).
+///
+/// Produces the exact same chunk length sequence as [`fastcdc_cut`] without joining chunks into a
+/// contiguous full-blob buffer.
+#[derive(Debug, Clone, Default)]
+pub struct FastCdcSplitter {
+    cur_len: usize,
+    fp: u64,
+}
+
+impl FastCdcSplitter {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { cur_len: 0, fp: 0 }
+    }
+
+    /// Feed the next slice of blob bytes, pushing every emitted canonical chunk length into `out_lens`.
+    pub fn feed(&mut self, data: &[u8], out_lens: &mut Vec<usize>) {
+        let gear = gear_table();
+        for &b in data {
+            self.fp = self.fp.wrapping_shl(1).wrapping_add(gear[b as usize]);
+            self.cur_len += 1;
+            if self.cur_len < FASTCDC_MIN {
+                continue;
+            }
+            let mask = if self.cur_len < FASTCDC_NORMAL {
+                MASK_S
+            } else {
+                MASK_L
+            };
+            if self.cur_len == FASTCDC_MAX || (self.fp & mask) == 0 {
+                out_lens.push(self.cur_len);
+                self.cur_len = 0;
+                self.fp = 0;
+            }
+        }
+    }
+
+    /// Flush any final trailing chunk length (`> 0`) at EOF.
+    pub fn finish(self, out_lens: &mut Vec<usize>) {
+        if self.cur_len > 0 {
+            out_lens.push(self.cur_len);
+        }
+    }
+}
+
 /// `ChunkManifest = [1, whole_blob_id: Digest, total_size_bytes: u64, chunks: [[chunk_id: Digest, chunk_len: u32]; 1..16384]]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkManifest {

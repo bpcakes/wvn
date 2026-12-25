@@ -2,7 +2,7 @@
 //! including full Pass 2 approval freshness, cumulative self-approval prohibition,
 //! expired-token prior-log carry-over, and branch policy validation (`PS-MUT-LAND-01`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use wvn_core::cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
 use wvn_core::crypto::{Digest, PqcVerifier, Signature, domains};
@@ -14,8 +14,8 @@ use crate::content::MemberStore;
 use crate::policy::{bootstrap_policy_digest, cbor_text_map, effective_policy_from_tree};
 use crate::train::ChangeStatus;
 
-use super::JournalReplayState;
 use super::undo::{UndoLog, UndoOp};
+use super::{FramePackOverlay, JournalReplayState};
 
 /// Verified fields extracted from a `SignedApproval`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +325,7 @@ impl JournalReplayState {
         ord: u64,
         h_clock: u64,
         filter_repo: Option<&str>,
-        pre_pack_keys: &BTreeMap<String, BTreeSet<String>>,
+        frame_packs: &FramePackOverlay,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
     ) -> Result<()> {
@@ -400,7 +400,7 @@ impl JournalReplayState {
                             "ApproveRevision references unknown RevisionId".into(),
                         )
                     })?;
-                let vis_pks = pre_pack_keys.get(repo).cloned().unwrap_or_default();
+                let vis_pks = self.pre_frame_pack_cut(repo, frame_packs, &[]);
                 let live_red = self.live_redacted_by_repo.get(repo);
                 if let Some((pol_dig, pol_obj)) = effective_policy_from_tree(
                     store,
@@ -408,7 +408,6 @@ impl JournalReplayState {
                     repo,
                     repo_alg,
                     &ap_rev_rec.flat_files,
-                    &ap_rev_rec.file_bytes,
                     ord,
                     &vis_pks,
                     true,

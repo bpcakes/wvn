@@ -11,7 +11,10 @@ use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{validate_scoped_id, validate_segment_id, validate_slash_id};
 use wvn_core::unicode17::validate_repo_path;
 
-use crate::content::{FlatEntry, MemberStore, resolve_member_checked, validate_check_spec_obj};
+use crate::content::{
+    FlatEntry, MemberStore, PackCut, resolve_flat_file_bytes, resolve_member_checked,
+    validate_check_spec_obj,
+};
 use crate::toml10::{TomlValue, parse_policy_toml};
 
 /// Canonical default `BootstrapPolicy` `CborValue` (`PS-WIRE-POL-02`).
@@ -345,7 +348,8 @@ pub fn validate_policy_config_bounds(pol_obj: &CborValue) -> Result<()> {
 }
 
 /// Derive `(PolicyDigest, PolicyConfig)` directly from `.wvn/policy.cbor` (and cross-check against
-/// `.wvn/policy.toml` + `PolicyConfig` `kind = 13`) inside a verified `Tree` closure.
+/// `.wvn/policy.toml` + `PolicyConfig` `kind = 13`) inside a verified `Tree` closure, resolving
+/// policy blobs lazily on demand from `MemberStore`.
 #[allow(clippy::too_many_arguments)]
 pub fn effective_policy_from_tree(
     store: &dyn MemberStore,
@@ -353,9 +357,8 @@ pub fn effective_policy_from_tree(
     repo_id: &str,
     repo_alg: HashAlg,
     flat_files: &BTreeMap<String, FlatEntry>,
-    file_bytes: &BTreeMap<String, Option<Vec<u8>>>,
     ordinal: u64,
-    visible_pack_keys: &BTreeSet<String>,
+    visible_packs: &PackCut<'_>,
     allow_future_redaction: bool,
     skip_toml_check: bool,
 ) -> Result<Option<(Digest, CborValue)>> {
@@ -380,20 +383,29 @@ pub fn effective_policy_from_tree(
             ));
         }
     }
-    let raw_pol = match file_bytes.get(".wvn/policy.cbor").and_then(Option::as_ref) {
-        Some(raw) => raw,
-        None => {
-            if allow_future_redaction {
-                return Ok(None);
-            }
-            return Err(CoreError::InvalidPack(
-                ".wvn/policy.cbor cannot be redacted".into(),
-            ));
+    let raw_pol_opt = resolve_flat_file_bytes(
+        store,
+        live_redacted,
+        repo_id,
+        repo_alg,
+        flat_files.get(".wvn/policy.cbor"),
+        ordinal,
+        visible_packs,
+        allow_future_redaction,
+        allow_future_redaction,
+        false,
+    )?;
+    let Some(raw_pol) = raw_pol_opt else {
+        if allow_future_redaction {
+            return Ok(None);
         }
+        return Err(CoreError::InvalidPack(
+            ".wvn/policy.cbor cannot be redacted".into(),
+        ));
     };
-    let pol_obj = cbor_decode(raw_pol)?;
+    let pol_obj = cbor_decode(&raw_pol)?;
     validate_policy_config_bounds(&pol_obj)?;
-    let pol_dig = domain_digest(repo_alg, domains::POLICY, raw_pol);
+    let pol_dig = domain_digest(repo_alg, domains::POLICY, &raw_pol);
     let k13_raw = resolve_member_checked(
         store,
         live_redacted,
@@ -402,7 +414,7 @@ pub fn effective_policy_from_tree(
         &pol_dig,
         MemberKind::PolicyConfig,
         ordinal,
-        visible_pack_keys,
+        visible_packs,
         false,
         false,
     )?;
@@ -420,16 +432,27 @@ pub fn effective_policy_from_tree(
                 ));
             }
         }
-        if let Some(raw_toml) = file_bytes.get(".wvn/policy.toml").and_then(Option::as_ref) {
+        if let Some(raw_toml) = resolve_flat_file_bytes(
+            store,
+            live_redacted,
+            repo_id,
+            repo_alg,
+            flat_files.get(".wvn/policy.toml"),
+            ordinal,
+            visible_packs,
+            true,
+            allow_future_redaction,
+            false,
+        )? {
             verify_policy_toml_consistency(
                 store,
                 live_redacted,
                 repo_id,
                 repo_alg,
-                raw_toml,
+                &raw_toml,
                 &pol_obj,
                 ordinal,
-                visible_pack_keys,
+                visible_packs,
             )?;
         }
     }
@@ -666,7 +689,7 @@ pub fn verify_policy_toml_consistency(
     raw_toml: &[u8],
     pol_obj: &CborValue,
     ordinal: u64,
-    visible_pack_keys: &BTreeSet<String>,
+    visible_packs: &PackCut<'_>,
 ) -> Result<()> {
     let text = std::str::from_utf8(raw_toml).map_err(|e| {
         CoreError::protocol("ERR_POLICY_TOML_INVALID", format!("non-UTF8 toml: {e}"))
@@ -1175,7 +1198,7 @@ pub fn verify_policy_toml_consistency(
                 &cs_dig,
                 MemberKind::CheckSpec,
                 ordinal,
-                visible_pack_keys,
+                visible_packs,
                 false,
                 false,
             )
