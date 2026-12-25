@@ -118,7 +118,7 @@ SEGMENT_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 SLASH_ID_RE = re.compile(r"\A[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\Z")
 SCOPED_ID_RE = re.compile(r"\A[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)?(?:/[A-Za-z0-9._-]+)*\Z")
 
-PROSE_EXCLUDED_BASENAME_RE = re.compile(r"\A(?:agents|claude|gemini|skill|copilot|cursor).*\.md\Z")
+PROSE_EXCLUDED_BASENAME_RE = re.compile(r"\A(?:agents|claude|gemini|skill|copilot|cursor).*\.md\Z", re.DOTALL)
 PROSE_EXCLUDED_SEGMENTS = {".claude", ".codex", ".agents", ".github", ".cursor", ".wvn", "tests", "__tests__"}
 _U17_TABLES_B85 = (
     'c-rlndsI|cp6}P*=TsF1Y7$I`pqZHI?lrUe&aAAPyL!^Irt4HSjZ9*9qBBXDOfr9r+>V{tNu*;!(#gHuUA#dMK|w@R1eAxUD2RX}'
@@ -936,11 +936,13 @@ def _verify_rfc8878_header(zbytes: bytes, expected_ulen: int) -> None:
         fcs_len, fcs_bias = 4, 0
     else:
         raise ValueError("64-bit FCS_Field_Size_Flag=3 exceeds WVNPACK1 frame caps")
-    if pos + fcs_len > len(zbytes):
-        raise ValueError("truncated zstd Frame_Content_Size")
+    if pos + fcs_len + 3 > len(zbytes):
+        raise ValueError("truncated zstd frame header or missing block header")
     fcs_val = int.from_bytes(zbytes[pos : pos + fcs_len], "little") + fcs_bias
     if fcs_val != expected_ulen:
         raise ValueError(f"zstd Frame_Content_Size {fcs_val} != uncompressed_len {expected_ulen}")
+    if single_segment and fcs_val > 8 * 1024 * 1024:
+        raise ValueError(f"zstd single-segment Window_Size {fcs_val} exceeds 8 MiB cap")
 
 
 def _decompress_single_zstd(zbytes: bytes, expected_ulen: int, raw_dict: bytes | None) -> bytes:
@@ -982,7 +984,7 @@ def parse_raw_widx_directory(widx: bytes, pack_kind: int, hash_alg: int, expecte
     cursor = 0
     for i in range(cnt):
         off, clen, ulen, kind = struct.unpack("<QIIB", widx[rec_base + 17 * i : rec_base + 17 * (i + 1)])
-        if off != cursor or kind not in allowed or clen < 3 or ulen > KIND_MAX_UNCOMPRESSED[kind]:
+        if off != cursor or kind not in allowed or clen < 3 or (kind == 4 and ulen < 1) or ulen > KIND_MAX_UNCOMPRESSED[kind]:
             raise ValueError("invalid record in .widx directory")
         cursor += clen
         mset.add((mids[i], kind))
@@ -1006,7 +1008,9 @@ def build_pack(
     hash_alg: int = 1,
     external_dicts: dict[bytes, bytes] | None = None,
 ) -> tuple[bytes, bytes, list]:
-    decode_fixed_ulid(ulid)
+    ep, seq = decode_fixed_ulid(ulid)
+    if not (1 <= ep < M_SQL_MAX) or seq < 1:
+        raise ValueError(f"pack incarnation_ulid must encode (1 <= writer_epoch < M_SQL_MAX, seq >= 1), got {(ep, seq)}")
     allowed = TREE_PACK_KINDS if pack_kind == 1 else DATA_PACK_KINDS
     id_w = HASH_WIDTHS[hash_alg]
     norm_members: list[tuple[list, int, bytes, int, list | None]] = []
@@ -1099,8 +1103,8 @@ def parse_pack_filename(pkey: str, repo_id: str, pack_kind: int, p_b3: bytes) ->
         raise ValueError(f"canonical physical pack key mismatch: {pkey!r}")
     ulid = pkey[len(prefix) : -len(ext)]
     ep, seq = decode_fixed_ulid(ulid)
-    if ep < 1 or seq < 1:
-        raise ValueError(f"pack incarnation_ulid must encode (writer_epoch >= 1, seq >= 1), got {(ep, seq)}")
+    if not (1 <= ep < M_SQL_MAX) or seq < 1:
+        raise ValueError(f"pack incarnation_ulid must encode (1 <= writer_epoch < M_SQL_MAX, seq >= 1), got {(ep, seq)}")
     return ulid, ep, seq
 
 

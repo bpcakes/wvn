@@ -91,4 +91,4 @@ The report records tested versions. [The Unicode tables](specs/changes/Unicode17
 | [RFC](../docs/architecture-rfc.md) | `b1b142e24a8b5965312dfbb8d76815b152afef8010f5dc72fd1baffbe9ac97b0` |
 | [Glossary](../GLOSSARY.md) | `72b85b09bffaf16d17dc9a50c3d510a778ecbaf9573a600a5a320257e1f9cb04` |
 | [Normative companion](../docs/protocol-spec.md) | `287b33650583d7c0fd7b79576ff634289d98c4441c3929c40b96c7f2dbec1a1c` |
-| [Signed vector generator](../docs/vectors/verify_ring0_vectors.py) | `a89c3cc4a74d0fa77d9debe44d37727e76f4d007106699afa1fa42240860016a` |
+| [Signed vector generator](../docs/vectors/verify_ring0_vectors.py) | `950f4fcacb0ac77576ca1de3763d7c2d42ad4f01137df22240c422f4c48493a8` |
