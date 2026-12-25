@@ -20,8 +20,9 @@ pub use crypto::{
 };
 pub use error::{CoreError, Result};
 pub use ids::{
-    FixedUlid, QueueAdmissionId, RoleId, RoleSet, ScopedId, SegmentId, SlashId, decode_fixed_ulid,
-    encode_fixed_ulid, validate_scoped_id, validate_segment_id, validate_slash_id,
+    CapabilityVerb, FixedUlid, QueueAdmissionId, RoleId, RoleSet, ScopedId, SegmentId, SlashId,
+    decode_fixed_ulid, encode_fixed_ulid, validate_scoped_id, validate_segment_id,
+    validate_slash_id,
 };
 pub use merge::{
     clean_auto_restack_3way, clean_auto_restack_3way_budgeted,

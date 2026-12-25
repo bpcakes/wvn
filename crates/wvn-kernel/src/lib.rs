@@ -10,11 +10,12 @@ pub mod train;
 
 pub use auth::{
     IdentityState, MAX_CMD_CBOR_BYTES, MAX_PATH_RULE_SET_LEN, MAX_TOKEN_CHAIN_LINKS,
-    MAX_TOKEN_REPO_COMMITS, ROLE_PERMS_APPROVE_LOG, ROLE_PERMS_LAND, ROLE_PERMS_MODULE,
-    ROLE_PERMS_QUALIFY, ROLE_PERMS_QUEUE, ROLE_PERMS_RELEASE_AND_SEQ, ROLE_PERMS_SUBMIT,
-    SelfRotationSubject, VerifiedAdminCommand, VerifiedCallerAuth, VerifiedTokenChain,
-    allow_paths_attenuate, compute_logged_request_hash, compute_tok_repo_grant_commit,
-    deny_paths_attenuate, logged_request_preimage, parse_path_rule_set, path_rule_prefix,
+    MAX_TOKEN_CLAIMS_CBOR_BYTES, MAX_TOKEN_REPO_COMMITS, OperationKind, ROLE_PERMS_APPROVE_LOG,
+    ROLE_PERMS_LAND, ROLE_PERMS_MODULE, ROLE_PERMS_QUALIFY, ROLE_PERMS_QUEUE,
+    ROLE_PERMS_RELEASE_AND_SEQ, ROLE_PERMS_SUBMIT, SelfRotationSubject, VerifiedAdminCommand,
+    VerifiedCallerAuth, VerifiedTokenChain, allow_paths_attenuate, compute_logged_request_hash,
+    compute_tok_repo_grant_commit, deny_paths_attenuate, leaf_token_has_verb,
+    logged_request_preimage, operation_permission, parse_path_rule_set, path_rule_prefix,
     verify_caller_auth, verify_signed_admin_cmd, verify_token_chain,
 };
 

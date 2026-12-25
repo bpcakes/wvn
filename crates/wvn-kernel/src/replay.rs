@@ -19,15 +19,16 @@ use wvn_core::crypto::{
 };
 use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{
-    FixedUlid, QueueAdmissionId, RoleId, SegmentId, validate_scoped_id, validate_segment_id,
-    validate_slash_id,
+    CapabilityVerb, FixedUlid, QueueAdmissionId, RoleId, SegmentId, validate_scoped_id,
+    validate_segment_id, validate_slash_id,
 };
 
 use crate::auth::{
-    IdentityState, MAX_CMD_CBOR_BYTES, ROLE_PERMS_APPROVE_LOG, ROLE_PERMS_LAND, ROLE_PERMS_MODULE,
-    ROLE_PERMS_QUALIFY, ROLE_PERMS_QUEUE, ROLE_PERMS_RELEASE_AND_SEQ, ROLE_PERMS_SUBMIT,
-    SelfRotationSubject, VerifiedCallerAuth, compute_logged_request_hash, verify_caller_auth,
-    verify_signed_admin_cmd, verify_token_chain,
+    IdentityState, MAX_CMD_CBOR_BYTES, OperationKind, ROLE_PERMS_APPROVE_LOG, ROLE_PERMS_LAND,
+    ROLE_PERMS_MODULE, ROLE_PERMS_QUALIFY, ROLE_PERMS_QUEUE, ROLE_PERMS_RELEASE_AND_SEQ,
+    ROLE_PERMS_SUBMIT, SelfRotationSubject, VerifiedCallerAuth, compute_logged_request_hash,
+    leaf_token_has_verb, operation_permission, verify_caller_auth, verify_signed_admin_cmd,
+    verify_token_chain,
 };
 use crate::footprint::{
     EntryFootprint, FootprintKey, TokenChainGrantLink, assert_frame_disjoint,
@@ -38,8 +39,8 @@ use crate::frame::{
     frame_digest_from_header_bytes, parse_log_entry_envelope, verify_projected_bundle_frame,
 };
 use crate::train::{
-    ChangeStatus, CoLandGroupSpec, CommitLandingItem, CredentialStatus, EnqueueParams, EnqueuedBy,
-    MergeTrainState, RepoCommitLanding,
+    ChangeRecord, ChangeStatus, CoLandGroupSpec, CommitLandingItem, CredentialStatus,
+    EnqueueParams, EnqueuedBy, MergeTrainState, RepoCommitLanding,
 };
 
 /// Minimal Ring 0 Revision metadata indexed during journal replay.
@@ -126,6 +127,9 @@ pub struct BundleVerificationReport {
 /// `(job_kind, job_key, attempt_id)` reference for ExternalEffect attempt tracking.
 pub type JobAttemptRef = (u8, String, u64);
 
+/// `(repo_id, check_id, check_spec_digest, platform, assurance)` scope qualification key.
+pub type ScopeQualKey = (String, String, Digest, String, u8);
+
 /// Complete Ring 0 transactional journal replay state supporting atomic two-pass `apply_frame`
 /// across all 22 log entry tags (`0..=21`) and full or filtered `WVNBNDL1` streams.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -155,13 +159,22 @@ pub struct JournalReplayState {
     pub settled_attempts: BTreeSet<(String, u8, String, u64)>,
     pub settlements: BTreeMap<(String, Digest), ReplaySettlement>,
     pub receipts: BTreeMap<(String, Digest), ReplayReceipt>,
-    pub scope_quals: BTreeMap<(String, String, Digest, String, u8), u64>,
+    pub scope_quals: BTreeMap<ScopeQualKey, u64>,
     pub releases: BTreeMap<(String, String), ReplayRelease>,
     pub sequences: BTreeMap<(String, String), u64>,
     pub irreversible_states: BTreeMap<(String, Option<String>, u8, String), Digest>,
     pub seen_landing_group_ord: BTreeMap<FixedUlid, u64>,
     pub seen_release_ids: BTreeSet<String>,
     pub all_landed_in_repo: BTreeMap<String, BTreeSet<Digest>>,
+    /// `(repo_id, settlement_or_receipt_digest) -> (runner_id, runner_key_id)` for `PS-MUT-00`
+    /// evidence runner dependency footprints (`JobAccess.origins`).
+    pub evidence_signers: BTreeMap<(String, Digest), (String, Digest)>,
+    /// Active qualification footprint dependencies per `(repo_id, check_id, check_spec_digest, platform, assurance)`
+    /// (`JobAccess.qualifications`).
+    pub scope_qual_footprints: BTreeMap<ScopeQualKey, (FootprintKey, Vec<FootprintKey>)>,
+    /// `CallerGrantReads` saved at `Enqueue` for `(repo_id, branch, change_id)` so `WriterAutonomous`
+    /// `CommitLanding` reads the exact credentials authorizing that queue entry (`QueueKeys.project`).
+    pub queue_caller_reads: BTreeMap<(String, String, String), Vec<FootprintKey>>,
 }
 
 impl JournalReplayState {
@@ -231,6 +244,7 @@ impl JournalReplayState {
         let mut seeds = self.repo_seeds.clone();
         collect_frame_create_repo_seeds(&frame.entries, &mut seeds)?;
         frame.verify_entries_root(&seeds)?;
+        frame.verify_projection_size_budget(&seeds)?;
         self.apply_verified_frame(
             &frame.header_cbor,
             &frame.header,
@@ -627,12 +641,21 @@ impl JournalReplayState {
                             last_item.revision_id.clone(),
                         );
                     }
+                    // Primary branch defaults to the first branch ever landed in `repo_id` (`PS-WIRE-LOG-05`).
+                    next.repo_primary_branch
+                        .entry(w.repo_id.clone())
+                        .or_insert_with(|| w.branch.clone());
                     let landed_set = next
                         .all_landed_in_repo
                         .entry(w.repo_id.clone())
                         .or_default();
                     for item in &w.items {
                         landed_set.insert(item.revision_id.clone());
+                        next.queue_caller_reads.remove(&(
+                            w.repo_id.clone(),
+                            w.branch.clone(),
+                            item.change_id.clone(),
+                        ));
                     }
                 }
             }
@@ -1640,15 +1663,18 @@ impl JournalReplayState {
         }
         let new_st = parse_change_status(body[6].as_u64()?)?;
         let added = body[7].as_array()?;
-        if added.len() > 64 {
+        if !(1..=256).contains(&added.len()) {
             return Err(CoreError::InvalidPack(
-                "PublishRevision added_packs exceeds 64".into(),
+                "PublishRevision added_packs must contain 1..=256 packs".into(),
             ));
         }
         let actor = body[8].as_text()?;
         let sponsor = body[9].as_text()?;
         let idem_k = body[10].as_text()?;
         let rhash = self.check_idem_and_req_hash(Some(repo), 10, body, actor, idem_k, &body[11])?;
+        let is_reconcile = exp_heads.len() >= 2 && new_heads.len() == 1;
+        let (req_verb, req_roles) =
+            operation_permission(OperationKind::PublishRevision { is_reconcile });
         let auth = verify_caller_auth(
             &self.identity,
             repo,
@@ -1661,8 +1687,8 @@ impl JournalReplayState {
             &rhash,
             &body[12],
             h_clock,
-            0,
-            ROLE_PERMS_SUBMIT,
+            req_verb,
+            req_roles,
             true,
             h_node,
             verifier,
@@ -1675,6 +1701,10 @@ impl JournalReplayState {
         }
         self.train
             .on_publish_revision(repo, chg, &exp_heads, new_heads, new_st, is_writer_auto)?;
+        if !is_writer_auto {
+            self.queue_caller_reads
+                .retain(|(r, _, c), _| !(r == repo && c == chg));
+        }
         self.revisions.insert(
             (repo.to_owned(), rev_id.clone()),
             ReplayRevision {
@@ -1718,8 +1748,21 @@ impl JournalReplayState {
         let idem_k = body[4].as_text()?;
         let rhash = self.check_idem_and_req_hash(Some(repo), 11, body, actor, idem_k, &body[5])?;
         let (req_verb, req_roles) = match action {
-            0 | 1 => (1u8, ROLE_PERMS_SUBMIT),
-            2 => (3u8, ROLE_PERMS_APPROVE_LOG),
+            0 => operation_permission(OperationKind::CreateWip),
+            1 => operation_permission(OperationKind::AbandonChange),
+            2 => {
+                let is_delegated = body[6]
+                    .as_array()
+                    .is_ok_and(|a| a.len() == 2 && a[0].as_u64() == Ok(1));
+                let delegated_has_approve_verb = if is_delegated {
+                    leaf_token_has_verb(&body[6], CapabilityVerb::Approve)?
+                } else {
+                    true
+                };
+                operation_permission(OperationKind::WithdrawApprovals {
+                    delegated_has_approve_verb,
+                })
+            }
             _ => {
                 return Err(CoreError::InvalidFrame(format!(
                     "unknown ChangeLifecycle action {action}"
@@ -1748,23 +1791,22 @@ impl JournalReplayState {
 
         match action {
             0 => {
-                let ch = self
-                    .train
+                // `ChangeLifecycle::CreateWip` creates an empty WIP Change when absent (`PS-WIRE-LOG-03`).
+                self.train
                     .changes
-                    .get_mut(&(repo.to_owned(), chg.to_owned()))
-                    .ok_or_else(|| CoreError::protocol("ERR_CHANGE_NOT_FOUND", "missing Change"))?;
-                if ch.is_head_landed() || ch.status == ChangeStatus::Abandoned {
-                    return Err(CoreError::protocol(
-                        "ERR_CHANGE_LIFECYCLE_FORBIDDEN",
-                        "cannot toggle Ready on landed/abandoned Change",
-                    ));
-                }
-                if ch.heads.len() == 1 && ch.status == ChangeStatus::Wip {
-                    ch.status = ChangeStatus::Ready;
-                }
+                    .entry((repo.to_owned(), chg.to_owned()))
+                    .or_insert_with(ChangeRecord::new_empty_wip);
             }
-            1 => self.train.on_abandon(repo, chg)?,
-            2 => self.train.on_withdraw_approvals(repo, chg, ord, h_clock)?,
+            1 => {
+                self.train.on_abandon(repo, chg)?;
+                self.queue_caller_reads
+                    .retain(|(r, _, c), _| !(r == repo && c == chg));
+            }
+            2 => {
+                self.train.on_withdraw_approvals(repo, chg, ord, h_clock)?;
+                self.queue_caller_reads
+                    .retain(|(r, _, c), _| !(r == repo && c == chg));
+            }
             _ => unreachable!(),
         }
         Ok(())
@@ -1877,7 +1919,7 @@ impl JournalReplayState {
                     &repo_seed,
                     repo_alg,
                     aat_ms,
-                    Some(3),
+                    Some(CapabilityVerb::Approve),
                     verifier,
                 )?;
                 let (_, holder_vk) = verified.leaf_holder.as_ref().ok_or_else(|| {
@@ -2136,9 +2178,9 @@ impl JournalReplayState {
             validate_queue_target(&body[4], repo)?;
         }
         let added = body[5].as_array()?;
-        if added.len() > 64 {
+        if added.len() > 256 {
             return Err(CoreError::InvalidPack(
-                "RecordSettlement added_packs exceeds 64".into(),
+                "RecordSettlement added_packs exceeds 256".into(),
             ));
         }
         if origin.repo_id != repo
@@ -2183,6 +2225,10 @@ impl JournalReplayState {
             self.register_added_pack(repo, pm, h_ep)?;
         }
         if let Some(ref receipt_id) = rid {
+            self.evidence_signers.insert(
+                (repo.to_owned(), receipt_id.clone()),
+                (origin.runner_id.clone(), origin.runner_key_id.clone()),
+            );
             self.receipts.insert(
                 (repo.to_owned(), receipt_id.clone()),
                 ReplayReceipt {
@@ -2195,6 +2241,10 @@ impl JournalReplayState {
                 },
             );
         }
+        self.evidence_signers.insert(
+            (repo.to_owned(), sid.clone()),
+            (origin.runner_id.clone(), origin.runner_key_id.clone()),
+        );
         self.settlements.insert(
             (repo.to_owned(), sid),
             ReplaySettlement {
@@ -2262,6 +2312,7 @@ impl JournalReplayState {
         let sponsor = body[13].as_text()?;
         let idem_k = body[14].as_text()?;
         let rhash = self.check_idem_and_req_hash(Some(repo), 15, body, actor, idem_k, &body[15])?;
+        let (req_verb, req_roles) = operation_permission(OperationKind::QualifyScope);
         let auth = verify_caller_auth(
             &self.identity,
             repo,
@@ -2274,8 +2325,8 @@ impl JournalReplayState {
             &rhash,
             &body[16],
             h_clock,
-            5,
-            ROLE_PERMS_QUALIFY,
+            req_verb,
+            req_roles,
             false,
             h_node,
             verifier,
@@ -2295,15 +2346,21 @@ impl JournalReplayState {
                     "QualifyScope transition_rev tree_id mismatch".into(),
                 ));
             }
-            let r_strict = self.receipts.get(&(repo.to_owned(), sr)).ok_or_else(|| {
-                CoreError::InvalidFrame("QualifyScope missing strict receipt".into())
-            })?;
-            let r_whole = self.receipts.get(&(repo.to_owned(), wr)).ok_or_else(|| {
-                CoreError::InvalidFrame("QualifyScope missing whole receipt".into())
-            })?;
+            let r_strict = self
+                .receipts
+                .get(&(repo.to_owned(), sr.clone()))
+                .ok_or_else(|| {
+                    CoreError::InvalidFrame("QualifyScope missing strict receipt".into())
+                })?;
+            let r_whole = self
+                .receipts
+                .get(&(repo.to_owned(), wr.clone()))
+                .ok_or_else(|| {
+                    CoreError::InvalidFrame("QualifyScope missing whole receipt".into())
+                })?;
             let s_neg = self
                 .settlements
-                .get(&(repo.to_owned(), ns))
+                .get(&(repo.to_owned(), ns.clone()))
                 .ok_or_else(|| {
                     CoreError::InvalidFrame("QualifyScope missing negative settlement".into())
                 })?;
@@ -2340,16 +2397,40 @@ impl JournalReplayState {
                     ));
                 }
             }
-            self.scope_quals.insert(
-                (
-                    repo.to_owned(),
-                    chk.to_owned(),
-                    cspec,
-                    plat.to_owned(),
-                    assur,
-                ),
-                self.repo_taint_epoch.get(repo).copied().unwrap_or(0),
+            let mut qual_deps = Vec::new();
+            for (dig, is_fail) in [(&sr, false), (&wr, false), (&ns, true)] {
+                qual_deps.push(FootprintKey::RepoTaint(repo.to_owned(), None));
+                qual_deps.push(if is_fail {
+                    FootprintKey::RepoSettlement(repo.to_owned(), dig.clone())
+                } else {
+                    FootprintKey::RepoReceipt(repo.to_owned(), Some(dig.clone()))
+                });
+                if let Some((rn, rk)) = self.evidence_signers.get(&(repo.to_owned(), dig.clone())) {
+                    qual_deps.extend(runner_evidence_reads(repo, rn, rk));
+                }
+            }
+            let qkey = (
+                repo.to_owned(),
+                chk.to_owned(),
+                cspec.clone(),
+                plat.to_owned(),
+                assur,
             );
+            self.scope_qual_footprints.insert(
+                qkey.clone(),
+                (
+                    FootprintKey::RepoScopeQual(
+                        repo.to_owned(),
+                        chk.to_owned(),
+                        cspec,
+                        plat.to_owned(),
+                        assur,
+                    ),
+                    qual_deps,
+                ),
+            );
+            self.scope_quals
+                .insert(qkey, self.repo_taint_epoch.get(repo).copied().unwrap_or(0));
         }
         Ok(())
     }
@@ -2386,6 +2467,7 @@ impl JournalReplayState {
         let idem_k = body[3].as_text()?;
         let rhash = self.check_idem_and_req_hash(Some(repo), 16, body, actor, idem_k, &body[4])?;
         let allow_auto = op_kind != 1;
+        let (req_verb, req_roles) = operation_permission(OperationKind::QueueTransition);
         let auth = verify_caller_auth(
             &self.identity,
             repo,
@@ -2398,12 +2480,17 @@ impl JournalReplayState {
             &rhash,
             &body[5],
             h_clock,
-            6,
-            ROLE_PERMS_QUEUE,
+            req_verb,
+            req_roles,
             allow_auto,
             h_node,
             verifier,
         )?;
+        let saved_caller_reads = if matches!(auth, VerifiedCallerAuth::WriterAutonomous) {
+            Vec::new()
+        } else {
+            caller_auth_reads(self, &body[5], actor, sponsor, repo, req_roles)?
+        };
         let is_writer_auto = matches!(auth, VerifiedCallerAuth::WriterAutonomous);
         let enqueued_by = match &auth {
             VerifiedCallerAuth::DirectPrincipal { signer_key_id } => Some(EnqueuedBy {
@@ -2468,8 +2555,8 @@ impl JournalReplayState {
                 };
                 self.train.enqueue(EnqueueParams {
                     repo_id: repo.to_owned(),
-                    branch,
-                    change_id,
+                    branch: branch.clone(),
+                    change_id: change_id.clone(),
                     qadm_id,
                     expected_rev,
                     depends_on_change,
@@ -2479,6 +2566,10 @@ impl JournalReplayState {
                     auto_base_chain_landed: true,
                     enqueued_by,
                 })?;
+                if !saved_caller_reads.is_empty() {
+                    self.queue_caller_reads
+                        .insert((repo.to_owned(), branch, change_id), saved_caller_reads);
+                }
             }
             1 => {
                 if op_args.len() != 2 {
@@ -2486,12 +2577,11 @@ impl JournalReplayState {
                         "QueueOp::Withdraw expects 2 args".into(),
                     ));
                 }
-                self.train.withdraw(
-                    repo,
-                    op_args[0].as_text()?,
-                    op_args[1].as_text()?,
-                    is_writer_auto,
-                )?;
+                let br = op_args[0].as_text()?;
+                let chg = op_args[1].as_text()?;
+                self.train.withdraw(repo, br, chg, is_writer_auto)?;
+                self.queue_caller_reads
+                    .remove(&(repo.to_owned(), br.to_owned(), chg.to_owned()));
             }
             2 => {
                 if op_args.len() != 4 {
@@ -2499,13 +2589,12 @@ impl JournalReplayState {
                         "QueueOp::EvictToNeedsRepair expects 4 args".into(),
                     ));
                 }
+                let br = op_args[0].as_text()?;
+                let chg = op_args[1].as_text()?;
                 let qadm_id = QueueAdmissionId::new(PositiveSqlInt::new(op_args[2].as_u64()?)?);
-                self.train.evict_to_needs_repair(
-                    repo,
-                    op_args[0].as_text()?,
-                    op_args[1].as_text()?,
-                    qadm_id,
-                )?;
+                self.train.evict_to_needs_repair(repo, br, chg, qadm_id)?;
+                self.queue_caller_reads
+                    .remove(&(repo.to_owned(), br.to_owned(), chg.to_owned()));
             }
             _ => {
                 return Err(CoreError::InvalidFrame(format!(
@@ -2571,6 +2660,9 @@ impl JournalReplayState {
         let sponsor = body[3].as_text()?;
         let idem_k = body[4].as_text()?;
         let rhash = self.check_idem_and_req_hash(Some(repo), 17, body, actor, idem_k, &body[5])?;
+        let (req_verb, req_roles) = operation_permission(OperationKind::CommitLanding {
+            is_revert: !win[11].is_null(),
+        });
         let auth = verify_caller_auth(
             &self.identity,
             repo,
@@ -2583,8 +2675,8 @@ impl JournalReplayState {
             &rhash,
             &body[6],
             h_clock,
-            7,
-            ROLE_PERMS_LAND,
+            req_verb,
+            req_roles,
             true,
             h_node,
             verifier,
@@ -2690,6 +2782,7 @@ impl JournalReplayState {
                 let idem_k = sub[4].as_text()?;
                 let rhash =
                     self.check_idem_and_req_hash(Some(repo), 18, body, actor, idem_k, &sub[5])?;
+                let (req_verb, req_roles) = operation_permission(OperationKind::PublishRelease);
                 let auth = verify_caller_auth(
                     &self.identity,
                     repo,
@@ -2702,8 +2795,8 @@ impl JournalReplayState {
                     &rhash,
                     &sub[6],
                     h_clock,
-                    4,
-                    ROLE_PERMS_RELEASE_AND_SEQ,
+                    req_verb,
+                    req_roles,
                     false,
                     h_node,
                     verifier,
@@ -2900,6 +2993,7 @@ impl JournalReplayState {
                 let idem_k = sub[4].as_text()?;
                 let rhash =
                     self.check_idem_and_req_hash(Some(repo), 19, body, actor, idem_k, &sub[5])?;
+                let (req_verb, req_roles) = operation_permission(OperationKind::IssueSequence);
                 let auth = verify_caller_auth(
                     &self.identity,
                     repo,
@@ -2912,8 +3006,8 @@ impl JournalReplayState {
                     &rhash,
                     &sub[6],
                     h_clock,
-                    8,
-                    ROLE_PERMS_RELEASE_AND_SEQ,
+                    req_verb,
+                    req_roles,
                     false,
                     h_node,
                     verifier,
@@ -2986,6 +3080,8 @@ impl JournalReplayState {
                 let idem_k = sub[6].as_text()?;
                 let rhash =
                     self.check_idem_and_req_hash(Some(repo), 19, body, actor, idem_k, &sub[7])?;
+                let (req_verb, req_roles) =
+                    operation_permission(OperationKind::RecordIrreversibleEffect);
                 let auth = verify_caller_auth(
                     &self.identity,
                     repo,
@@ -2998,8 +3094,8 @@ impl JournalReplayState {
                     &rhash,
                     &sub[8],
                     h_clock,
-                    9,
-                    ROLE_PERMS_RELEASE_AND_SEQ,
+                    req_verb,
+                    req_roles,
                     false,
                     h_node,
                     verifier,
@@ -3235,6 +3331,7 @@ impl JournalReplayState {
                 ));
             }
             let sig = Signature::from_cbor(&m_auth[2])?;
+            let (req_verb, req_roles) = operation_permission(OperationKind::ModuleEvent);
             let verified = verify_token_chain(
                 &self.identity,
                 m_auth[0].as_array()?,
@@ -3243,12 +3340,12 @@ impl JournalReplayState {
                 &repo_seed,
                 repo_alg,
                 h_clock,
-                Some(10),
+                Some(req_verb),
                 verifier,
             )?;
             if !self
                 .identity
-                .has_any_role(Some(repo), &verified.sponsor_id, ROLE_PERMS_MODULE)
+                .has_any_role(Some(repo), &verified.sponsor_id, req_roles)
             {
                 return Err(CoreError::InvalidSignature(
                     "ModuleEvent token sponsor lacks module role".into(),
@@ -4044,6 +4141,82 @@ fn extract_token_grant_links(
     Ok(links)
 }
 
+fn runner_evidence_reads(repo: &str, runner_id: &str, runner_key_id: &Digest) -> [FootprintKey; 4] {
+    [
+        FootprintKey::Runner(runner_id.to_owned()),
+        FootprintKey::KeyOwner(2, runner_id.to_owned()),
+        FootprintKey::RunnerRepo(repo.to_owned(), runner_id.to_owned()),
+        FootprintKey::GlobalKey(runner_key_id.clone()),
+    ]
+}
+
+fn add_evidence_reads(
+    state: &JournalReplayState,
+    fp: &mut EntryFootprint,
+    repo: &str,
+    dig: &Digest,
+    is_failure: bool,
+) {
+    fp.read(FootprintKey::RepoTaint(repo.to_owned(), None));
+    fp.read(if is_failure {
+        FootprintKey::RepoSettlement(repo.to_owned(), dig.clone())
+    } else {
+        FootprintKey::RepoReceipt(repo.to_owned(), Some(dig.clone()))
+    });
+    if let Some((rn, rk)) = state.evidence_signers.get(&(repo.to_owned(), dig.clone())) {
+        for k in runner_evidence_reads(repo, rn, rk) {
+            fp.read(k);
+        }
+    }
+}
+
+fn add_active_qual_reads(state: &JournalReplayState, fp: &mut EntryFootprint, repo: &str) {
+    for ((r, _, _, _, _), (qkey, deps)) in &state.scope_qual_footprints {
+        if r == repo {
+            fp.read(qkey.clone());
+            for k in deps {
+                fp.read(k.clone());
+            }
+        }
+    }
+}
+
+fn add_all_receipt_scan_reads(state: &JournalReplayState, fp: &mut EntryFootprint, repo: &str) {
+    fp.read(FootprintKey::RepoReceipt(repo.to_owned(), None));
+    for ((r, rid), rec) in &state.receipts {
+        if r == repo {
+            fp.read(FootprintKey::RepoReceipt(repo.to_owned(), Some(rid.clone())));
+            for k in runner_evidence_reads(repo, &rec.runner_id, &rec.runner_key_id) {
+                fp.read(k);
+            }
+        }
+    }
+}
+
+const ALL_ROLE_IDS: &[RoleId] = &[
+    RoleId::GlobalAdmin,
+    RoleId::RepoAdmin,
+    RoleId::Lead,
+    RoleId::HumanReviewer,
+    RoleId::PolicyOwner,
+    RoleId::ReleaseOwner,
+];
+
+fn add_role_reads(fp: &mut EntryFootprint, scope_repo: Option<&str>, principal: &str, roles: &[RoleId]) {
+    fp.read(FootprintKey::Role(
+        None,
+        principal.to_owned(),
+        RoleId::GlobalAdmin as u8,
+    ));
+    for &r in roles {
+        fp.read(FootprintKey::Role(
+            scope_repo.map(str::to_owned),
+            principal.to_owned(),
+            r as u8,
+        ));
+    }
+}
+
 fn derive_entry_footprint(
     state: &JournalReplayState,
     entry: &CborValue,
@@ -4058,6 +4231,9 @@ fn derive_entry_footprint(
         fp.write(FootprintKey::EpochFenceAll);
         return Ok(fp);
     }
+
+    // Every non-singleton-fence entry reads `GlobalAdminSet` (`FrameSelectors.core`).
+    fp.read(FootprintKey::GlobalAdminSet);
 
     if (2..=8).contains(&tag) {
         if body.len() != 1 {
@@ -4178,8 +4354,9 @@ fn derive_entry_footprint(
                     2 => {
                         let rrepo = gb[0].as_text()?.to_owned();
                         let pbr = gb[1].as_text()?.to_owned();
+                        fp.read(FootprintKey::RepoRoster(rrepo.clone()));
                         fp.read(FootprintKey::RepoBranchTip(rrepo.clone(), Some(pbr)));
-                        fp.write(FootprintKey::RepoRoster(rrepo));
+                        fp.write(FootprintKey::RepoBranchTip(rrepo, None));
                     }
                     _ => {}
                 }
@@ -4302,6 +4479,7 @@ fn derive_entry_footprint(
             fp.read(FootprintKey::RepoChange(repo.to_owned(), chg.to_owned()));
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             fp.read(FootprintKey::KeyOwner(0, sponsor.to_owned()));
+            add_role_reads(&mut fp, Some(repo), sponsor, ROLE_PERMS_APPROVE_LOG);
             let auth = s_app[1].as_array()?;
             if auth[0].as_u64()? == 0 {
                 fp.read(FootprintKey::GlobalKey(Digest::from_cbor(&auth[1])?));
@@ -4413,10 +4591,10 @@ fn derive_entry_footprint(
             let idem = body[14].as_text()?;
             fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
-            fp.read(FootprintKey::RepoTaint(repo.to_owned(), None));
-            fp.read(FootprintKey::RepoReceipt(repo.to_owned(), Some(sr)));
-            fp.read(FootprintKey::RepoReceipt(repo.to_owned(), Some(wr)));
-            fp.read(FootprintKey::RepoSettlement(repo.to_owned(), ns));
+            add_active_qual_reads(state, &mut fp, repo);
+            add_evidence_reads(state, &mut fp, repo, &sr, false);
+            add_evidence_reads(state, &mut fp, repo, &wr, false);
+            add_evidence_reads(state, &mut fp, repo, &ns, true);
             for k in caller_auth_reads(state, &body[16], actor, sponsor, repo, ROLE_PERMS_QUALIFY)?
             {
                 fp.read(k);
@@ -4485,6 +4663,11 @@ fn derive_entry_footprint(
                     fp.write(FootprintKey::RepoChange(repo.to_owned(), chg.to_owned()));
                 }
                 2 => {
+                    if op_args.len() != 4 {
+                        return Err(CoreError::InvalidFrame(
+                            "QueueOp::EvictToNeedsRepair expects 4 args".into(),
+                        ));
+                    }
                     let chg = op_args[1].as_text()?;
                     fp.read(FootprintKey::RepoBranchTip(
                         repo.to_owned(),
@@ -4492,6 +4675,21 @@ fn derive_entry_footprint(
                     ));
                     fp.read(FootprintKey::RepoTaint(repo.to_owned(), None));
                     fp.read(FootprintKey::RepoQueueSeq(repo.to_owned()));
+                    add_active_qual_reads(state, &mut fp, repo);
+                    let why = op_args[3].as_array()?;
+                    if why.len() == 2 && why[0].as_u64()? == 1 {
+                        let details = why[1].as_array()?;
+                        if details.len() != 5 {
+                            return Err(CoreError::InvalidFrame(
+                                "EvictReason::CheckFailed expects 5 fields".into(),
+                            ));
+                        }
+                        add_all_receipt_scan_reads(state, &mut fp, repo);
+                        for sid_ev in details[4].as_array()? {
+                            let sid = Digest::from_cbor(sid_ev)?;
+                            add_evidence_reads(state, &mut fp, repo, &sid, true);
+                        }
+                    }
                     fp.write(FootprintKey::RepoChange(repo.to_owned(), chg.to_owned()));
                     fp.write(FootprintKey::RepoQueue(repo.to_owned(), branch.to_owned()));
                 }
@@ -4516,14 +4714,39 @@ fn derive_entry_footprint(
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             fp.read(FootprintKey::RepoTaint(repo.to_owned(), None));
             fp.read(FootprintKey::RepoQueueSeq(repo.to_owned()));
+            add_active_qual_reads(state, &mut fp, repo);
             for k in caller_auth_reads(state, &body[6], actor, sponsor, repo, ROLE_PERMS_LAND)? {
                 fp.read(k);
             }
             for er in win[6].as_array()? {
-                fp.read(FootprintKey::RepoReceipt(
-                    repo.to_owned(),
-                    Some(Digest::from_cbor(er)?),
-                ));
+                let d = Digest::from_cbor(er)?;
+                add_evidence_reads(state, &mut fp, repo, &d, false);
+            }
+            let mut co_cons_set = BTreeSet::new();
+            for cc in win[8].as_array()? {
+                let ca = cc.as_array()?;
+                if ca.len() == 2 {
+                    co_cons_set.insert((ca[0].as_text()?.to_owned(), ca[1].as_text()?.to_owned()));
+                }
+            }
+            for cr_item in win[7].as_array()? {
+                let ca = cr_item.as_array()?;
+                if ca.len() != 4 {
+                    return Err(CoreError::InvalidFrame(
+                        "consumer_receipt_ids entry must be 4-tuple".into(),
+                    ));
+                }
+                let cr_repo = ca[0].as_text()?;
+                let cr_br = ca[1].as_text()?;
+                let cr_rid = Digest::from_cbor(&ca[2])?;
+                if !co_cons_set.contains(&(cr_repo.to_owned(), cr_br.to_owned())) {
+                    fp.read(FootprintKey::RepoBranchTip(
+                        cr_repo.to_owned(),
+                        Some(cr_br.to_owned()),
+                    ));
+                }
+                add_evidence_reads(state, &mut fp, cr_repo, &cr_rid, false);
+                add_active_qual_reads(state, &mut fp, cr_repo);
             }
             if win[2].is_null() {
                 fp.read(FootprintKey::RepoBranchTip(repo.to_owned(), None));
@@ -4544,6 +4767,30 @@ fn derive_entry_footprint(
                 actor.to_owned(),
                 idem.to_owned(),
             ));
+            if !win[10].is_null() {
+                let po = win[10].as_array()?;
+                if po.len() != 4 {
+                    return Err(CoreError::InvalidFrame(
+                        "PolicyOverrideRecord must have 4 fields".into(),
+                    ));
+                }
+                for vcmd in po[2].as_array()? {
+                    let va = vcmd.as_array()?;
+                    let vobj = cbor_decode(va[0].as_bytes()?)?;
+                    let vfields = vobj.as_array()?;
+                    let vsp = vfields[2].as_text()?;
+                    let videm = vfields[3].as_text()?;
+                    fp.read(FootprintKey::Principal(vsp.to_owned()));
+                    fp.read(FootprintKey::KeyOwner(0, vsp.to_owned()));
+                    fp.read(FootprintKey::GlobalKey(Digest::from_cbor(&va[1])?));
+                    add_role_reads(&mut fp, Some(repo), vsp, ALL_ROLE_IDS);
+                    fp.write(FootprintKey::Idem(
+                        Some(repo.to_owned()),
+                        vsp.to_owned(),
+                        videm.to_owned(),
+                    ));
+                }
+            }
             if !win[11].is_null() {
                 fp.write(FootprintKey::RepoTaint(repo.to_owned(), None));
                 for aff in win[11].as_array()?[2].as_array()? {
@@ -4553,14 +4800,53 @@ fn derive_entry_footprint(
                     ));
                 }
             }
+            let is_auto_land = body[6]
+                .as_array()
+                .is_ok_and(|a| a.len() == 2 && a[0].as_u64() == Ok(2));
             for raw_it in win[5].as_array()? {
                 let it = raw_it.as_array()?;
+                if it.len() != 9 {
+                    return Err(CoreError::InvalidFrame(
+                        "CommitLanding item expects 9 fields".into(),
+                    ));
+                }
                 let chg = it[0].as_text()?;
                 fp.read(FootprintKey::RepoApproval(repo.to_owned(), chg.to_owned()));
                 fp.write(FootprintKey::RepoChange(repo.to_owned(), chg.to_owned()));
-                if !it[3].is_null() {
-                    fp.read(FootprintKey::RepoExternalOp(repo.to_owned(), None));
-                    fp.read(FootprintKey::RepoIrreversible(repo.to_owned(), None));
+                if is_auto_land {
+                    if let Some(qreads) = state.queue_caller_reads.get(&(
+                        repo.to_owned(),
+                        branch.to_owned(),
+                        chg.to_owned(),
+                    )) {
+                        for k in qreads {
+                            fp.read(k.clone());
+                        }
+                    }
+                }
+                if !it[5].is_null() {
+                    fp.read(FootprintKey::RepoTier3Wildcard(repo.to_owned()));
+                }
+                let s_app = it[1].as_array()?;
+                let app_val = cbor_decode(s_app[0].as_bytes()?)?;
+                let app_arr = app_val.as_array()?;
+                let it_sp = app_arr[8].as_text()?;
+                fp.read(FootprintKey::Principal(it_sp.to_owned()));
+                fp.read(FootprintKey::KeyOwner(0, it_sp.to_owned()));
+                add_role_reads(&mut fp, Some(repo), it_sp, ALL_ROLE_IDS);
+                let aauth = s_app[1].as_array()?;
+                if aauth[0].as_u64()? == 0 {
+                    fp.read(FootprintKey::GlobalKey(Digest::from_cbor(&aauth[1])?));
+                } else if aauth[0].as_u64()? == 1 {
+                    let links = extract_token_grant_links(
+                        &state.identity,
+                        aauth[1].as_array()?[0].as_array()?,
+                    )?;
+                    for k in
+                        delegated_caller_grant_reads(Some(repo), it_sp, ALL_ROLE_IDS, &links)?
+                    {
+                        fp.read(k);
+                    }
                 }
                 if let Some(qe) = state.train.queue_entries.get(&(
                     repo.to_owned(),
@@ -4587,8 +4873,8 @@ fn derive_entry_footprint(
                 let idem = sub[4].as_text()?;
                 fp.read(FootprintKey::RepoRoster(repo.to_owned()));
                 fp.read(FootprintKey::Principal(sponsor.to_owned()));
-                fp.read(FootprintKey::RepoTaint(repo.to_owned(), None));
-                fp.read(FootprintKey::RepoReceipt(repo.to_owned(), Some(build_rid)));
+                add_evidence_reads(state, &mut fp, repo, &build_rid, false);
+                add_active_qual_reads(state, &mut fp, repo);
                 for k in caller_auth_reads(
                     state,
                     &sub[6],
@@ -4616,16 +4902,26 @@ fn derive_entry_footprint(
                 ));
             } else {
                 let rel_id = sub[0].as_text()?;
+                let new_status = sub[1].as_u64()?;
                 fp.read(FootprintKey::RepoRoster(repo.to_owned()));
                 fp.read(FootprintKey::RepoTaint(repo.to_owned(), None));
+                add_active_qual_reads(state, &mut fp, repo);
                 for ev in sub[2].as_array()? {
                     let d = Digest::from_cbor(ev)?;
-                    fp.read(FootprintKey::RepoReceipt(repo.to_owned(), Some(d)));
+                    add_evidence_reads(state, &mut fp, repo, &d, new_status == 2);
                 }
                 fp.write(FootprintKey::RepoRelease(
                     repo.to_owned(),
                     rel_id.to_owned(),
                 ));
+                if new_status == 1 {
+                    if let Some(rel) = state.releases.get(&(repo.to_owned(), rel_id.to_owned())) {
+                        fp.write(FootprintKey::RepoTrackVerified(
+                            repo.to_owned(),
+                            rel.track.clone(),
+                        ));
+                    }
+                }
             }
         }
         19 => {

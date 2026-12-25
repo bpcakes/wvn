@@ -289,3 +289,58 @@ impl RoleSet {
         Self((global_roles.0 & RoleId::GlobalAdmin.bit()) | repo_roles.0)
     }
 }
+
+/// Normative capability token verb bit indices `0..=10` (`PS-WIRE-TOK-01`, `PS-CORE-04`).
+///
+/// Every delegated operation MUST name one of these typed verbs rather than a raw bit number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum CapabilityVerb {
+    Read = 0,
+    Submit = 1,
+    Reconcile = 2,
+    Approve = 3,
+    QueueManage = 4,
+    Land = 5,
+    Revert = 6,
+    TaskRefBind = 7,
+    SeqIssue = 8,
+    ReleaseBuild = 9,
+    ModuleMutate = 10,
+}
+
+impl CapabilityVerb {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Read),
+            1 => Ok(Self::Submit),
+            2 => Ok(Self::Reconcile),
+            3 => Ok(Self::Approve),
+            4 => Ok(Self::QueueManage),
+            5 => Ok(Self::Land),
+            6 => Ok(Self::Revert),
+            7 => Ok(Self::TaskRefBind),
+            8 => Ok(Self::SeqIssue),
+            9 => Ok(Self::ReleaseBuild),
+            10 => Ok(Self::ModuleMutate),
+            _ => Err(CoreError::BoundsViolation(
+                "CapabilityVerb must be in 0..=10",
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn bit_index(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn mask(self) -> u64 {
+        1u64 << (self as u64)
+    }
+
+    #[must_use]
+    pub const fn is_present_in(self, verbs_mask: u64) -> bool {
+        (verbs_mask & self.mask()) != 0
+    }
+}

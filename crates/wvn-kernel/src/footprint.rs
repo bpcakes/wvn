@@ -46,8 +46,11 @@ pub enum FootprintKey {
     RepoSeq(String, String),
     /// `(repo_id, job_kind, job_key, attempt_id)`.
     RepoJob(String, u8, String, u64),
-    /// `(repo_id, external_op_id_or_wildcard)`. `None` is the Tier-3 carry-forward wildcard.
+    /// `(repo_id, external_op_id_or_wildcard)`. `None` conflicts with all external ops in `repo_id`.
     RepoExternalOp(String, Option<Digest>),
+    /// Tier-3 carry-forward wildcard (`WorkAccess.tierReads`): conflicts with every
+    /// `RepoExternalOp(repo, _)` and `RepoIrreversible(repo, _)` write in the same repository.
+    RepoTier3Wildcard(String),
     /// `(repo_id, settlement_id)`.
     RepoSettlement(String, Digest),
     /// `(repo_id, receipt_id_or_wildcard)`. `None` conflicts with every receipt write in `repo_id`.
@@ -93,6 +96,10 @@ pub fn keys_conflict(a: &FootprintKey, b: &FootprintKey) -> bool {
         (FootprintKey::RepoIrreversible(ra, ka), FootprintKey::RepoIrreversible(rb, kb)) => {
             ra == rb && (ka.is_none() || kb.is_none() || ka == kb)
         }
+        (FootprintKey::RepoTier3Wildcard(ra), FootprintKey::RepoExternalOp(rb, _))
+        | (FootprintKey::RepoExternalOp(rb, _), FootprintKey::RepoTier3Wildcard(ra))
+        | (FootprintKey::RepoTier3Wildcard(ra), FootprintKey::RepoIrreversible(rb, _))
+        | (FootprintKey::RepoIrreversible(rb, _), FootprintKey::RepoTier3Wildcard(ra)) => ra == rb,
         _ => false,
     }
 }

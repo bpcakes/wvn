@@ -11,11 +11,14 @@ use wvn_core::crypto::{
     domains,
 };
 use wvn_core::error::{CoreError, Result};
-use wvn_core::ids::{RoleId, validate_segment_id};
+use wvn_core::ids::{CapabilityVerb, RoleId, validate_segment_id};
 use wvn_core::unicode17::validate_repo_path;
 
-/// Maximum `RootOperatorCommand` CBOR byte length (`1 MiB`, `PS-WIRE-LOG-01`).
-pub const MAX_CMD_CBOR_BYTES: usize = 1_048_576;
+/// Maximum `RootOperatorCommand` CBOR byte length (`256 KiB`, `PS-WIRE-TOK-02`).
+pub const MAX_CMD_CBOR_BYTES: usize = 262_144;
+
+/// Maximum `TokenClaims` CBOR byte length (`16 KiB`, `PS-WIRE-TOK-01`).
+pub const MAX_TOKEN_CLAIMS_CBOR_BYTES: usize = 16_384;
 
 /// Maximum links in a `SignedTokenChain`, root `T_0` to leaf `T_8` (`PS-WIRE-TOK-01`).
 pub const MAX_TOKEN_CHAIN_LINKS: usize = 9;
@@ -55,6 +58,107 @@ pub const ROLE_PERMS_MODULE: &[RoleId] = &[
     RoleId::Lead,
     RoleId::ReleaseOwner,
 ];
+
+/// Every Ring 0 repository-scoped caller operation (`PS-CORE-04`, `PS-WIRE-TOK-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationKind {
+    Read,
+    PublishRevision { is_reconcile: bool },
+    CreateWip,
+    AbandonChange,
+    WithdrawApprovals { delegated_has_approve_verb: bool },
+    ApproveRevision,
+    QualifyScope,
+    QueueTransition,
+    CommitLanding { is_revert: bool },
+    PublishRelease,
+    IssueSequence,
+    RecordIrreversibleEffect,
+    ModuleEvent,
+}
+
+/// Single authoritative operation-to-(verb, role-set) matrix (`PS-CORE-04`).
+#[must_use]
+pub const fn operation_permission(op: OperationKind) -> (CapabilityVerb, &'static [RoleId]) {
+    match op {
+        OperationKind::Read => (
+            CapabilityVerb::Read,
+            &[
+                RoleId::GlobalAdmin,
+                RoleId::RepoAdmin,
+                RoleId::Lead,
+                RoleId::HumanReviewer,
+                RoleId::PolicyOwner,
+                RoleId::ReleaseOwner,
+            ],
+        ),
+        OperationKind::PublishRevision {
+            is_reconcile: false,
+        } => (CapabilityVerb::Submit, ROLE_PERMS_SUBMIT),
+        OperationKind::PublishRevision { is_reconcile: true } => {
+            (CapabilityVerb::Reconcile, ROLE_PERMS_SUBMIT)
+        }
+        OperationKind::CreateWip | OperationKind::AbandonChange => {
+            (CapabilityVerb::Submit, ROLE_PERMS_SUBMIT)
+        }
+        OperationKind::WithdrawApprovals {
+            delegated_has_approve_verb,
+        } => (
+            if delegated_has_approve_verb {
+                CapabilityVerb::Approve
+            } else {
+                CapabilityVerb::Submit
+            },
+            ROLE_PERMS_APPROVE_LOG,
+        ),
+        OperationKind::ApproveRevision => (CapabilityVerb::Approve, ROLE_PERMS_APPROVE_LOG),
+        OperationKind::QualifyScope => (CapabilityVerb::Land, ROLE_PERMS_QUALIFY),
+        OperationKind::QueueTransition => (CapabilityVerb::QueueManage, ROLE_PERMS_QUEUE),
+        OperationKind::CommitLanding { is_revert: false } => (CapabilityVerb::Land, ROLE_PERMS_LAND),
+        OperationKind::CommitLanding { is_revert: true } => {
+            (CapabilityVerb::Revert, ROLE_PERMS_LAND)
+        }
+        OperationKind::PublishRelease => (CapabilityVerb::ReleaseBuild, ROLE_PERMS_RELEASE_AND_SEQ),
+        OperationKind::IssueSequence => (CapabilityVerb::SeqIssue, ROLE_PERMS_RELEASE_AND_SEQ),
+        OperationKind::RecordIrreversibleEffect => {
+            (CapabilityVerb::ReleaseBuild, ROLE_PERMS_RELEASE_AND_SEQ)
+        }
+        OperationKind::ModuleEvent => (CapabilityVerb::ModuleMutate, ROLE_PERMS_MODULE),
+    }
+}
+
+/// Inspect whether a `CallerAuth::DelegatedToken`'s leaf token carries `verb`.
+/// Returns `Ok(false)` for non-delegated `CallerAuth` variants.
+pub fn leaf_token_has_verb(cauth: &CborValue, verb: CapabilityVerb) -> Result<bool> {
+    let arr = cauth.as_array()?;
+    if arr.len() != 2 || arr[0].as_u64()? != 1 {
+        return Ok(false);
+    }
+    let triple = arr[1].as_array()?;
+    if triple.len() != 3 {
+        return Err(CoreError::InvalidSignature(
+            "CallerAuth::DelegatedToken must be [token_chain, opened_rules, sig]".into(),
+        ));
+    }
+    let chain = triple[0].as_array()?;
+    let leaf = chain
+        .last()
+        .ok_or_else(|| CoreError::InvalidSignature("empty SignedTokenChain".into()))?
+        .as_array()?;
+    if leaf.len() != 2 {
+        return Err(CoreError::InvalidSignature(
+            "SignedCapabilityToken must have 2 fields".into(),
+        ));
+    }
+    let claims = cbor_decode(leaf[0].as_bytes()?)?;
+    let claims_arr = claims.as_array()?;
+    if claims_arr.len() != 14 {
+        return Err(CoreError::InvalidSignature(
+            "TokenClaims must have 14 fields".into(),
+        ));
+    }
+    Ok(verb.is_present_in(claims_arr[11].as_u64()?))
+}
 
 /// Complete Ring 0 identity, key, runner, writer-node, role, and revocation state (`A01`, `A02`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -289,7 +393,7 @@ pub fn verify_signed_admin_cmd(
     if cmd_cbor.len() > MAX_CMD_CBOR_BYTES {
         return Err(CoreError::protocol(
             "ERR_CMD_ENVELOPE_TOO_LARGE",
-            "RootOperatorCommand exceeds 1 MiB",
+            "RootOperatorCommand exceeds 256 KiB",
         ));
     }
     let signer_key_id = Digest::from_cbor(&arr[1])?;
@@ -551,7 +655,7 @@ pub fn verify_token_chain(
     repo_seed: &[u8; 32],
     repo_alg: HashAlg,
     now_ms: u64,
-    required_verb_bit: Option<u8>,
+    required_verb: Option<CapabilityVerb>,
     verifier: &dyn PqcVerifier,
 ) -> Result<VerifiedTokenChain> {
     if !(1..=MAX_TOKEN_CHAIN_LINKS).contains(&chain.len()) {
@@ -600,6 +704,11 @@ pub fn verify_token_chain(
             ));
         }
         let claims_cbor = st_arr[0].as_bytes()?;
+        if claims_cbor.is_empty() || claims_cbor.len() > MAX_TOKEN_CLAIMS_CBOR_BYTES {
+            return Err(CoreError::InvalidSignature(
+                "TokenClaims CBOR length outside 1..=16384".into(),
+            ));
+        }
         let sig = Signature::from_cbor(&st_arr[1])?;
         let claims_val = cbor_decode(claims_cbor)?;
         let claims = claims_val.as_array()?;
@@ -740,9 +849,10 @@ pub fn verify_token_chain(
         if id_state.revoked_keys.contains(&iss_kid)
             || id_state.revoked_principals.contains(sponsor_id)
             || id_state.revoked_principals.contains(actor_id)
+            || id_state.principal_kind.get(sponsor_id).copied() != Some(sp_kind)
         {
             return Err(CoreError::InvalidSignature(
-                "revoked token signer key, sponsor, or actor".into(),
+                "revoked or unenrolled token signer key, sponsor, or actor".into(),
             ));
         }
 
@@ -880,10 +990,11 @@ pub fn verify_token_chain(
     }
 
     let final_verbs = prev_verbs.expect("non-empty chain");
-    if let Some(bit) = required_verb_bit {
-        if ((final_verbs >> bit) & 1) == 0 {
+    if let Some(verb) = required_verb {
+        if !verb.is_present_in(final_verbs) {
             return Err(CoreError::InvalidSignature(format!(
-                "token lacks required verb bit {bit}"
+                "token lacks required verb {verb:?} (bit {})",
+                verb.bit_index()
             )));
         }
     }
@@ -1143,7 +1254,7 @@ pub fn verify_caller_auth(
     req_hash: &Digest,
     cauth: &CborValue,
     frame_clock_ms: u64,
-    req_verb_bit: u8,
+    req_verb: CapabilityVerb,
     req_roles: &[RoleId],
     allow_writer_auto: bool,
     frame_node_id: &str,
@@ -1230,7 +1341,7 @@ pub fn verify_caller_auth(
                 repo_seed,
                 repo_alg,
                 frame_clock_ms,
-                Some(req_verb_bit),
+                Some(req_verb),
                 verifier,
             )?;
             let (_, holder_vk) = verified.leaf_holder.as_ref().ok_or_else(|| {

@@ -229,6 +229,19 @@ pub struct ChangeRecord {
 
 impl ChangeRecord {
     #[must_use]
+    pub fn new_empty_wip() -> Self {
+        Self {
+            heads: Vec::new(),
+            landed_revs: BTreeSet::new(),
+            status: ChangeStatus::Wip,
+            last_landed_ms: 0,
+            approvals_cleared_ms: 0,
+            approvals_cleared_ordinal: None,
+            logged_approvals: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
     pub fn new_with_head(head: Digest, status: ChangeStatus) -> Self {
         Self {
             heads: vec![head],
