@@ -5,6 +5,7 @@ members = [
     "crates/wvn-cas",
     "crates/wvn-kernel",
     "crates/wvn-sim",
+    "crates/wvn-cli",
 ]
 
 [workspace.package]

@@ -16,5 +16,5 @@ pub use pack::{
     WVNPACK_MAGIC, WidxEntry, ZSTD_MAX_WINDOW_BYTES, ZstdCodec, build_raw_pack,
     decode_local_nibble_segment, encode_local_nibble_segment, parse_and_verify_pack,
     parse_pack_frame_envelope, parse_pack_physical_key, parse_pack_physical_key_any_digest,
-    parse_raw_widx_directory, verify_rfc8878_header,
+    parse_raw_widx_directory, verify_pack_seek_streaming, verify_rfc8878_header,
 };

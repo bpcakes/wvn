@@ -31,8 +31,9 @@ pub use frame::{
 };
 pub use lease::{ReadFreshness, ReadLeaseState};
 pub use replay::{
-    BundleVerificationReport, JournalReplayState, ReplayDispatchedJob, ReplayReceipt,
-    ReplayRelease, ReplayRevision, ReplaySettlement, verify_portable_bundle_reader,
+    BundleVerificationReport, JobAttemptRef, JournalReplayState, ReplayDispatchedJob,
+    ReplayReceipt, ReplayRelease, ReplayRevision, ReplaySettlement, StoreVerificationReport,
+    verify_portable_bundle_reader, verify_store_directory,
 };
 pub use trace::{KernelTraceEvent, TraceKind, machines};
 pub use train::{

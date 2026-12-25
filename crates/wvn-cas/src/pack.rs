@@ -2,11 +2,12 @@
 //! RFC 8878 zstd header verification, and `LocalPackStore` `a-p` nibble path encoding (`PS-WIRE-PACK-01..02`, `PS-WIRE-DEL-01`).
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 
 use wvn_core::bounds::{MAX_PACK_ENTRIES, MAX_PACK_PAYLOAD_BYTES, PositiveSqlInt};
 use wvn_core::cbor::decode as cbor_decode;
 use wvn_core::crypto::{
-    Digest, HashAlg, blake3_hash, digest_bytes, domain_digest, domains, hex_encode,
+    Blake3Hasher, Digest, HashAlg, blake3_hash, digest_bytes, domain_digest, domains, hex_encode,
 };
 use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{FixedUlid, SegmentId, decode_fixed_ulid};
@@ -869,6 +870,85 @@ pub fn parse_pack_physical_key_any_digest(
         )));
     }
     Ok((b3, ulid.to_owned(), ep, seq))
+}
+
+/// Stream-verify a seekable `WVNPACK1` pack (such as an on-disk `std::fs::File`) in
+/// **O(64 KiB + `.widx`) memory** without loading the compressed pack payload into RAM.
+///
+/// Verifies the 64-byte footer geometry, incremental BLAKE3-256 checksum over the entire pack,
+/// `"wvn-widx-v1\0"` `widx_digest`, and `.widx` binary directory structure & exact payload coverage.
+/// Returns `(PackFooter, widx_digest, parsed_widx_entries)`.
+pub fn verify_pack_seek_streaming<R: Read + Seek>(
+    mut reader: R,
+) -> Result<(PackFooter, Digest, Vec<WidxEntry>)> {
+    let total_len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| CoreError::InvalidPack(format!("seek pack end failed: {e}")))?;
+    if total_len < WVNPACK_FOOTER_LEN as u64 || total_len > MAX_PACK_TOTAL_BYTES {
+        return Err(CoreError::InvalidPack(format!(
+            "pack size {total_len} outside {WVNPACK_FOOTER_LEN}..={MAX_PACK_TOTAL_BYTES}"
+        )));
+    }
+    reader
+        .seek(SeekFrom::Start(total_len - WVNPACK_FOOTER_LEN as u64))
+        .map_err(|e| CoreError::InvalidPack(format!("seek pack footer failed: {e}")))?;
+    let mut footer_bytes = [0u8; WVNPACK_FOOTER_LEN];
+    reader
+        .read_exact(&mut footer_bytes)
+        .map_err(|e| CoreError::InvalidPack(format!("read pack footer failed: {e}")))?;
+    let footer = PackFooter::parse(&footer_bytes)?;
+    let expected_total = footer
+        .index_offset
+        .checked_add(footer.index_len)
+        .and_then(|s| s.checked_add(WVNPACK_FOOTER_LEN as u64))
+        .ok_or_else(|| CoreError::InvalidPack("pack footer geometry overflow".into()))?;
+    if footer.index_offset > MAX_PACK_PAYLOAD_BYTES as u64 || expected_total != total_len {
+        return Err(CoreError::InvalidPack(
+            "pack footer offset/index_len disagree with file size".into(),
+        ));
+    }
+
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| CoreError::InvalidPack(format!("seek pack start failed: {e}")))?;
+    let mut hasher = Blake3Hasher::new();
+    let mut scratch = vec![0u8; 65_536];
+    let mut rem = footer.index_offset;
+    while rem > 0 {
+        let step = usize::try_from(rem.min(65_536)).expect("<= 64 KiB");
+        reader
+            .read_exact(&mut scratch[..step])
+            .map_err(|e| CoreError::InvalidPack(format!("read pack payload failed: {e}")))?;
+        hasher.update(&scratch[..step]);
+        rem -= step as u64;
+    }
+
+    let idx_len = usize::try_from(footer.index_len)
+        .map_err(|_| CoreError::InvalidPack("index_len exceeds usize".into()))?;
+    let mut widx_bytes = vec![0u8; idx_len];
+    reader
+        .read_exact(&mut widx_bytes)
+        .map_err(|e| CoreError::InvalidPack(format!("read pack .widx failed: {e}")))?;
+    hasher.update(&widx_bytes);
+
+    if hasher.finalize() != footer.pack_blake3_32 {
+        return Err(CoreError::InvalidPack(
+            "streaming pack BLAKE3-256 checksum mismatch".into(),
+        ));
+    }
+    let (entries, extent) = parse_directory(
+        &widx_bytes,
+        footer.pack_kind,
+        footer.hash_alg,
+        Some(footer.entry_count),
+    )?;
+    if extent != footer.index_offset {
+        return Err(CoreError::InvalidPack(
+            ".widx entries must cover pack payload exactly".into(),
+        ));
+    }
+    let widx_digest = domain_digest(footer.hash_alg, domains::WIDX, &widx_bytes);
+    Ok((footer, widx_digest, entries))
 }
 
 /// Bijective `LocalPackStore` `a-p` nibble encoding (`PS-WIRE-DEL-01`, `LocalNames.localName`).

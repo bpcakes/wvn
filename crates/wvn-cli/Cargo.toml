@@ -1,0 +1,22 @@
+[package]
+name = "wvn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Offline Ring 0 2050 verifier CLI for WVNBNDL1 PortableBundles and raw PackStore directories"
+
+[[bin]]
+name = "wvn"
+path = "src/main.rs"
+
+[dependencies]
+wvn-core = { path = "../wvn-core" }
+wvn-kernel = { path = "../wvn-kernel" }
+wvn-sim = { path = "../wvn-sim" }
+
+[dev-dependencies]
+wvn-cas = { path = "../wvn-cas" }
+
+[lints]
+workspace = true

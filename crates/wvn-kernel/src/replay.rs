@@ -2,12 +2,15 @@
 //! streaming `WVNBNDL1` `PortableBundle` verifier (`PS-MUT-00`, `PS-WIRE-REL-01`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use wvn_cas::{
     BundleStreamReader, CatalogedPackMeta, MemberKind, PackKind, RedactedDigestEntry,
-    RetiredPackRef, SignedPortableBundleManifest, parse_pack_physical_key,
-    parse_raw_widx_directory, partition_bundle_meta_pages,
+    RetiredPackRef, SignedPortableBundleManifest, decode_local_nibble_segment,
+    parse_pack_physical_key, parse_raw_widx_directory, partition_bundle_meta_pages,
+    verify_pack_seek_streaming,
 };
 use wvn_core::bounds::{BoundedSqlInt, PositiveSqlInt, WRITER_READ_LEASE_MS};
 use wvn_core::cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
@@ -95,6 +98,17 @@ pub struct ReplayRelease {
     pub required_release_checks: Vec<String>,
     /// `0 = PendingChecks`, `1 = Verified`, `2 = FailedChecks`.
     pub status: u8,
+}
+
+/// Summary returned by [`verify_store_directory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreVerificationReport {
+    pub journal_len: u64,
+    pub tip_frame_digest: Digest,
+    pub verified_active_packs: usize,
+    pub verified_unreferenced_packs: usize,
+    pub verified_retired_widx: usize,
+    pub state: JournalReplayState,
 }
 
 /// Summary returned by [`verify_portable_bundle_reader`].
@@ -3484,6 +3498,219 @@ pub fn verify_portable_bundle_reader<R: Read>(
         tip_frame_digest: tip,
         verified_packs,
         verified_retired_widx: expected_rrefs.len(),
+        state,
+    })
+}
+
+/// Offline 2050 verification of a raw on-disk `PackStore` directory (`journal/0..N.cbor` + `packs/`).
+///
+/// Supports both logical `packs/<repo>/{trees,data}/<file>` paths and `LocalPackStore` `a-p` nibble
+/// directory paths (`packs/<hi>/<lo>/{trees,data}/<file>`). Streams every pack in **O(64 KiB + `.widx`)
+/// memory**, verifies all active packs against replayed `CatalogedPackMeta`s, enforces zero redacted
+/// digests in any unreferenced/draining pack on disk (`ERR_UNPURGED_REDACTED_PACK`), and verifies
+/// `RetiredWidx` (`kind = 16`) coverage for every `RetiredPackRef`.
+pub fn verify_store_directory(
+    store_dir: &Path,
+    genesis_anchor: &Digest,
+    expected_tip: Option<&Digest>,
+    verifier: &dyn PqcVerifier,
+) -> Result<StoreVerificationReport> {
+    let jdir = store_dir.join("journal");
+    let mut ordinals: Vec<u64> = Vec::new();
+    let rd = std::fs::read_dir(&jdir).map_err(|e| {
+        CoreError::InvalidFrame(format!("cannot read journal directory {jdir:?}: {e}"))
+    })?;
+    for entry in rd {
+        let entry =
+            entry.map_err(|e| CoreError::InvalidFrame(format!("journal dir entry error: {e}")))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("cbor") {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| CoreError::InvalidFrame("non-UTF8 journal filename".into()))?;
+            let ord: u64 = stem.parse().map_err(|_| {
+                CoreError::InvalidFrame(format!("non-numeric journal filename {stem:?}"))
+            })?;
+            ordinals.push(ord);
+        }
+    }
+    ordinals.sort_unstable();
+    if ordinals.is_empty()
+        || ordinals
+            .iter()
+            .enumerate()
+            .any(|(idx, &ord)| ord != idx as u64)
+    {
+        return Err(CoreError::InvalidFrame(
+            "non-contiguous or empty journal/<ordinal>.cbor directory".into(),
+        ));
+    }
+
+    let mut state = JournalReplayState::new(Some(genesis_anchor.clone()));
+    for ord in ordinals {
+        let frame_path = jdir.join(format!("{ord}.cbor"));
+        let raw = std::fs::read(&frame_path)
+            .map_err(|e| CoreError::InvalidFrame(format!("failed reading {frame_path:?}: {e}")))?;
+        state.apply_on_disk_frame(&raw, verifier)?;
+    }
+
+    let tip = state
+        .tip_frame_digest()
+        .ok_or_else(|| CoreError::InvalidFrame("empty store journal".into()))?
+        .clone();
+    if let Some(exp) = expected_tip {
+        if &tip != exp {
+            return Err(CoreError::InvalidFrame(
+                "store tip_frame_digest disagrees with expected_tip".into(),
+            ));
+        }
+    }
+
+    // Discover all pack files under `store_dir/packs/`, normalizing LocalPackStore `a-p` nibbles.
+    let mut disk_packs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let pdir = store_dir.join("packs");
+    if pdir.exists() {
+        let mut stack = vec![pdir];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).map_err(|e| {
+                CoreError::InvalidPack(format!("cannot read packs dir {dir:?}: {e}"))
+            })?;
+            for ent in entries {
+                let ent =
+                    ent.map_err(|e| CoreError::InvalidPack(format!("pack dir entry error: {e}")))?;
+                let path = ent.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file() {
+                    let ext = path.extension().and_then(|s| s.to_str());
+                    if matches!(ext, Some("wtpack" | "wdpack")) {
+                        let rel = path.strip_prefix(store_dir).map_err(|e| {
+                            CoreError::InvalidPack(format!("pack path prefix error: {e}"))
+                        })?;
+                        let parts: Vec<&str> = rel
+                            .components()
+                            .map(|c| c.as_os_str().to_str())
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or_else(|| {
+                                CoreError::InvalidPack("non-UTF8 pack path on disk".into())
+                            })?;
+                        let logical_key = if parts.len() == 5
+                            && parts[0] == "packs"
+                            && matches!(parts[3], "trees" | "data")
+                        {
+                            if let Ok(seg) = decode_local_nibble_segment(parts[1], parts[2]) {
+                                format!("packs/{}/{}/{}", seg.as_str(), parts[3], parts[4])
+                            } else {
+                                parts.join("/")
+                            }
+                        } else {
+                            parts.join("/")
+                        };
+                        if disk_packs.insert(logical_key.clone(), path).is_some() {
+                            return Err(CoreError::InvalidPack(format!(
+                                "duplicate logical pack key on disk: {logical_key:?}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let active_metas = state.active_pack_metas(None);
+    let active_by_key: BTreeMap<&str, &CatalogedPackMeta> = active_metas
+        .iter()
+        .map(|m| (m.physical_key.as_str(), m))
+        .collect();
+
+    let mut retired_widx_present: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
+    let mut verified_active_packs = 0usize;
+    let mut verified_unreferenced_packs = 0usize;
+
+    // Verify every active pack exists on disk and passes O(64 KiB + .widx) streaming check.
+    for meta in &active_metas {
+        let path = disk_packs.get(&meta.physical_key).ok_or_else(|| {
+            CoreError::InvalidPack(format!(
+                "missing active pack on disk: {:?}",
+                meta.physical_key
+            ))
+        })?;
+        let file = File::open(path)
+            .map_err(|e| CoreError::InvalidPack(format!("open pack {path:?} failed: {e}")))?;
+        let (footer, widx_dig, entries) = verify_pack_seek_streaming(file)?;
+        if footer.pack_kind != meta.pack_kind
+            || footer.hash_alg != meta.hash_alg
+            || footer.entry_count != meta.entry_count
+            || footer.index_offset != meta.index_offset
+            || footer.index_len != meta.index_len
+            || footer.pack_blake3_32.as_slice() != meta.pack_digest.bytes()
+            || widx_dig != meta.widx_digest
+        {
+            return Err(CoreError::InvalidPack(format!(
+                "on-disk pack {:?} disagrees with CatalogedPackMeta",
+                meta.physical_key
+            )));
+        }
+        let redacted = state.live_redacted_by_repo.get(meta.repo_id.as_str());
+        for e in &entries {
+            if redacted.is_some_and(|rs| rs.contains(&e.member_id)) {
+                return Err(CoreError::protocol(
+                    "ERR_UNPURGED_REDACTED_PACK",
+                    format!(
+                        "active pack {:?} on disk still contains redacted digest",
+                        meta.physical_key
+                    ),
+                ));
+            }
+            if footer.pack_kind == PackKind::TreePack && e.kind == MemberKind::RetiredWidx {
+                retired_widx_present
+                    .insert((meta.repo_id.as_str().to_owned(), e.member_id.clone()));
+            }
+        }
+        verified_active_packs += 1;
+    }
+
+    // Audit any unreferenced/draining packs on disk: valid structure and ZERO redacted digests.
+    for (pkey, path) in &disk_packs {
+        if active_by_key.contains_key(pkey.as_str()) {
+            continue;
+        }
+        let file = File::open(path)
+            .map_err(|e| CoreError::InvalidPack(format!("open extra pack {path:?} failed: {e}")))?;
+        let (_footer, _widx_dig, entries) = verify_pack_seek_streaming(file)?;
+        let parts: Vec<&str> = pkey.split('/').collect();
+        let repo_name = if parts.len() >= 4 { parts[1] } else { "" };
+        if let Some(redacted) = state.live_redacted_by_repo.get(repo_name) {
+            if entries.iter().any(|e| redacted.contains(&e.member_id)) {
+                return Err(CoreError::protocol(
+                    "ERR_UNPURGED_REDACTED_PACK",
+                    format!("unreferenced/retired pack {pkey:?} on disk contains redacted digest"),
+                ));
+            }
+        }
+        verified_unreferenced_packs += 1;
+    }
+
+    for rr in &state.retired_refs {
+        if !retired_widx_present.contains(&(
+            rr.repo_id.as_str().to_owned(),
+            rr.widx_digest.bytes().to_vec(),
+        )) {
+            return Err(CoreError::InvalidPack(format!(
+                "missing RetiredWidx (kind=16) entry for retired pack {:?}",
+                rr.physical_key
+            )));
+        }
+    }
+
+    let verified_retired_widx = state.retired_refs.len();
+    Ok(StoreVerificationReport {
+        journal_len: state.journal_len(),
+        tip_frame_digest: tip,
+        verified_active_packs,
+        verified_unreferenced_packs,
+        verified_retired_widx,
         state,
     })
 }

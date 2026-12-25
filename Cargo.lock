@@ -10,6 +10,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wvn-cli"
+version = "0.1.0"
+dependencies = [
+ "wvn-cas",
+ "wvn-core",
+ "wvn-kernel",
+ "wvn-sim",
+]
+
+[[package]]
 name = "wvn-core"
 version = "0.1.0"
 

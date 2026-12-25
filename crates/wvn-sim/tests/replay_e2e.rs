@@ -9,7 +9,8 @@ use std::path::Path;
 use std::process::Command;
 
 use wvn_cas::{
-    CatalogedPackMeta, MemberKind, PackKind, build_raw_pack, partition_bundle_meta_pages,
+    CatalogedPackMeta, MemberKind, PackKind, build_raw_pack, encode_local_nibble_segment,
+    partition_bundle_meta_pages,
 };
 use wvn_core::{
     BoundedSqlInt, CborValue, CoreError, Digest, FixedUlid, HashAlg, PositiveSqlInt, SegmentId,
@@ -17,7 +18,7 @@ use wvn_core::{
 };
 use wvn_kernel::{
     FrameHeader, JournalReplayState, compute_disclosed_entry_commitments, compute_entries_root,
-    compute_logged_request_hash, verify_portable_bundle_reader,
+    compute_logged_request_hash, verify_portable_bundle_reader, verify_store_directory,
 };
 use wvn_sim::{OpenSslPqcKeypair, OpenSslPqcVerifier};
 
@@ -452,6 +453,35 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
     );
     assert_eq!(replay, snap);
 
+    // Verify raw on-disk store directory under BOTH logical paths and LocalPackStore nibble layout.
+    let store_base = std::env::temp_dir().join(format!("wvn-store-e2e-{}", std::process::id()));
+    for nibble_layout in [false, true] {
+        let sdir = store_base.join(if nibble_layout { "nibble" } else { "logical" });
+        let _ = std::fs::remove_dir_all(&sdir);
+        std::fs::create_dir_all(sdir.join("journal")).unwrap();
+        for (ord, (raw, _)) in on_disk_frames.iter().enumerate() {
+            std::fs::write(sdir.join(format!("journal/{ord}.cbor")), raw).unwrap();
+        }
+        let dest_pack = if nibble_layout {
+            let (hi, lo) = encode_local_nibble_segment(&SegmentId::parse("acme").unwrap());
+            let file_name = pack_key.rsplit('/').next().unwrap();
+            sdir.join(format!("packs/{hi}/{lo}/data/{file_name}"))
+        } else {
+            sdir.join(&pack_key)
+        };
+        std::fs::create_dir_all(dest_pack.parent().unwrap()).unwrap();
+        std::fs::write(&dest_pack, &pack_bytes).unwrap();
+
+        let store_report =
+            verify_store_directory(&sdir, &genesis_anchor, Some(&tip_anchor), &verifier).unwrap();
+        assert_eq!(store_report.journal_len, 5);
+        assert_eq!(store_report.tip_frame_digest, tip_anchor);
+        assert_eq!(store_report.verified_active_packs, 1);
+        assert_eq!(store_report.verified_unreferenced_packs, 0);
+        let _ = std::fs::remove_dir_all(&sdir);
+    }
+    let _ = std::fs::remove_dir_all(&store_base);
+
     // Build and stream-verify full, acme-filtered, and payroll-filtered WVNBNDL1 bundles!
     for (filter_repo, expected_packs) in [
         (None, vec![(pack_meta.clone(), pack_bytes.clone())]),
@@ -592,16 +622,15 @@ fn rust_replays_reference_16_frame_store_and_4_bundles() {
     };
     let genesis_anchor = extract_hex("\"genesis_frame_0_digest\": ");
 
-    // 1. Replay all 16 raw on-disk frames `store/journal/0.cbor..15.cbor` atomically in Rust!
-    let mut store_state = JournalReplayState::new(Some(genesis_anchor.clone()));
-    for ord in 0..16u64 {
-        let frame_path = export_dir.join(format!("store/journal/{ord}.cbor"));
-        let raw = std::fs::read(&frame_path).unwrap();
-        store_state
-            .apply_on_disk_frame(&raw, &verifier)
-            .unwrap_or_else(|e| panic!("failed replaying raw store frame {ord}: {e}"));
-    }
-    assert_eq!(store_state.journal_len(), 16);
+    // 1. Verify the entire raw on-disk store directory (`store/journal/0..15.cbor` + `store/packs/`).
+    let store_report =
+        verify_store_directory(&export_dir.join("store"), &genesis_anchor, None, &verifier)
+            .unwrap_or_else(|e| panic!("failed verifying exported raw store: {e}"));
+    let store_state = &store_report.state;
+    assert_eq!(store_report.journal_len, 16);
+    assert_eq!(store_report.verified_active_packs, 10);
+    assert_eq!(store_report.verified_unreferenced_packs, 0);
+    assert_eq!(store_report.verified_retired_widx, 1);
     assert_eq!(store_state.cur_epoch, 2);
     assert_eq!(store_state.repos.len(), 3);
     assert_eq!(store_state.active_pack_metas(None).len(), 10);
@@ -616,7 +645,7 @@ fn rust_replays_reference_16_frame_store_and_4_bundles() {
             .status,
         1
     );
-    let tip = store_state.tip_frame_digest().unwrap().clone();
+    let tip = store_report.tip_frame_digest.clone();
 
     // 2. Stream-verify all 4 WVNBNDL1 bundles directly from disk via BufReader<File>!
     for (fname, expected_packs, expected_rrefs, expected_reds) in [
