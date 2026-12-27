@@ -2,7 +2,7 @@
 
 **An open-source, agent-native source control and delivery system in Rust—built for high-concurrency coding-agent swarms and designed to remain offline-verifiable for decades.**
 
-> **Status** — Stage 2 is in progress. The Rust CLI verifies stores and exports and verifies signed portable bundles. The local `wvnd` writer manages pack uploads, orphan cleanup and administrator-approved takeover after long outages. [M1.1 qualification](qualification/M1.1-RESULTS.md) passed interoperability and recovery checks on macOS and Linux. Live write integration remains on hold after Linux repeats exceeded the append latency budget. See the [qualification guide](qualification/README.md) for reproduction steps and limits. The [formal record](formal/RESULTS.txt) lists all 21 Ring 0 specification groups as closed and all 21 Ring 0 implementation groups as open.
+> **Status** — Stage 2 is in progress. The Rust CLI verifies stores and signed portable bundles. The local `wvnd` writer manages uploads, orphan cleanup and administrator-approved takeover. [M1.1 qualification](qualification/M1.1-RESULTS.md) passed interoperability and recovery checks on macOS and Linux. You can now [export landed history to a cloneable Git bundle](docs/m2-integration.md#read-only-git-export). Live writes and shared cache delivery remain on hold after a [loaded Linux run](qualification/STORAGE-RESULTS.md) exceeded the append latency budget. The [formal record](formal/RESULTS.txt) lists all 21 Ring 0 specification groups as closed and all 21 Ring 0 implementation groups as open.
 
 ---
 

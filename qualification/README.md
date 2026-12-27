@@ -4,7 +4,7 @@ Use the [M1 row of the roadmap](../docs/architecture-rfc.md#113-phased-implement
 
 ## M1.1 stabilization
 
-**Live write integration is on hold.** In the [M1.1 run](M1.1-RESULTS.md), both offline readers, the replay controls and all measured takeovers passed. Repeated Linux runs exceeded the proposed 250 ms append p95 budget. Start with the [read-only Git projection](../docs/m2-integration.md) while investigating durable write latency. CI runs the larger workload on stable Rust on Linux and macOS and records a qualification log for each platform.
+**Live write integration is on hold.** In the [M1.1 run](M1.1-RESULTS.md), both offline readers, the replay controls and all measured takeovers passed. Repeated Linux runs exceeded the proposed 250 ms append p95 budget. CI checks the larger workload and [read-only Git export](../docs/m2-integration.md#read-only-git-export) on stable Rust on Linux and macOS and records a qualification log for each platform.
 
 | Implementation group | Checks exercised | Remaining limits |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ The initial publication and each measured takeover must finish in under two seco
 
 ### Measuring durable writes
 
-The [paired storage workload](storage.py) uses the same signed sample and release binaries as the recovery checks below. Run it on the target filesystem by setting `TMPDIR` to a directory there. A manual CI run also saves per-request timings in `storage.jsonl`.
+The [paired storage results](STORAGE-RESULTS.md) include per-request measurements from macOS, a Linux container layer and a Linux volume. The [workload](storage.py) uses the same signed sample and release binaries as the recovery checks below. Run it on the target filesystem by setting `TMPDIR` to a directory there. A manual CI run also saves per-request timings in `storage.jsonl`.
 
 ```sh
 python3 -B qualification/storage.py --sample "$work/reference" \
@@ -42,9 +42,9 @@ The JSONL file contains one record per batch and one sample per request. `total_
 
 ## Reproduce the checks
 
-Run from the repository root on macOS or Linux using stable Rust. The six root crates build offline. The local writer and Bolero each have a separate lockfile. Their first build requires the locked dependencies in the Cargo cache or access to the registry.
+Run from the repository root on macOS or Linux using stable Rust. The six root crates build offline. The local writer, Git exporter and Bolero each have a separate lockfile. Their first build requires the locked dependencies in the Cargo cache or access to the registry.
 
-Install a C compiler, pkg-config, zstd, OpenSSL with ML-DSA-87 and SLH-DSA-SHAKE-256s support, the matching OpenSSL development libraries, Lean 4.22.0, Java and TLC 1.7.4. See the [formal setup](../formal/README.md) for tool paths and pins. Set `OPENSSL_DIR` to the OpenSSL prefix if Cargo cannot locate the matching library. Put the same OpenSSL installation first on `PATH`.
+Install a C compiler, pkg-config, zstd, Git with SHA-256 support, OpenSSL with ML-DSA-87 and SLH-DSA-SHAKE-256s support, the matching OpenSSL development libraries, Lean 4.22.0, Java and TLC 1.7.4. See the [formal setup](../formal/README.md) for tool paths and pins. Set `OPENSSL_DIR` to the OpenSSL prefix if Cargo cannot locate the matching library. Put the same OpenSSL installation first on `PATH`.
 
 The pinned Unicode generator needs Unicode 17. The policy fixtures exercise TOML 1.0 parsing. Keep their interpreters separate. This example uses `uv` and creates a private directory for all generated samples and the native executable.
 
@@ -91,9 +91,12 @@ python3 -B docs/vectors/verify_ring0_vectors.py --export-sample "$work/reference
 python3 -B qualification/interop.py --sample "$work/reference"
 python3 -B qualification/failover.py --sample "$work/reference" --runs 10 \
   --history-length 1024 --extra-packs 192 --append-count 64
+cargo test --locked --release --manifest-path crates/wvn-git/Cargo.toml
+cargo build --locked --release --manifest-path crates/wvn-git/Cargo.toml
+python3 -B qualification/git_projection.py --sample "$work/reference"
 ```
 
-If you set `CARGO_TARGET_DIR`, pass the resulting binary paths to the standalone scripts. Both scripts accept `--wvn` and the recovery script also accepts `--wvnd`. Omitting `--sample` generates a new fixture. The sample uses deterministic public test identities. Keep those keys out of real stores.
+If you set `CARGO_TARGET_DIR`, pass the resulting binary paths to the standalone scripts. Interoperability, recovery and storage accept `--wvn`. Recovery and storage also accept `--wvnd`. The Git checks use `--wvn-git`. Both Git and storage require `--sample`. The sample uses deterministic public test identities. Keep those keys out of real stores.
 
 ## What the checks establish
 

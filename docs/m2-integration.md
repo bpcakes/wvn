@@ -1,6 +1,6 @@
 # M2 integration draft
 
-The first [M2 milestone](architecture-rfc.md#113-phased-implementation-roadmap) implementation is a read-only Git projection of a fixed, verified repository. Live writes and shared cache delivery remain on hold pending [repeatable storage results](../qualification/README.md#measuring-durable-writes). The [formal register](../formal/COVERAGE.md#L72) tracks the open specification work.
+The first [M2 milestone](architecture-rfc.md#113-phased-implementation-roadmap) implementation is a read-only Git projection of a fixed, verified repository. Live writes and shared cache delivery remain on hold after the [paired storage trials](../qualification/STORAGE-RESULTS.md). The [formal register](../formal/COVERAGE.md#L72) tracks the open specification work.
 
 ## Read-only Git export
 
