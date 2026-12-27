@@ -1,16 +1,15 @@
 //! RFC 8878 single-frame `zstd` decompression adapter (`SystemZstdCodec`) backed by the system
 //! `zstd` binary (zero external Rust crate dependencies, `#![forbid(unsafe_code)]`).
 
-use std::fs;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use wvn_cas::{ZstdCodec, verify_rfc8878_single_frame_exact};
 use wvn_core::error::{CoreError, Result};
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+use crate::spool::SpoolDirGuard;
 
 /// System `zstd` CLI adapter implementing [`wvn_cas::ZstdCodec`] with strict RFC 8878 single-frame
 /// header and block-boundary verification before invoking `zstd -d`.
@@ -61,14 +60,6 @@ impl SystemZstdCodec {
     }
 }
 
-struct TempDictGuard(PathBuf);
-
-impl Drop for TempDictGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 impl ZstdCodec for SystemZstdCodec {
     fn decompress(
         &self,
@@ -83,13 +74,13 @@ impl ZstdCodec for SystemZstdCodec {
         cmd.arg("-d").arg("--stdout");
 
         let _dict_guard = if let Some(dict_bytes) = raw_dict {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir()
-                .join(format!("wvn-zstd-dict-{}-{seq}.bin", std::process::id()));
-            fs::write(&p, dict_bytes)
+            let dir = SpoolDirGuard::create()?;
+            let p = dir.0.join("dictionary");
+            File::create_new(&p)
+                .and_then(|mut file| file.write_all(dict_bytes))
                 .map_err(|e| CoreError::InvalidPack(format!("write temp zstd dict failed: {e}")))?;
             cmd.arg("-D").arg(&p);
-            Some(TempDictGuard(p))
+            Some(dir)
         } else {
             None
         };

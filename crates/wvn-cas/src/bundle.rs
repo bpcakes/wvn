@@ -531,22 +531,47 @@ pub fn partition_bundle_meta_pages(
     retired_refs: &[CborValue],
     hash_alg: HashAlg,
 ) -> Result<Vec<(Vec<u8>, Digest)>> {
+    let mut pages = Vec::new();
+    visit_bundle_meta_pages(
+        packs.iter().cloned(),
+        redacted.iter().cloned(),
+        retired_refs.iter().cloned(),
+        hash_alg,
+        |bytes, digest| {
+            pages.push((bytes, digest));
+            Ok(())
+        },
+    )?;
+    Ok(pages)
+}
+
+/// Stream one canonical inventory page at a time. Iterators must be repeatable
+/// and in physical-key order for packs or journal order for the two logs.
+pub fn visit_bundle_meta_pages(
+    mut packs: impl Iterator<Item = CborValue> + Clone,
+    mut redacted: impl Iterator<Item = CborValue> + Clone,
+    mut retired: impl Iterator<Item = CborValue> + Clone,
+    hash_alg: HashAlg,
+    mut visit: impl FnMut(Vec<u8>, Digest) -> Result<()>,
+) -> Result<()> {
     let mut plan = MetaPlan::default();
-    for (column, rows) in [packs, redacted, retired_refs].into_iter().enumerate() {
-        for row in rows {
-            plan.push(column, encode(row)?.len())?;
-        }
+    for row in packs.clone() {
+        plan.push(0, encode(&row)?.len())?;
     }
-    let mut pages = Vec::with_capacity(plan.pages.len());
-    let (mut pi, mut ri, mut ti) = (0, 0, 0);
+    for row in redacted.clone() {
+        plan.push(1, encode(&row)?.len())?;
+    }
+    for row in retired.clone() {
+        plan.push(2, encode(&row)?.len())?;
+    }
     for (index, page) in plan.pages.into_iter().enumerate() {
         let [p, r, t] = page.rows;
         let bytes = encode(&CborValue::Array(vec![
             CborValue::Uint(1),
             CborValue::Uint(index as u64),
-            CborValue::Array(packs[pi..pi + p].to_vec()),
-            CborValue::Array(redacted[ri..ri + r].to_vec()),
-            CborValue::Array(retired_refs[ti..ti + t].to_vec()),
+            CborValue::Array(packs.by_ref().take(p).collect()),
+            CborValue::Array(redacted.by_ref().take(r).collect()),
+            CborValue::Array(retired.by_ref().take(t).collect()),
         ]))?;
         if bytes.len() != page.bytes || bytes.len() > MAX_BUNDLE_META_PAGE_BYTES {
             return Err(capacity_error(
@@ -554,12 +579,9 @@ pub fn partition_bundle_meta_pages(
             ));
         }
         let digest = domain_digest(hash_alg, domains::BUNDLE_PAGE, &bytes);
-        pages.push((bytes, digest));
-        pi += p;
-        ri += r;
-        ti += t;
+        visit(bytes, digest)?;
     }
-    Ok(pages)
+    Ok(())
 }
 
 /// Compare the observed pages to the same greedy plan used by the exporter.
@@ -1120,6 +1142,44 @@ fn read_u64_be_from<R: Read>(reader: &mut R) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_inventory_preserves_row_order_and_digests_across_pages() {
+        let rows = MAX_BUNDLE_META_PAGE_ROWS;
+        let packs = (0..rows + 1).map(|i| CborValue::Uint(i as u64));
+        let mut pages = Vec::new();
+        visit_bundle_meta_pages(
+            packs,
+            std::iter::once(CborValue::Uint(9)),
+            std::iter::empty(),
+            HashAlg::Sha384,
+            |bytes, digest| {
+                assert_eq!(
+                    digest,
+                    domain_digest(HashAlg::Sha384, domains::BUNDLE_PAGE, &bytes)
+                );
+                let page = decode(&bytes)?;
+                let columns = page.as_array()?;
+                let pack_col = columns[2].as_array()?;
+                pages.push((
+                    columns[1].as_u64()?,
+                    pack_col.len(),
+                    pack_col[0].as_u64()?,
+                    pack_col.last().unwrap().as_u64()?,
+                    columns[3].as_array()?.len(),
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pages,
+            [
+                (0, rows, 0, rows as u64 - 1, 1),
+                (1, 1, rows as u64, rows as u64, 0)
+            ]
+        );
+    }
 
     #[test]
     fn greedy_schedule_includes_header_growth_and_fills_later_columns() {

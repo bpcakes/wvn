@@ -251,6 +251,23 @@ impl<'a> HistoricalPackStore<'a> {
         self.packs.len()
     }
 
+    /// A signed redaction also reaches copies retired by an earlier rewrite.
+    /// Only upload-authenticated archived indexes may nominate these objects.
+    pub(crate) fn erased_retirements(&self) -> impl Iterator<Item = &String> {
+        self.retired_stamps.iter().filter_map(|(key, stamp)| {
+            let erased = self.live_redacted.get(&stamp.repo_id)?;
+            stamp
+                .members
+                .iter()
+                .any(|(id, _)| erased.contains(id))
+                .then_some(key)
+        })
+    }
+
+    pub(crate) fn erased_ids(&self, repo: &str) -> Option<&BTreeSet<Vec<u8>>> {
+        self.live_redacted.get(repo)
+    }
+
     /// Number of `RetiredWidx` (`kind = 16`) retired pack stamps verified.
     #[must_use]
     pub fn verified_retired_count(&self) -> usize {
@@ -454,5 +471,46 @@ impl MemberStore for HistoricalPackStore<'_> {
             "missing physical pack {:?} at ordinal {ordinal}",
             meta.physical_key
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_purge_is_bound_to_both_repository_and_erased_member() -> Result<()> {
+        let mut store = HistoricalPackStore::build_and_verify(
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            BTreeMap::from([(("a".to_owned(), vec![1; 32]), 12)]),
+            BTreeMap::from([("a".to_owned(), BTreeSet::from([vec![1; 32]]))]),
+            None,
+        )?;
+        let stamp = |repo: &str, byte| RetiredStamp {
+            retire_ordinal: 3,
+            repo_id: repo.into(),
+            pack_kind: PackKind::DataPack,
+            hash_alg: HashAlg::Blake3_256,
+            widx_digest: Digest::new(HashAlg::Blake3_256, vec![0; 32]).unwrap(),
+            index_offset: 0,
+            index_len: 0,
+            members: BTreeSet::from([(vec![byte; 32], MemberKind::WholeBlob)]),
+        };
+        store.retired_stamps = BTreeMap::from([
+            ("earlier".to_owned(), stamp("a", 1)),
+            ("same_digest_in_sibling".to_owned(), stamp("b", 1)),
+            ("unrelated".to_owned(), stamp("a", 2)),
+        ]);
+        assert_eq!(
+            store
+                .erased_retirements()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["earlier"]
+        );
+        Ok(())
     }
 }

@@ -403,6 +403,61 @@ fn wvn_cli_verifies_real_store_and_bundle_and_fails_closed_on_tamper() {
     assert!(stdout_store.contains("\"journal_len\":3"));
     assert!(stdout_store.contains("\"verified_active_packs\":2"));
 
+    // Exercise the standalone producer and the two-word verifier with pinned
+    // anchors. A failed retry must leave the complete original artifact intact.
+    let output_path = tmp.join("acme.wvnbndl");
+    let mut export = Command::new(wvn_bin);
+    export
+        .args(["bundle", "export"])
+        .arg(&store_dir)
+        .arg("--output")
+        .arg(&output_path)
+        .arg("--signing-key")
+        .arg(alice.work_dir().join("sk.pem"))
+        .args([
+            "--repo",
+            "acme",
+            "--trust-genesis",
+            &genesis_hex,
+            "--expect-tip",
+            &tip_hex,
+            "--json",
+        ]);
+    let exported = export.output().unwrap();
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let verified = Command::new(wvn_bin)
+        .args(["bundle", "verify"])
+        .arg(&output_path)
+        .args([
+            "--trust-genesis",
+            &genesis_hex,
+            "--expect-tip",
+            &tip_hex,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(verified.stdout, exported.stdout);
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("\"filter_repo\":\"acme\""));
+    let original = std::fs::read(&output_path).unwrap();
+    assert!(!export.output().unwrap().status.success());
+    assert_eq!(std::fs::read(&output_path).unwrap(), original);
+    let extra_scope = Command::new(wvn_bin)
+        .args(["bundle", "verify"])
+        .arg(&output_path)
+        .args(["--trust-genesis", &genesis_hex, "--repo", "payroll"])
+        .output()
+        .unwrap();
+    assert!(!extra_scope.status.success());
     // 2. Build a WVNBNDL1 bundle and verify via CLI verify-bundle.
     let pack_cbors: Vec<CborValue> = sorted_packs.iter().map(|(m, _)| m.to_cbor()).collect();
     let pages = partition_bundle_meta_pages(&pack_cbors, &[], &[], B3).unwrap();

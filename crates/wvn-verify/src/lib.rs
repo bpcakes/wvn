@@ -8,10 +8,13 @@
 
 pub mod bundle;
 pub mod compression;
+pub mod export;
 pub mod historical_members;
+mod spool;
 pub mod store;
 
 pub use bundle::{BundleVerificationReport, verify_portable_bundle_reader};
 pub use compression::SystemZstdCodec;
+pub use export::BundleExport;
 pub use historical_members::HistoricalPackStore;
 pub use store::{StoreVerificationReport, verify_store_directory};

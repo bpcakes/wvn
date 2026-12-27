@@ -303,6 +303,65 @@ impl JournalReplayState {
             .collect()
     }
 
+    /// Construct a proposed successor header using the original Merkle slots,
+    /// including seeds introduced by CreateRepository in this batch. The caller
+    /// must still sign and replay the whole candidate before publication.
+    pub fn propose_header(
+        &self,
+        node: wvn_core::SegmentId,
+        clock: BoundedSqlInt,
+        entries: &[CborValue],
+    ) -> Result<FrameHeader> {
+        use crate::frame::{compute_disclosed_entry_commitments, compute_entries_root};
+        use wvn_core::bounds::MAX_LOG_FRAME_ENTRIES;
+        if !(1..=MAX_LOG_FRAME_ENTRIES).contains(&entries.len()) {
+            return Err(CoreError::InvalidFrame(
+                "invalid proposed entry count".into(),
+            ));
+        }
+        let tip = self.tip_frame_digest().ok_or_else(|| {
+            CoreError::InvalidFrame("proposal requires a verified genesis".into())
+        })?;
+        let epoch = PositiveSqlInt::new(self.cur_epoch)?;
+        let claim = parse_log_entry_envelope(&entries[0])?.1 == 1;
+        if claim {
+            if entries.len() != 1 {
+                return Err(CoreError::InvalidFrame(
+                    "ClaimWriterEpoch must be a singleton".into(),
+                ));
+            }
+        } else if self.epoch_owner.get(&self.cur_epoch).map(String::as_str) != Some(node.as_str()) {
+            return Err(CoreError::protocol(
+                "ERR_WRITER_FENCED",
+                "not the active epoch owner",
+            ));
+        }
+        let mut seeds = BTreeMap::new();
+        collect_frame_seeds(entries, &mut seeds, |repo| {
+            self.repo_seeds.get(repo).copied()
+        })?;
+        let ordinal = self.journal_len();
+        let alg = tip.alg();
+        let leaves = entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                compute_disclosed_entry_commitments(alg, ordinal, i as u16, entry, &seeds)
+                    .map(|p| p.2)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let header = FrameHeader {
+            ordinal: BoundedSqlInt::new(ordinal)?,
+            prev_frame_digest: Some(tip.clone()),
+            writer_epoch: if claim { epoch.checked_succ()? } else { epoch },
+            writer_node_id: node,
+            journal_clock_ms: clock,
+            entry_count: entries.len() as u16,
+            entries_root: compute_entries_root(alg, &leaves)?,
+        };
+        header.validate()?;
+        Ok(header)
+    }
     /// Apply one raw on-disk `SignedJournalFrame` (`journal/<ordinal>.cbor`) atomically (Pass 1 structural fold).
     pub fn apply_on_disk_frame(
         &mut self,

@@ -7,7 +7,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use wvn_core::crypto::{
-    Digest, HashAlg, PqcVerifier, SigAlg, Signature, VerifyingKey, blake3_xof, hex_encode,
+    Digest, HashAlg, PqcSigner, PqcVerifier, SigAlg, Signature, VerifyingKey, blake3_xof,
+    hex_encode,
 };
 use wvn_core::error::{CoreError, Result};
 
@@ -47,18 +48,36 @@ fn seed_len(alg: SigAlg) -> usize {
 }
 
 fn fresh_temp_dir(prefix: &str) -> Result<PathBuf> {
-    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("wvn_sim_{prefix}_{pid}_{id}"));
-    fs::create_dir_all(&dir)
-        .map_err(|e| CoreError::InvalidSignature(format!("failed creating temp dir: {e}")))?;
-    Ok(dir)
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    loop {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wvn_sim_{prefix}_{pid}_{id}"));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            // A crashed process may have used this PID. Never reuse its files.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CoreError::InvalidSignature(format!(
+                    "failed creating temp dir: {e}"
+                )));
+            }
+        }
+    }
 }
 
 /// Locate an OpenSSL binary supporting FIPS 204/205 PQC (`openssl` or `/opt/homebrew/bin/openssl`).
 #[must_use]
 pub fn find_openssl_bin() -> Option<String> {
-    for candidate in ["/opt/homebrew/bin/openssl", "openssl"] {
+    let explicit = std::env::var("OPENSSL").ok();
+    let candidates: &[&str] = if let Some(ref bin) = explicit {
+        &[bin.as_str()]
+    } else {
+        &["/opt/homebrew/bin/openssl", "openssl"]
+    };
+    for &candidate in candidates {
         let Ok(out) = Command::new(candidate).arg("version").output() else {
             continue;
         };
@@ -101,6 +120,12 @@ impl OpenSslPqcVerifier {
     }
 }
 
+/// DER SubjectPublicKeyInfo for use by either OpenSSL adapter.
+#[must_use]
+pub fn public_key_der(vk: &VerifyingKey) -> Vec<u8> {
+    [spki_header(vk.alg()), vk.pk_bytes()].concat()
+}
+
 impl PqcVerifier for OpenSslPqcVerifier {
     fn verify(
         &self,
@@ -119,9 +144,7 @@ impl PqcVerifier for OpenSslPqcVerifier {
         let msg_p = dir.join("msg.bin");
         let sig_p = dir.join("sig.bin");
 
-        let mut der = Vec::with_capacity(spki_header(vk.alg()).len() + vk.pk_bytes().len());
-        der.extend_from_slice(spki_header(vk.alg()));
-        der.extend_from_slice(vk.pk_bytes());
+        let der = public_key_der(vk);
 
         let mut message = Vec::with_capacity(domain.len() + payload.len());
         message.extend_from_slice(domain);
@@ -162,6 +185,73 @@ impl PqcVerifier for OpenSslPqcVerifier {
             )));
         }
         Ok(())
+    }
+}
+
+/// File-backed OpenSSL signing handle. Only public SPKI bytes and signatures
+/// are read by Rust. Generate test keys separately from production credentials.
+#[derive(Debug)]
+pub struct OpenSslFileSigner {
+    bin: String,
+    path: PathBuf,
+    vk: VerifyingKey,
+}
+
+impl OpenSslFileSigner {
+    pub fn open(provider: &OpenSslPqcVerifier, path: &Path) -> Result<Self> {
+        let output = Command::new(provider.bin())
+            .args(["pkey", "-in"])
+            .arg(path)
+            .args(["-pubout", "-outform", "DER"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| CoreError::InvalidSignature(format!("OpenSSL pkey failed: {e}")))?;
+        if !output.status.success() {
+            return Err(CoreError::InvalidSignature(
+                "cannot open signing key with OpenSSL".into(),
+            ));
+        }
+        for alg in [SigAlg::MlDsa87, SigAlg::SlhDsaShake256s] {
+            if let Some(pk) = output.stdout.strip_prefix(spki_header(alg)) {
+                return Ok(Self {
+                    bin: provider.bin().to_owned(),
+                    path: path.to_owned(),
+                    vk: VerifyingKey::new(alg, pk.to_vec())?,
+                });
+            }
+        }
+        Err(CoreError::InvalidSignature(
+            "expected an ML-DSA-87 or SLH-DSA-SHAKE-256s signing key".into(),
+        ))
+    }
+}
+
+impl PqcSigner for OpenSslFileSigner {
+    fn verifying_key(&self) -> &VerifyingKey {
+        &self.vk
+    }
+
+    fn sign(&self, domain: &[u8], payload: &[u8]) -> Result<Signature> {
+        let dir = fresh_temp_dir("sign")?;
+        let input = dir.join("message");
+        let result = fs::write(&input, [domain, payload].concat()).and_then(|()| {
+            Command::new(&self.bin)
+                .args(["pkeyutl", "-sign", "-inkey"])
+                .arg(&self.path)
+                .args(["-rawin", "-in"])
+                .arg(&input)
+                .stdin(std::process::Stdio::null())
+                .output()
+        });
+        let _ = fs::remove_dir_all(dir);
+        let out = result
+            .map_err(|e| CoreError::InvalidSignature(format!("OpenSSL signing failed: {e}")))?;
+        if !out.status.success() {
+            return Err(CoreError::InvalidSignature(
+                "OpenSSL refused signing request".into(),
+            ));
+        }
+        Signature::new(self.vk.alg(), out.stdout)
     }
 }
 
@@ -301,5 +391,14 @@ impl OpenSslPqcKeypair {
 impl Drop for OpenSslPqcKeypair {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.work_dir);
+    }
+}
+
+impl PqcSigner for OpenSslPqcKeypair {
+    fn verifying_key(&self) -> &VerifyingKey {
+        self.verifying_key()
+    }
+    fn sign(&self, domain: &[u8], payload: &[u8]) -> Result<Signature> {
+        self.sign(domain, payload)
     }
 }

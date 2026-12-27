@@ -374,6 +374,13 @@ pub trait PqcVerifier {
     ) -> Result<()>;
 }
 
+/// A signing provider for protocol messages. The private key stays with
+/// the provider. Callers supply the protocol domain and the canonical body.
+pub trait PqcSigner {
+    fn verifying_key(&self) -> &VerifyingKey;
+    fn sign(&self, domain: &[u8], payload: &[u8]) -> Result<Signature>;
+}
+
 // ============================================================================
 // Pure-Rust Safe Hex Helpers
 // ============================================================================

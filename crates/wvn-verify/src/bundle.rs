@@ -2,10 +2,9 @@
 //! `PS-CORE-05`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use wvn_cas::{
     BundleStreamReader, SignedPortableBundleManifest, ZstdCodec, verify_bundle_meta_page_schedule,
@@ -16,9 +15,7 @@ use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::SegmentId;
 use wvn_kernel::{JournalReplayState, scan_bundle_frame_repo_seeds};
 
-use crate::historical_members::HistoricalPackStore;
-
-static BUNDLE_SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
+use crate::{historical_members::HistoricalPackStore, spool::SpoolDirGuard};
 
 /// Summary returned by [`verify_portable_bundle_reader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,26 +27,6 @@ pub struct BundleVerificationReport {
     pub verified_packs: usize,
     pub verified_retired_widx: usize,
     pub state: JournalReplayState,
-}
-
-struct SpoolDirGuard(PathBuf);
-
-impl SpoolDirGuard {
-    fn create() -> Result<Self> {
-        let seq = BUNDLE_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("wvn-bundle-verify-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|e| {
-            CoreError::InvalidBundle(format!("create bundle spool dir failed: {e}"))
-        })?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for SpoolDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 /// Stream and cryptographically verify an entire `WVNBNDL1` `PortableBundle` from any
