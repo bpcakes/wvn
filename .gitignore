@@ -1,5 +1,7 @@
 # Rust & Cargo build outputs
 /target/
+/qualification/target/
+/crates/wvn-server/target/
 
 # Python bytecode
 __pycache__/

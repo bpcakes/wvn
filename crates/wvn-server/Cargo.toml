@@ -1,0 +1,32 @@
+# Keep SQLite, platform I/O and compression out of the offline Ring 0 workspace.
+[workspace]
+resolver = "3"
+
+[package]
+name = "wvn-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0 OR MIT"
+publish = false
+description = "Local single-log wvnd and disposable SQLite view"
+
+[[bin]]
+name = "wvnd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+nix = { version = "0.30", features = ["time", "fs"] }
+openssl = "0.10.83"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+tempfile = "3"
+zstd = "0.13"
+wvn-cas = { path = "../wvn-cas" }
+wvn-core = { path = "../wvn-core" }
+wvn-kernel = { path = "../wvn-kernel" }
+wvn-sim = { path = "../wvn-sim" }
+wvn-verify = { path = "../wvn-verify" }
+
+[lints.rust]
+unsafe_code = "forbid"
