@@ -27,7 +27,7 @@ To let the core stay small and permanent for 20–30 years while execution and d
 
 ## How `wvn` Is Being Made
 
-The [M2 integration draft](docs/m2-integration.md) covers Git projection, push retries, reader lifetimes, Slot handoff and cache isolation.
+The [read-only Git exporter](docs/m2-integration.md#read-only-git-export) projects landed history from a fixed, verified store into a cloneable Git bundle. The [M2 integration draft](docs/m2-integration.md) also covers push retries, reader lifetimes, Slot handoff and cache isolation.
 
 `wvn` is being built **specification-first and verification-driven**, using formal methods and adversarial review before writing product code:
 
@@ -67,6 +67,7 @@ crates/
   wvn-sim/                       # OpenSSL PQC test adapter, Lean oracle client, conformance & adversarial test suites
   wvn-cli/                       # Offline wvn verify-store, bundle export and bundle verify
   wvn-server/                    # Local wvnd, conditional append, read fencing and SQLite checkpoints
+  wvn-git/                       # Offline Ring 1 Git export for stock SHA-1 and SHA-256 clones
 qualification/                   # Bolero parity, Python/Rust interoperability and writer recovery
 ```
 

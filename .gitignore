@@ -2,6 +2,7 @@
 /target/
 /qualification/target/
 /crates/wvn-server/target/
+/crates/wvn-git/target/
 
 # Python bytecode
 __pycache__/

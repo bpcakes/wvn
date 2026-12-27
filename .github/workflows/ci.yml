@@ -46,7 +46,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev openssl zstd
+          apt-get install -y --no-install-recommends build-essential git pkg-config libssl-dev openssl zstd
           echo "OPENSSL=$(command -v openssl)" >> "$GITHUB_ENV"
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -71,6 +71,7 @@ jobs:
             echo "$GITHUB_SHA"
             uname -a
             rustc -Vv
+            git --version
             python3 --version
             openssl version
             zstd --version
@@ -102,6 +103,16 @@ jobs:
         run: |
           python3 -B qualification/storage.py --sample "$RUNNER_TEMP/wvn-sample" \
             --output "$RUNNER_TEMP/storage.jsonl" | tee -a "$RUNNER_TEMP/qualification.log"
+      - name: Check both read-only Git formats with stock clones
+        if: "!cancelled() && steps.sample.outcome == 'success'"
+        run: |
+          manifest=crates/wvn-git/Cargo.toml
+          cargo fmt --manifest-path "$manifest" --all -- --check
+          cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo test --locked --release --manifest-path "$manifest"
+          cargo build --locked --release --manifest-path "$manifest"
+          python3 -B qualification/git_projection.py --sample "$RUNNER_TEMP/wvn-sample" \
+            | tee -a "$RUNNER_TEMP/qualification.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

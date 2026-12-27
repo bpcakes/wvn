@@ -1,6 +1,32 @@
 # M2 integration draft
 
-Start with a read-only Git projection of a fixed, verified repository. Connect live writes and shared cache delivery after the [M1.1 qualification matrix](../qualification/README.md#m11-stabilization) has results for the same revision. These are proposed integration decisions for the [M2 roadmap](architecture-rfc.md#113-phased-implementation-roadmap). The [formal register](../formal/COVERAGE.md#L72) tracks the open specification work.
+The first [M2 milestone](architecture-rfc.md#113-phased-implementation-roadmap) implementation is a read-only Git projection of a fixed, verified repository. Live writes and shared cache delivery remain on hold pending [repeatable storage results](../qualification/README.md#measuring-durable-writes). The [formal register](../formal/COVERAGE.md#L72) tracks the open specification work.
+
+## Read-only Git export
+
+Use an immutable local copy of the complete store. Obtain both witnesses independently. The [exporter](../crates/wvn-git/src/main.rs) requires the same OpenSSL and zstd tools as offline verification, plus Git with support for the selected object format.
+
+```sh
+cargo build --locked --release --manifest-path crates/wvn-git/Cargo.toml
+crates/wvn-git/target/release/wvn-git export "$STORE" --repo acme \
+  --trust-genesis "$GENESIS" --expect-tip "$TIP" \
+  --object-format sha1 --output acme.bundle
+git bundle list-heads acme.bundle
+git clone acme.bundle acme
+```
+
+Use `--object-format sha256` for a SHA-256 repository. SHA-1 is the default. Choose a new output path outside the store on a filesystem that supports hard links. The exporter completes both verification passes, builds a private bare repository, runs strict Git object checks and verifies the bundle before publishing it. The source must stay fixed throughout the export. A Git bundle contains ordinary Git objects. Keep the original witnesses and signed store for auditing. Treat exported files as independent copies that a later source redaction cannot revoke.
+
+The [projection](../crates/wvn-git/src/projection.rs) exposes only landed branch tips and reachable landed history in the selected repository. `HEAD` follows the primary branch when it has landed, otherwise the first landed branch in UTF-8 byte order. The landed base is the first parent. Other landed parents retain their original order with duplicates removed. Pending versions stay private. Each synthetic commit uses `wvn <wvn@localhost>`, the revision time rounded down to whole seconds in UTC and a message containing the revision digest.
+
+Projection preserves directory entries, file bytes and executable bits, symlink targets and format-matching gitlinks. It rejects missing or redacted file content, unresolved conflicts, unlanded bases, more than 64 projected parents, blobs above 50 MiB and repositories with no landed branch. This exporter provides a fixed snapshot for local clone. Smart HTTP, push, LFS and byte-exact reconstruction of imported Git commits remain open.
+
+Run the [stock Git checks](../qualification/git_projection.py) with the signed sample from the [qualification guide](../qualification/README.md#reproduce-the-checks).
+
+```sh
+cargo test --locked --release --manifest-path crates/wvn-git/Cargo.toml
+python3 -B qualification/git_projection.py --sample "$work/reference"
+```
 
 ## Git projection and push
 

@@ -193,7 +193,21 @@ pub fn verify_store_directory(
     verifier: &dyn PqcVerifier,
     codec: Option<&dyn ZstdCodec>,
 ) -> Result<StoreVerificationReport> {
-    let (report, _, _) = verify_directory(
+    verify_store_with_members(store_dir, genesis_anchor, expected_tip, verifier, codec)
+        .map(|(report, _)| report)
+}
+
+/// Run the same strict verification as [`verify_store_directory`], retaining
+/// the checked pack index for offline readers. Keep the source immutable for
+/// the duration of the read. Members are checked again on lazy resolution.
+pub fn verify_store_with_members<'a>(
+    store_dir: &Path,
+    genesis_anchor: &Digest,
+    expected_tip: Option<&Digest>,
+    verifier: &dyn PqcVerifier,
+    codec: Option<&'a dyn ZstdCodec>,
+) -> Result<(StoreVerificationReport, HistoricalPackStore<'a>)> {
+    let (report, _, members) = verify_directory(
         store_dir,
         genesis_anchor,
         expected_tip,
@@ -201,7 +215,7 @@ pub fn verify_store_directory(
         codec,
         false,
     )?;
-    Ok(report)
+    Ok((report, members))
 }
 
 /// Recover a writer's disposable view after an interrupted purge. Complete
