@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{Flock, FlockArg};
@@ -102,6 +102,18 @@ pub struct Cut {
     pub epoch: u64,
     pub clock_ms: u64,
     pub restored_len: u64,
+}
+
+/// Non-overlapping wall durations for a successful append. These never enter
+/// the signed frame, logical clock or replay state.
+#[derive(Debug, Clone, Copy)]
+pub struct AppendTimings {
+    /// Conditional frame publication, including file and directory sync.
+    pub journal: Duration,
+    /// Open the transaction, check the cursor and project the changes.
+    pub sqlite_apply: Duration,
+    /// SQLite COMMIT, including the synchronous WAL acknowledgement.
+    pub sqlite_commit: Duration,
 }
 
 /// Maximum time for one cooperative local read, including the tip probe.
@@ -504,6 +516,7 @@ impl<'a> Writer<'a> {
         }
         let (entry, publication) = self.checkpoint_entry(clock, votes)?;
         self.offer(vec![entry], clock, publication)
+            .map(|(cut, _)| cut)
     }
 
     fn checkpoint_entry(&self, clock: BoundedSqlInt, votes: Vec<V>) -> Result<(V, Publication)> {
@@ -528,6 +541,11 @@ impl<'a> Writer<'a> {
     /// Accept canonical entries from the trusted local sequencer only. All
     /// actor, role, clock, pack and pre-frame checks still run in the kernel.
     pub fn append(&mut self, entries: Vec<V>) -> Result<Cut> {
+        self.append_timed(entries).map(|(cut, _)| cut)
+    }
+
+    /// Return timings only for this request, after all acknowledgement checks.
+    pub fn append_timed(&mut self, entries: Vec<V>) -> Result<(Cut, AppendTimings)> {
         let mut erasing = false;
         for entry in &entries {
             let (_, tag, _) = parse_log_entry_envelope(entry)?;
@@ -567,7 +585,7 @@ impl<'a> Writer<'a> {
         entries: Vec<V>,
         clock: BoundedSqlInt,
         publication: Publication,
-    ) -> Result<Cut> {
+    ) -> Result<(Cut, AppendTimings)> {
         self.lease.check_append_capacity()?;
         let raw = self.sign(&self.state, entries, clock)?;
         self.install(&raw, clock, publication)
@@ -598,7 +616,7 @@ impl<'a> Writer<'a> {
         raw: &[u8],
         clock: BoundedSqlInt,
         publication: Publication,
-    ) -> Result<Cut> {
+    ) -> Result<(Cut, AppendTimings)> {
         let (changes, purge_keys) =
             self.catalog
                 .apply(&mut self.state, raw, self.providers.verifier)?;
@@ -618,7 +636,7 @@ impl<'a> Writer<'a> {
         clock: BoundedSqlInt,
         publication: Publication,
         purge_keys: &BTreeSet<String>,
-    ) -> Result<Cut> {
+    ) -> Result<(Cut, AppendTimings)> {
         if !matches!(
             publication,
             Publication::PreverifiedClaim | Publication::Checkpoint { voted: true, .. }
@@ -632,6 +650,7 @@ impl<'a> Writer<'a> {
         if let Publication::Checkpoint { image, .. } = publication {
             image.publish()?;
         }
+        let start = Instant::now();
         storage::commit_frame(
             &self.root,
             raw,
@@ -640,7 +659,8 @@ impl<'a> Writer<'a> {
             self.providers.verifier,
             takeover,
         )?;
-        self.view.commit(&self.state, raw, changes)?;
+        let journal = start.elapsed();
+        let (sqlite_apply, sqlite_commit) = self.view.commit(&self.state, raw, changes)?;
         let now = continuous_ms()?;
         let len = BoundedSqlInt::new(self.state.journal_len())?;
         if takeover {
@@ -666,7 +686,14 @@ impl<'a> Writer<'a> {
         if active_key(&self.state, &self.node, self.providers.signer).is_err() {
             self.lease.halt_fenced();
         }
-        Ok(cut)
+        Ok((
+            cut,
+            AppendTimings {
+                journal,
+                sqlite_apply,
+                sqlite_commit,
+            },
+        ))
     }
 }
 

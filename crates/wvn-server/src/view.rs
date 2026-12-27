@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Transaction, params};
@@ -185,14 +186,16 @@ impl View {
         state: &JournalReplayState,
         raw: &[u8],
         changes: &FrameChanges,
-    ) -> Result<()> {
+    ) -> Result<(Duration, Duration)> {
+        let start = Instant::now();
         let tx = self.db.transaction()?;
         let cursor: u64 = tx.query_row("SELECT applied_log_len FROM cursor", [], |r| r.get(0))?;
         ensure!(cursor + 1 == state.journal_len(), "stale view cursor");
         insert_frame(&tx, state, cursor, raw)?;
         write_projection(&tx, state, Some(changes))?;
+        let prepared = Instant::now();
         tx.commit()?;
-        Ok(())
+        Ok((prepared.duration_since(start), prepared.elapsed()))
     }
 
     pub fn cut(&self) -> Result<(u64, Vec<u8>)> {

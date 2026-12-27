@@ -24,6 +24,7 @@ Trusted local stdin commands (one per line)
   read [minimum_ordinal]      cut [minimum_ordinal]       checkpoint
   upload REPO PACK_FILE      abort PHYSICAL_KEY          reap
   append ENTRIES.cbor        advance CLOCK_MS VOTES.cbor
+  append-timed ENTRIES.cbor
   retry REPO_OR_@global ACTOR IDEM REQUEST_HASH          quit
   retry-hex REPO_OR_@global ACTOR UTF8_IDEM_HEX REQUEST_HASH";
 
@@ -63,6 +64,7 @@ fn array_file(path: &str) -> Result<Vec<CborValue>> {
 
 fn command(writer: &mut Writer<'_>, line: &str) -> Result<()> {
     let args: Vec<_> = line.split_whitespace().collect();
+    let mut timings = String::new();
     let cut = match args.as_slice() {
         ["read" | "cut"] | ["read" | "cut", _] => {
             let min_seen_ordinal = args.get(1).map(|s| s.parse()).transpose()?;
@@ -98,6 +100,16 @@ fn command(writer: &mut Writer<'_>, line: &str) -> Result<()> {
         }
         ["checkpoint"] => writer.checkpoint()?,
         ["append", path] => writer.append(array_file(path)?)?,
+        ["append-timed", path] => {
+            let (cut, t) = writer.append_timed(array_file(path)?)?;
+            timings = format!(
+                " journal_ns={} sqlite_apply_ns={} sqlite_commit_ns={}",
+                t.journal.as_nanos(),
+                t.sqlite_apply.as_nanos(),
+                t.sqlite_commit.as_nanos()
+            );
+            cut
+        }
         ["advance", clock, path] => {
             writer.publish_checkpoint(BoundedSqlInt::new(clock.parse()?)?, array_file(path)?)?
         }
@@ -126,7 +138,7 @@ fn command(writer: &mut Writer<'_>, line: &str) -> Result<()> {
         _ => bail!("unknown or malformed command"),
     };
     println!(
-        "OK journal_len={} tip={} epoch={} clock_ms={} restored_len={}",
+        "OK journal_len={} tip={} epoch={} clock_ms={} restored_len={}{timings}",
         cut.len,
         cut.tip.to_hex(),
         cut.epoch,

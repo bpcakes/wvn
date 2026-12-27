@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [master, main]
   pull_request:
@@ -86,19 +87,28 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo build --locked --release
+      - name: Generate the signed reference store and bundles
+        id: sample
+        run: python3 -B docs/vectors/verify_ring0_vectors.py --export-sample "$RUNNER_TEMP/wvn-sample"
       - name: Exercise both bundle producers and readers, purge and failover
         run: |
           SAMPLE="$RUNNER_TEMP/wvn-sample"
-          python3 -B docs/vectors/verify_ring0_vectors.py --export-sample "$SAMPLE"
           python3 -B qualification/interop.py --sample "$SAMPLE" | tee -a "$RUNNER_TEMP/qualification.log"
           python3 -B qualification/failover.py --sample "$SAMPLE" \
             --history-length 1024 --extra-packs 192 --append-count 64 \
             | tee -a "$RUNNER_TEMP/qualification.log"
+      - name: Measure repeated appends with and without competing storage writes
+        if: "!cancelled() && github.event_name == 'workflow_dispatch' && steps.sample.outcome == 'success'"
+        run: |
+          python3 -B qualification/storage.py --sample "$RUNNER_TEMP/wvn-sample" \
+            --output "$RUNNER_TEMP/storage.jsonl" | tee -a "$RUNNER_TEMP/qualification.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: qualification-${{ matrix.os }}-stable
-          path: ${{ runner.temp }}/qualification.log
+          path: |
+            ${{ runner.temp }}/qualification.log
+            ${{ runner.temp }}/storage.jsonl
 
   lean-oracle:
     name: Lean 4 wvn-spec-oracle differential verification (macOS)

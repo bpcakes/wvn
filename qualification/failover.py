@@ -586,7 +586,7 @@ def check_handover(work, args, sample):
     )
 
 
-def check_appends(work, proc, args):
+def measure_appends(work, proc, args):
     """Measure the synchronous append plus WAL ACK, excluding caller signing."""
     signer = ref.PqcKeypair(2, b"alice_root", work)
     payload = work / "sequence.cbor"
@@ -600,14 +600,33 @@ def check_appends(work, proc, args):
         auth = ref.cbor_encode([1, "acme", 19, *fields[2:6]])
         fields[6] = [0, [signer.key_id, signer.sign(b"wvn-caller-auth-v1\x00", auth, work)]]
         payload.write_bytes(ref.cbor_encode([["acme", 19, body]]))
-        start = time.perf_counter()
-        cut = send(proc, f"append {payload}")
-        timings.append((time.perf_counter() - start) * 1000)
+        start = time.perf_counter_ns()
+        cut = send(proc, f"append-timed {payload}")
+        elapsed = time.perf_counter_ns() - start
+        phases = {name: int(cut[name]) for name in ("journal_ns", "sqlite_apply_ns", "sqlite_commit_ns")}
+        other = elapsed - sum(phases.values())
+        require(other >= 0 and min(phases.values()) >= 0, "inconsistent append timings")
+        timings.append(dict(sequence=value, total_ns=elapsed, other_ns=other, **phases))
         require(int(cut["journal_len"]) == 7 + value, "sequence did not advance")
         retry = f"retry-hex acme usr_alice {idem.encode().hex()} {fields[5][1].hex()}"
         require(int(send(proc, retry)["sequence"]) == value, "lost allocated sequence")
-    p95 = sorted(timings)[(95 * len(timings) - 1) // 100]
-    print(f"{len(timings)} signed appends, p95 {p95:.2f} ms, max {max(timings):.2f} ms", flush=True)
+    return timings
+
+
+def report_appends(timings):
+    def p95_ms(name):
+        return sorted(t[name] for t in timings)[(95 * len(timings) - 1) // 100] / 1e6
+
+    p95 = p95_ms("total_ns")
+    worst = max(timings, key=lambda t: t["total_ns"])
+    print(f"{len(timings)} signed appends, p95 {p95:.2f} ms, max {worst['total_ns'] / 1e6:.2f} ms", flush=True)
+    for phase in ("journal_ns", "sqlite_apply_ns", "sqlite_commit_ns", "other_ns"):
+        print(f"{phase[:-3]} p95 {p95_ms(phase):.2f} ms, slowest request {worst[phase] / 1e6:.2f} ms")
+    return p95
+
+
+def check_appends(work, proc, args):
+    p95 = report_appends(measure_appends(work, proc, args))
     require(p95 < args.append_budget_ms, f"append p95 exceeded {args.append_budget_ms} ms")
 
 
@@ -748,7 +767,7 @@ def compare_projection(work, args, store, node, proc, cut, count):
     return ready
 
 
-def check_content_handover(work, args, sample):
+def check_content_handover(work, args, sample, *, measure=check_appends):
     """Grow the active catalog and signed history together before takeover."""
 
     store = work / "content"
@@ -786,7 +805,7 @@ def check_content_handover(work, args, sample):
         send(proc, f"append {payload}", "ERR_UPLOAD_SESSION_REQUIRED")
         initial = 4 + args.extra_packs
         compare_projection(work, args, store, "node_primary", proc, live, initial)
-        check_appends(work, proc, args)
+        measure(work, proc, args)
         revisions = grow_history(work, proc, sample, args)
         count = initial + revisions + 3
         tail = send(proc, "cut")

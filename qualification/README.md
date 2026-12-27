@@ -27,6 +27,19 @@ Both cases start with two published revisions. Each additional revision contribu
 
 The initial publication and each measured takeover must finish in under two seconds. The proposed p95 budget for sequence appends is 250 ms, measured from the stdio request through the durable response. The timer excludes caller signing and upload time. A retry checks each allocated sequence using a UTF-8 key with whitespace. Use `--extra-packs`, `--append-count` and `--append-budget-ms` to change this workload. The number of additional revisions follows `--append-count` with a minimum of two. Record any overrides with the results.
 
+### Measuring durable writes
+
+The [paired storage workload](storage.py) uses the same signed sample and release binaries as the recovery checks below. Run it on the target filesystem by setting `TMPDIR` to a directory there. A manual CI run also saves per-request timings in `storage.jsonl`.
+
+```sh
+python3 -B qualification/storage.py --sample "$work/reference" \
+  --output "$work/storage.jsonl" --runs 3 --load-hz 20
+```
+
+Each pair starts two independent stores. One trial runs alone. In the other, a thread publishes fresh 128 KiB files beside the store, syncing the file and parent directory and replacing eight names in rotation. The target is 20 publications per second. Inspect the achieved rate in each record. Trial order alternates. Each trial appends 64 signed sequence requests with 196 active packs, then grows the catalog to 263 packs and checks recovery. The background workload runs during the sequence batch. Each p95 must pass individually. A latency miss fails the command after all pairs, while correctness failures stop the run immediately.
+
+The JSONL file contains one record per batch and one sample per request. `total_ns` measures wall time from stdin submission through the response. `journal_ns` includes conditional frame publication and the file and directory syncs. `sqlite_apply_ns` covers the transaction setup, cursor check and row updates. `sqlite_commit_ns` measures SQLite COMMIT including the WAL sync. The residual `other_ns` includes IPC, writer admission, signing, replay and acknowledgement checks. Compare phases on the same slow request. Individual phase percentiles do not add up to the total percentile.
+
 ## Reproduce the checks
 
 Run from the repository root on macOS or Linux using stable Rust. The six root crates build offline. The local writer and Bolero each have a separate lockfile. Their first build requires the locked dependencies in the Cargo cache or access to the registry.
@@ -125,6 +138,7 @@ The current epoch owner may open the store directly. A passive writer must expli
 | `abort PHYSICAL_KEY` | Cancel a reservation and start its ten-minute drain. |
 | `reap` | Check abandoned uploads under the exclusive storage lock and report the count removed. Skips incarnations still draining. |
 | `append FILE` | Validate a CBOR array of prepared entries and conditionally append one signed frame. Every newly registered pack requires a live reservation. |
+| `append-timed FILE` | Same validation and durable response as `append`, with `journal_ns`, `sqlite_apply_ns` and `sqlite_commit_ns` on success. Timings stay outside the signed history. |
 | `retry REPO ACTOR IDEM REQUEST_HASH` | Recover the committed position and any allocated sequence of an authenticated request. Use `@global` for global scope. A different request hash conflicts. |
 | `retry-hex REPO ACTOR UTF8_IDEM_HEX REQUEST_HASH` | Same lookup with the exact UTF-8 key encoded as hex, including whitespace. |
 | `checkpoint` | Publish an authenticated zstd-compressed snapshot of the disposable SQLite view. |
