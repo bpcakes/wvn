@@ -2,7 +2,7 @@
 
 **An open-source, agent-native source control and delivery system in Rust—built for high-concurrency coding-agent swarms and designed to remain offline-verifiable for decades.**
 
-> **Status** — Stage 2 is in progress. The [formal record](formal/RESULTS.txt) lists all 21 Ring 0 specification groups as closed and all 21 Ring 0 implementation groups as open. The Rust workspace includes the offline `wvn verify-store` and `wvn verify-bundle` commands. The server and daemon binaries (`wvnd`, `wvn-host`, `wvn-runner`) are still planned.
+> **Status** — Stage 2 is in progress. The Rust CLI verifies stores and exports and verifies signed portable bundles. A local `wvnd` writer supports checkpoint recovery and fenced takeover. See the [M1 qualification guide](qualification/README.md) for reproduction steps and limits. The [formal record](formal/RESULTS.txt) lists all 21 Ring 0 specification groups as closed and all 21 Ring 0 implementation groups as open.
 
 ---
 
@@ -40,6 +40,7 @@ To let the core stay small and permanent for 20–30 years while execution and d
    - `wvn-verify` streams pack data and spools bundle frames to disk. Replay applies file changes one greedy page at a time, with a 256 MiB budget for encoded key/value pairs. ProseGuard retains chunk offsets and one payload chunk per file during comparison. It can reread chunks to compare long code blocks byte for byte.
    - Revision snapshots share unchanged file metadata. Editing one path in a tree of *n* files retains O(log *n*) additional index nodes. Replay still keeps journal metadata, pack indexes and changed paths in memory, and checks the full tree on publication.
    - `wvn-sim` compares selected Rust operations with Python and the compiled Lean oracle, including file-change paging, inventory layout and ProseGuard. The signed 16-frame interoperability case compares full store and bundle state. With `WVN_SPEC_ORACLE` set, it also compares each catalog epoch transition with Lean operation 285.
+   - `wvn-server` and the Bolero qualification harness have separate Cargo workspaces and lockfiles. The local writer signs journal frames, folds a disposable SQLite view and can restore it from an authenticated checkpoint. Cold startup still verifies the complete signed history and active pack contents.
 
 ---
 
@@ -62,7 +63,9 @@ crates/
   wvn-kernel/                    # Sans-IO two-pass apply_frame (tags 0..21), ReadLease, footprints, policy, receipts, MergeTrain
   wvn-verify/                    # Streaming offline store & WVNBNDL1 bundle verifier, HistoricalPackStore, SystemZstdCodec
   wvn-sim/                       # OpenSSL PQC test adapter, Lean oracle client, conformance & adversarial test suites
-  wvn-cli/                       # Standalone offline `wvn` verifier CLI (`wvn verify-store`, `wvn verify-bundle`)
+  wvn-cli/                       # Offline wvn verify-store, bundle export and bundle verify
+  wvn-server/                    # Local wvnd, conditional append, read fencing and SQLite checkpoints
+qualification/                   # Bolero parity, Python/Rust interoperability and writer recovery
 ```
 
 ---
@@ -81,7 +84,7 @@ WVN_REQUIRE_PQC=1 cargo test --release -p wvn-sim --test replay_e2e rust_replays
 
 # Verify a local Pack store or WVNBNDL1 PortableBundle offline with the Rust CLI
 cargo run --release -p wvn-cli -- verify-store <dir> --trust-genesis <hex>
-cargo run --release -p wvn-cli -- verify-bundle <file.wvn> --trust-genesis <hex>
+cargo run --release -p wvn-cli -- bundle verify <file.wvnbndl> --trust-genesis <hex>
 
 # Check the formal verification record and obligation register status (Python 3.11+)
 python3 formal/check.py --status
@@ -90,7 +93,7 @@ python3 formal/check.py --status
 python3 docs/vectors/verify_ring0_vectors.py
 ```
 
-See [formal/README.md](formal/README.md) for building the compiled Lean 4 `wvn-spec-oracle` and running live differential checks (`crates/wvn-sim/tests/native_oracle.rs`). The inventory fixtures use the `blake3` package in the active `python3` interpreter.
+See [formal/README.md](formal/README.md) for building the compiled Lean 4 `wvn-spec-oracle`. The [M1 qualification guide](qualification/README.md) covers the full suite including normally ignored tests, Bolero, signed export, cross-language verification, writer crash recovery and timed takeovers. The legacy `wvn verify-bundle` spelling remains available.
 
 ---
 

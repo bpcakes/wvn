@@ -320,7 +320,8 @@ pub fn is_singleton_entry(tag: u8, body: &CborValue) -> Result<bool> {
 /// [0, entry] wrapper, so it also bounds the bare frame. The all-foreign
 /// projection replaces all scoped entries with stubs. A repository filter
 /// then replaces only that repository's stubs with its disclosed entries.
-struct ProjectionBudget {
+#[derive(Debug)]
+pub struct ProjectionBudget {
     full: usize,
     other: usize,
     stub: usize,
@@ -329,6 +330,44 @@ struct ProjectionBudget {
 }
 
 impl ProjectionBudget {
+    /// Plan a batch without constructing the payload. The fixed prefix includes
+    /// the frame and entries array headers. Entry widths exclude the slot wrapper.
+    pub fn from_widths(
+        fixed: usize,
+        alg: HashAlg,
+        slots: &[(Option<&str>, usize)],
+    ) -> Result<Self> {
+        if slots.len() > wvn_core::bounds::MAX_LOG_FRAME_ENTRIES {
+            return Err(CoreError::InvalidFrame("too many projection slots".into()));
+        }
+        let mut budget = Self::new(fixed, alg);
+        for &(repo, width) in slots {
+            budget.accumulate(repo, width)?;
+        }
+        Ok(budget)
+    }
+
+    #[must_use]
+    pub fn full_size(&self) -> usize {
+        self.full
+    }
+
+    #[must_use]
+    pub fn other_size(&self) -> usize {
+        self.other
+    }
+
+    pub fn filtered_size(&self, repo: &str) -> Result<usize> {
+        let (open, hidden) = self.by_repo.get(repo).copied().unwrap_or_default();
+        (self.other - hidden)
+            .checked_add(open)
+            .ok_or_else(Self::overflow)
+    }
+
+    fn overflow() -> CoreError {
+        CoreError::InvalidFrame("projection width overflow".into())
+    }
+
     fn new(fixed: usize, alg: HashAlg) -> Self {
         Self {
             full: fixed,
@@ -349,23 +388,45 @@ impl ProjectionBudget {
         Ok(Self::new(fixed, header.frame_alg()))
     }
 
-    fn record(&mut self, repo: Option<&str>, width: usize) -> Result<()> {
-        let disclosed = width + 2;
-        self.full += disclosed;
+    fn accumulate(&mut self, repo: Option<&str>, width: usize) -> Result<()> {
+        let disclosed = width.checked_add(2).ok_or_else(Self::overflow)?;
+        self.full = self
+            .full
+            .checked_add(disclosed)
+            .ok_or_else(Self::overflow)?;
         if let Some(repo) = repo {
-            self.other += self.stub;
+            self.other = self
+                .other
+                .checked_add(self.stub)
+                .ok_or_else(Self::overflow)?;
+            // These counters are bounded by full and other respectively.
             let (open, hidden) = self.by_repo.entry(repo.to_owned()).or_default();
             *open += disclosed;
             *hidden += self.stub;
         } else {
-            self.other += disclosed;
+            self.other = self
+                .other
+                .checked_add(disclosed)
+                .ok_or_else(Self::overflow)?;
         }
+        Ok(())
+    }
+
+    fn record(&mut self, repo: Option<&str>, width: usize) -> Result<()> {
+        self.accumulate(repo, width)?;
         Self::check(self.full.max(self.other))
     }
 
-    fn finish(self) -> Result<()> {
-        for (disclosed, withheld) in self.by_repo.into_values() {
-            Self::check(self.other - withheld + disclosed)?;
+    /// Apply the wire limit to every possible projection, even if the
+    /// caller requested the size of only one repository.
+    pub fn finish(&self) -> Result<()> {
+        Self::check(self.full.max(self.other))?;
+        for &(disclosed, withheld) in self.by_repo.values() {
+            Self::check(
+                (self.other - withheld)
+                    .checked_add(disclosed)
+                    .ok_or_else(Self::overflow)?,
+            )?;
         }
         Ok(())
     }
@@ -884,6 +945,17 @@ mod tests {
     use super::*;
     use wvn_core::bounds::MAX_CBOR_DEPTH;
     use wvn_core::crypto::digest_bytes;
+
+    #[test]
+    fn projection_planning_rejects_width_overflow_and_excess_slots() {
+        let alg = HashAlg::Blake3_256;
+        assert!(ProjectionBudget::from_widths(1, alg, &[(None, usize::MAX)]).is_err());
+        assert!(ProjectionBudget::from_widths(usize::MAX, alg, &[(Some("r"), 1)]).is_err());
+        assert!(ProjectionBudget::from_widths(0, alg, &[(None, 1); 65]).is_err());
+        let plan = ProjectionBudget::from_widths(120, alg, &[(None, 3), (Some("a"), 4)]).unwrap();
+        assert_eq!(plan.filtered_size("a").unwrap(), plan.full_size());
+        assert_eq!(plan.filtered_size("unknown").unwrap(), plan.other_size());
+    }
 
     #[test]
     fn a_single_repo_projection_can_be_larger_than_full_and_other() {

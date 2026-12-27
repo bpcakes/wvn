@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "wvn-qualification"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[dev-dependencies]
+bolero = "0.13.7"
+wvn-cas = { path = "../crates/wvn-cas" }
+wvn-core = { path = "../crates/wvn-core" }
+wvn-kernel = { path = "../crates/wvn-kernel" }
+wvn-sim = { path = "../crates/wvn-sim" }
+
+[lints.rust]
+unsafe_code = "forbid"
