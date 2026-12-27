@@ -38,7 +38,8 @@ fn usage() -> &'static str {
        wvn bundle verify <bundle.wvnbndl> --trust-genesis <hex> [--expect-tip <hex>] [--json]\n\
        wvn verify-store <store-dir> --trust-genesis <hex> [--expect-tip <hex>] [--json]\n\
        wvn version\n\n\
-     verify-bundle is an alias for bundle verify. Omitting --repo exports all repositories.\n"
+     verify-bundle is an alias for bundle verify. Omitting --repo exports all repositories.\n\
+     Use --repo=--name for repository IDs starting with two hyphens.\n"
 }
 
 struct ExportArgs {
@@ -68,7 +69,10 @@ fn parse_args(args: &[String], exporting: bool) -> Result<Args, String> {
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
-                .filter(|v| !v.starts_with('-') && !v.is_empty())
+                .filter(|v| {
+                    !v.is_empty()
+                        && (!v.starts_with('-') || (arg == "--repo" && !v.starts_with("--")))
+                })
                 .ok_or_else(|| format!("{arg} requires a value"))
         };
         match arg.as_str() {
@@ -83,6 +87,9 @@ fn parse_args(args: &[String], exporting: bool) -> Result<Args, String> {
             }
             "--repo" if exporting && repo.is_none() => {
                 repo = Some(SegmentId::parse(value()?).map_err(|e| e.to_string())?)
+            }
+            flag if exporting && repo.is_none() && flag.starts_with("--repo=") => {
+                repo = Some(SegmentId::parse(&flag[7..]).map_err(|e| e.to_string())?)
             }
             flag if flag.starts_with('-') => {
                 return Err(format!(
@@ -257,5 +264,30 @@ fn main() -> ExitCode {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dash_prefixed_repository_ids_and_missing_values() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "store".into(),
+                "--trust-genesis".into(),
+                "ab".repeat(32),
+                "--output".into(),
+                "bundle".into(),
+                "--signing-key".into(),
+                "key".into(),
+            ];
+            args.extend(extra.iter().map(|s| (*s).to_owned()));
+            parse_args(&args, true).map(|a| a.export.unwrap().repo.unwrap())
+        };
+        assert_eq!(parse(&["--repo", "-acme"]).unwrap().as_str(), "-acme");
+        assert_eq!(parse(&["--repo=--json"]).unwrap().as_str(), "--json");
+        assert!(parse(&["--repo", "--json"]).is_err());
     }
 }

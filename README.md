@@ -2,7 +2,7 @@
 
 **An open-source, agent-native source control and delivery system in Rust—built for high-concurrency coding-agent swarms and designed to remain offline-verifiable for decades.**
 
-> **Status** — Stage 2 is in progress. The Rust CLI verifies stores and exports and verifies signed portable bundles. A local `wvnd` writer supports checkpoint recovery and fenced takeover. See the [M1 qualification guide](qualification/README.md) for reproduction steps and limits. The [formal record](formal/RESULTS.txt) lists all 21 Ring 0 specification groups as closed and all 21 Ring 0 implementation groups as open.
+> **Status** — Stage 2 is in progress. The Rust CLI verifies stores and exports and verifies signed portable bundles. The local `wvnd` writer manages pack uploads, orphan cleanup and administrator-approved takeover after long outages. [M1.1 qualification](qualification/M1.1-RESULTS.md) passed interoperability and recovery checks on macOS and Linux. Live write integration remains on hold after Linux repeats exceeded the append latency budget. See the [qualification guide](qualification/README.md) for reproduction steps and limits. The [formal record](formal/RESULTS.txt) lists all 21 Ring 0 specification groups as closed and all 21 Ring 0 implementation groups as open.
 
 ---
 
@@ -27,6 +27,8 @@ To let the core stay small and permanent for 20–30 years while execution and d
 
 ## How `wvn` Is Being Made
 
+The [M2 integration draft](docs/m2-integration.md) covers Git projection, push retries, reader lifetimes, Slot handoff and cache isolation.
+
 `wvn` is being built **specification-first and verification-driven**, using formal methods and adversarial review before writing product code:
 
 1. **Stage 1 — Formal Specification, Reference Verifier & Proof Suite (Completed for Ring 0):**
@@ -39,8 +41,8 @@ To let the core stay small and permanent for 20–30 years while execution and d
    - Store and full-bundle replay check the 16 MiB frame limit and inventory capacity across all repository filters. Filtered replay checks the disclosed view. The storage epoch advances once per frame with a visible catalog change.
    - `wvn-verify` streams pack data and spools bundle frames to disk. Replay applies file changes one greedy page at a time, with a 256 MiB budget for encoded key/value pairs. ProseGuard retains chunk offsets and one payload chunk per file during comparison. It can reread chunks to compare long code blocks byte for byte.
    - Revision snapshots share unchanged file metadata. Editing one path in a tree of *n* files retains O(log *n*) additional index nodes. Replay still keeps journal metadata, pack indexes and changed paths in memory, and checks the full tree on publication.
-   - `wvn-sim` compares selected Rust operations with Python and the compiled Lean oracle, including file-change paging, inventory layout and ProseGuard. The signed 16-frame interoperability case compares full store and bundle state. With `WVN_SPEC_ORACLE` set, it also compares each catalog epoch transition with Lean operation 285.
-   - `wvn-server` and the Bolero qualification harness have separate Cargo workspaces and lockfiles. The local writer signs journal frames, folds a disposable SQLite view and can restore it from an authenticated checkpoint. Cold startup still verifies the complete signed history and active pack contents.
+   - `wvn-sim` compares selected Rust operations with Python and the compiled Lean oracle, including file-change paging, inventory layout and ProseGuard. The signed 16-frame interoperability case compares full store and bundle state. With `WVN_SPEC_ORACLE` set, it compares catalog epoch transitions with Lean operation 285 and per-repository seed volumes with operation 335.
+   - `wvn-server` and the Bolero qualification harness have separate Cargo workspaces and lockfiles. The local writer updates the SQLite rows touched by each verified frame. It reuses verified pack indexes for ordinary appends and checks new packs before registration. Cold startup verifies the complete signed history and active pack contents before restoring the SQLite projection from an authenticated checkpoint.
 
 ---
 

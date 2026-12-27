@@ -7,6 +7,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Matches only the canonical names allocated by `StagedFile::new`.
+/// Callers must also hold the store's exclusive lock before cleanup.
+pub fn is_staging_name(name: &str) -> bool {
+    name.strip_prefix(".wvn-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .and_then(|s| s.split_once('-'))
+        .is_some_and(|(pid, seq)| {
+            pid.parse::<u32>()
+                .is_ok_and(|n| n != 0 && n.to_string() == pid)
+                && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
+        })
+}
+
 /// Private staging file in the destination directory. A successful publish
 /// means the complete file and its final directory entry have been flushed.
 #[derive(Debug)]

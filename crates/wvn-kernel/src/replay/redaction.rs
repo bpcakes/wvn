@@ -219,20 +219,20 @@ impl JournalReplayState {
         let (parsed_rrefs, all_retired_members) =
             self.validate_retired_pack_refs(repo, ret_refs, in_scope, members, "RedactContent")?;
 
-        for pm_val in rep_packs {
-            let pm = self.register_added_pack(
-                undo,
-                repo,
-                pm_val,
-                h_ep,
-                ord,
-                filter_repo,
-                frame_packs,
-                members,
-            )?;
+        let replacements = self.register_added_packs(
+            undo,
+            repo,
+            rep_packs,
+            h_ep,
+            ord,
+            filter_repo,
+            frame_packs,
+            members,
+        )?;
+        for key in replacements {
             if in_scope {
                 if let Some(store) = members {
-                    if let Some(rep_mset) = store.pack_member_set(repo, &pm.physical_key)? {
+                    if let Some(rep_mset) = store.pack_member_set(repo, &key)? {
                         for (mid, _) in &rep_mset {
                             if red_bytes_set.contains(mid) {
                                 return Err(CoreError::InvalidPack(

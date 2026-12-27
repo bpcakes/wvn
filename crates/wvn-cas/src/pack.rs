@@ -1145,6 +1145,27 @@ pub fn read_verified_member_seek_for_repo<R: Read + Seek>(
     known_dicts: &BTreeMap<Vec<u8>, Vec<u8>>,
     expected_repo_id: Option<&str>,
 ) -> Result<Vec<u8>> {
+    read_verified_member_with_dependency(
+        reader,
+        footer,
+        entry,
+        codec,
+        known_dicts,
+        expected_repo_id,
+    )
+    .map(|(body, _)| body)
+}
+
+/// Return the verified payload and the RawDict0 ID in this physical envelope.
+/// The catalog checks the ID against the registering entry's own visibility cut.
+pub fn read_verified_member_with_dependency<R: Read + Seek>(
+    reader: &mut R,
+    footer: &PackFooter,
+    entry: &WidxEntry,
+    codec: Option<&dyn ZstdCodec>,
+    known_dicts: &BTreeMap<Vec<u8>, Vec<u8>>,
+    expected_repo_id: Option<&str>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     reader
         .seek(SeekFrom::Start(entry.offset))
         .map_err(|e| CoreError::InvalidPack(format!("seek pack member failed: {e}")))?;
@@ -1183,7 +1204,7 @@ pub fn read_verified_member_seek_for_repo<R: Read + Seek>(
     if let Some(repo) = expected_repo_id {
         verify_member_repo_ownership(entry.kind, &body, repo)?;
     }
-    Ok(body)
+    Ok((body, env.dict_id.map(<[u8]>::to_vec)))
 }
 
 /// Summary returned by [`verify_pack_full_streaming`].

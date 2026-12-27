@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 use wvn_cas::{
     CatalogedPackMeta, MemberKind, PackFooter, PackKind, RetiredPackRef, WidxEntry, ZstdCodec,
-    parse_raw_widx_directory, read_verified_member_seek_for_repo, verify_pack_seek_streaming,
+    pack::read_verified_member_with_dependency, parse_raw_widx_directory,
+    read_verified_member_seek_for_repo, verify_pack_seek_streaming,
 };
 use wvn_core::crypto::{Digest, HashAlg};
 use wvn_core::error::{CoreError, Result};
@@ -18,8 +19,37 @@ use wvn_kernel::{MemberStore, PackCut, PackMemberSet, is_redactable_kind};
 struct IndexedPack {
     repo_id: String,
     path: PathBuf,
+    #[cfg(unix)]
+    identity: FileIdentity,
     footer: PackFooter,
+    required_dicts: BTreeSet<Vec<u8>>,
     entries: BTreeMap<(Vec<u8>, MemberKind), WidxEntry>,
+}
+
+// Reuse is local to one writer on a managed immutable filesystem. Detect
+// replacement, truncation and in-place changes before reusing verified data.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+}
+
+#[cfg(unix)]
+impl From<std::fs::Metadata> for FileIdentity {
+    fn from(meta: std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -39,6 +69,10 @@ struct RetiredStamp {
 pub struct HistoricalPackStore<'a> {
     codec: Option<&'a dyn ZstdCodec>,
     packs: BTreeMap<String, IndexedPack>,
+    /// An extra passed the structure and redaction audit only. Never use
+    /// this cache to admit a registration. Rewrites rebuild it from scratch.
+    #[cfg(unix)]
+    audited_extras: BTreeMap<String, FileIdentity>,
     /// Inverted index `(repo_id, member_id, kind) -> Vec<physical_key>` across both active
     /// packs and retired stamps so cut-scoped lookups avoid scanning all active packs.
     member_index: BTreeMap<(String, Vec<u8>, MemberKind), Vec<String>>,
@@ -78,12 +112,34 @@ impl<'a> HistoricalPackStore<'a> {
         live_redacted: BTreeMap<String, BTreeSet<Vec<u8>>>,
         codec: Option<&'a dyn ZstdCodec>,
     ) -> Result<Self> {
+        Self::build(
+            active_metas,
+            pack_paths,
+            retired_refs,
+            retired_at_ordinal,
+            redacted_at,
+            live_redacted,
+            codec,
+            BTreeMap::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        active_metas: &[CatalogedPackMeta],
+        pack_paths: &BTreeMap<String, PathBuf>,
+        retired_refs: &[RetiredPackRef],
+        retired_at_ordinal: &BTreeMap<String, u64>,
+        redacted_at: BTreeMap<(String, Vec<u8>), u64>,
+        live_redacted: BTreeMap<String, BTreeSet<Vec<u8>>>,
+        codec: Option<&'a dyn ZstdCodec>,
+        mut dicts_by_repo: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>>,
+    ) -> Result<Self> {
         let mut packs: BTreeMap<String, IndexedPack> = BTreeMap::new();
         let mut member_index: BTreeMap<(String, Vec<u8>, MemberKind), Vec<String>> =
             BTreeMap::new();
         let mut surviving_locator: BTreeMap<(String, Vec<u8>, MemberKind), String> =
             BTreeMap::new();
-        let mut dicts_by_repo: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
 
         // Pass A: stream-verify footer + BLAKE3-256 + `.widx` for every active pack, reject any
         // live-redacted member still physically present, and harvest inline `RawDict0` (`kind = 5`).
@@ -96,6 +152,11 @@ impl<'a> HistoricalPackStore<'a> {
             })?;
             let mut file = File::open(path)
                 .map_err(|e| CoreError::InvalidPack(format!("open pack {path:?} failed: {e}")))?;
+            #[cfg(unix)]
+            let identity = file
+                .metadata()
+                .map_err(|e| CoreError::InvalidPack(e.to_string()))?
+                .into();
             let (footer, widx_dig, entries) = verify_pack_seek_streaming(&mut file)?;
             if footer.pack_kind != meta.pack_kind
                 || footer.hash_alg != meta.hash_alg
@@ -151,7 +212,10 @@ impl<'a> HistoricalPackStore<'a> {
                 IndexedPack {
                     repo_id: repo.to_owned(),
                     path: path.clone(),
+                    #[cfg(unix)]
+                    identity,
                     footer,
+                    required_dicts: BTreeSet::new(),
                     entries: entry_map,
                 },
             );
@@ -160,7 +224,7 @@ impl<'a> HistoricalPackStore<'a> {
         // Pass B: verify EVERY non-RawDict0 member frame (compression envelope, decompression, and
         // exact content ID) and collect verified `RetiredWidx` (`kind = 16`) payloads!
         let mut retired_widx_payloads: BTreeMap<(String, Vec<u8>), Vec<u8>> = BTreeMap::new();
-        for (pkey, ipack) in &packs {
+        for (pkey, ipack) in &mut packs {
             let empty_dicts = BTreeMap::new();
             let dicts = dicts_by_repo.get(&ipack.repo_id).unwrap_or(&empty_dicts);
             let mut file = File::open(&ipack.path)
@@ -169,7 +233,7 @@ impl<'a> HistoricalPackStore<'a> {
                 if entry.kind == MemberKind::RawDict0 {
                     continue;
                 }
-                let body = read_verified_member_seek_for_repo(
+                let (body, dictionary) = read_verified_member_with_dependency(
                     &mut file,
                     &ipack.footer,
                     entry,
@@ -177,6 +241,9 @@ impl<'a> HistoricalPackStore<'a> {
                     dicts,
                     Some(&ipack.repo_id),
                 )?;
+                if let Some(id) = dictionary {
+                    ipack.required_dicts.insert(id);
+                }
                 if ipack.footer.pack_kind == PackKind::TreePack
                     && entry.kind == MemberKind::RetiredWidx
                 {
@@ -236,6 +303,8 @@ impl<'a> HistoricalPackStore<'a> {
         Ok(Self {
             codec,
             packs,
+            #[cfg(unix)]
+            audited_extras: BTreeMap::new(),
             member_index,
             surviving_locator,
             dicts_by_repo,
@@ -243,6 +312,71 @@ impl<'a> HistoricalPackStore<'a> {
             redacted_at,
             live_redacted,
         })
+    }
+
+    pub(crate) fn is_active(&self, key: &str) -> bool {
+        self.packs.contains_key(key)
+    }
+
+    pub(crate) fn unchanged(&self, paths: &BTreeMap<String, PathBuf>) -> bool {
+        #[cfg(unix)]
+        return self.packs.iter().all(|(key, pack)| {
+            paths.get(key) == Some(&pack.path)
+                && pack
+                    .path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && FileIdentity::from(m) == pack.identity)
+        });
+        #[cfg(not(unix))]
+        {
+            let _ = paths;
+            false
+        }
+    }
+
+    /// Extend a verified prefix only for pure additions. A retirement can
+    /// remove a dictionary, witness or surviving copy and always rebuilds.
+    pub(crate) fn extend_verified(
+        &mut self,
+        added: &[CatalogedPackMeta],
+        paths: &BTreeMap<String, PathBuf>,
+    ) -> Result<()> {
+        if added.is_empty() {
+            return Ok(());
+        }
+        let mut dictionaries = BTreeMap::new();
+        let mut keys = BTreeSet::new();
+        for meta in added {
+            if self.is_active(&meta.physical_key)
+                || self.retired_stamps.contains_key(&meta.physical_key)
+                || !keys.insert(&meta.physical_key)
+            {
+                return Err(CoreError::InvalidPack("reused physical pack key".into()));
+            }
+            let repo = meta.repo_id.as_str();
+            if let Some(dicts) = self.dicts_by_repo.get(repo) {
+                dictionaries
+                    .entry(repo.to_owned())
+                    .or_insert_with(|| dicts.clone());
+            }
+        }
+        let extra = Self::build(
+            added,
+            paths,
+            &[],
+            &BTreeMap::new(),
+            BTreeMap::new(),
+            self.live_redacted.clone(),
+            self.codec,
+            dictionaries,
+        )?;
+        self.dicts_by_repo.extend(extra.dicts_by_repo);
+        self.packs.extend(extra.packs);
+        for (key, paths) in extra.member_index {
+            self.member_index.entry(key).or_default().extend(paths);
+        }
+        self.surviving_locator.extend(extra.surviving_locator);
+        Ok(())
     }
 
     /// Number of active packs verified and indexed.
@@ -264,8 +398,39 @@ impl<'a> HistoricalPackStore<'a> {
         })
     }
 
-    pub(crate) fn erased_ids(&self, repo: &str) -> Option<&BTreeSet<Vec<u8>>> {
-        self.live_redacted.get(repo)
+    pub(crate) fn audit_extra(&mut self, key: &str, path: &std::path::Path) -> Result<()> {
+        let file = File::open(path)
+            .map_err(|e| CoreError::InvalidPack(format!("open extra pack {path:?} failed: {e}")))?;
+        #[cfg(unix)]
+        let identity = FileIdentity::from(
+            file.metadata()
+                .map_err(|e| CoreError::InvalidPack(e.to_string()))?,
+        );
+        #[cfg(unix)]
+        if self.audited_extras.get(key) == Some(&identity) {
+            return Ok(());
+        }
+        let (_, _, entries) = verify_pack_seek_streaming(file)?;
+        let repo = key.split('/').nth(1).unwrap_or_default();
+        if let Some(redacted) = self.live_redacted.get(repo) {
+            if entries.iter().any(|e| redacted.contains(&e.member_id)) {
+                return Err(CoreError::protocol(
+                    "ERR_UNPURGED_REDACTED_PACK",
+                    format!("unreferenced/retired pack {key:?} on disk contains redacted digest"),
+                ));
+            }
+        }
+        #[cfg(unix)]
+        self.audited_extras.insert(key.into(), identity);
+        Ok(())
+    }
+
+    pub(crate) fn prune_extras(&mut self, paths: &BTreeMap<String, PathBuf>) {
+        #[cfg(unix)]
+        self.audited_extras
+            .retain(|key, _| paths.contains_key(key) && !self.packs.contains_key(key));
+        #[cfg(not(unix))]
+        let _ = paths;
     }
 
     /// Number of `RetiredWidx` (`kind = 16`) retired pack stamps verified.
@@ -425,6 +590,7 @@ impl MemberStore for HistoricalPackStore<'_> {
         repo_id: &str,
         meta: &CatalogedPackMeta,
         ordinal: u64,
+        visible: &PackCut<'_>,
     ) -> Result<PackMemberSet> {
         if let Some(ipack) = self.packs.get(&meta.physical_key) {
             if ipack.repo_id != repo_id
@@ -440,6 +606,17 @@ impl MemberStore for HistoricalPackStore<'_> {
                     "registered active pack {:?} disagrees with CatalogedPackMeta",
                     meta.physical_key
                 )));
+            }
+            // Decompression may use any surviving copy of the dictionary. Its
+            // membership must also be witnessed at registration, even for
+            // compressed members never requested by a later tree walk.
+            for id in &ipack.required_dicts {
+                if !self.member_in_cut(repo_id, id, MemberKind::RawDict0, ordinal, visible) {
+                    return Err(CoreError::InvalidPack(format!(
+                        "missing RawDict0 in isolated cut for {:?} at ordinal {ordinal}",
+                        meta.physical_key
+                    )));
+                }
             }
             return Ok(ipack.entries.keys().cloned().collect());
         }

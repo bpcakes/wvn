@@ -242,6 +242,7 @@ impl MemberStore for InMemoryMemberStore {
         repo_id: &str,
         meta: &CatalogedPackMeta,
         ordinal: u64,
+        _visible: &PackCut<'_>,
     ) -> Result<PackMemberSet> {
         if let Some((r, mmap)) = self.packs.get(&meta.physical_key) {
             if r == repo_id && mmap.len() == meta.entry_count as usize {
@@ -3253,6 +3254,14 @@ fn filtered_bundle_prescans_seeds_when_target_repo_created_after_withheld_frames
 // 8. P1 #2: ConsolidatePacks closure & registration-time redaction rejection
 // ============================================================================
 
+// These rewrite fixtures start at a cut where earlier publications
+// and landings have met both thresholds.
+fn permit_fixture_seed(h: &mut Harness) {
+    h.state
+        .seed_volumes
+        .insert("acme".into(), wvn_kernel::replay::SeedVolume::THRESHOLD);
+}
+
 fn pack_event(
     h: &mut Harness,
     key: &str,
@@ -3277,6 +3286,106 @@ fn pack_event(
 }
 
 #[test]
+fn seed_volume_is_per_repo_transactional_and_does_not_count_seeds() {
+    use wvn_kernel::replay::SeedVolume;
+    let mut h = Harness::new();
+    let repo = SegmentId::parse("acme").unwrap();
+    let mut seed = |name| {
+        let seq = h.alloc_ulid();
+        let data = b"fixture";
+        let meta = h.store.add_pack(
+            &repo,
+            PackKind::DataPack,
+            seq,
+            &[(digest_bytes(B3, data), MemberKind::WholeBlob, data)],
+        );
+        pack_event(&mut h, name, vec![meta.to_cbor()], vec![])
+    };
+    let first = seed("first");
+    let second = seed("second");
+    h.state
+        .seed_volumes
+        .insert("other".into(), SeedVolume::THRESHOLD);
+    let reason = "SeedPack requires";
+    h.assert_rejected_views("acme", std::slice::from_ref(&first), reason);
+    for (landings, l0_bytes) in [(99, 64 << 20), (100, (64 << 20) - 1)] {
+        h.state
+            .seed_volumes
+            .insert("acme".into(), SeedVolume { landings, l0_bytes });
+        h.assert_rejected_views("acme", std::slice::from_ref(&first), reason);
+    }
+    permit_fixture_seed(&mut h);
+    h.assert_rejected_views("acme", &[first.clone(), second.clone()], reason);
+    h.commit_frame(vec![first]).unwrap();
+    assert!(!h.state.seed_volumes.contains_key("acme"));
+    assert_eq!(h.state.seed_volumes["other"], SeedVolume::THRESHOLD);
+    h.assert_rejected_views("acme", &[second], reason);
+}
+
+#[test]
+fn sibling_publication_counts_only_toward_the_following_seed() {
+    use wvn_kernel::replay::SeedVolume;
+    let mut h = Harness::new();
+    let files = BTreeMap::from([("readme".to_owned(), b"fresh".to_vec())]);
+    let (rev, tree, intent, packs) = h.build_revision(
+        "write",
+        None,
+        &[],
+        &files,
+        &[],
+        1,
+        "usr_bob",
+        "usr_bob",
+        "thr_write",
+        h.clock_ms + 10,
+        &[],
+    );
+    let publication = h.publish_bob(
+        "write",
+        &rev,
+        &tree,
+        &intent,
+        &[],
+        std::slice::from_ref(&rev),
+        1,
+        &packs,
+    );
+    let seq = h.alloc_ulid();
+    let data = b"seed";
+    let extra = h.store.add_pack(
+        &SegmentId::parse("acme").unwrap(),
+        PackKind::DataPack,
+        seq,
+        &[(digest_bytes(B3, data), MemberKind::WholeBlob, data)],
+    );
+    let seed = pack_event(&mut h, "seed", vec![extra.to_cbor()], vec![]);
+    let mut almost = SeedVolume::THRESHOLD;
+    almost.l0_bytes -= 1;
+    h.state.seed_volumes.insert("acme".into(), almost);
+    let mut entries = vec![seed, publication];
+    for _ in 0..2 {
+        h.assert_rejected_views("acme", &entries, "SeedPack requires");
+        entries.reverse();
+    }
+    permit_fixture_seed(&mut h);
+    let before = h.state.clone();
+    let clock = h.clock_ms;
+    for _ in 0..2 {
+        h.state = before.clone();
+        h.clock_ms = clock;
+        h.commit_frame(entries.clone()).unwrap();
+        assert_eq!(
+            h.state.seed_volumes["acme"],
+            SeedVolume {
+                landings: 0,
+                l0_bytes: packs.iter().map(|p| p.pack_size_bytes).sum(),
+            }
+        );
+        entries.reverse();
+    }
+}
+
+#[test]
 fn retirement_at_the_read_ordinal_cannot_supply_a_publication() {
     let mut h = Harness::new();
     let payload = b"original";
@@ -3295,6 +3404,7 @@ fn retirement_at_the_read_ordinal_cannot_supply_a_publication() {
         &[],
     );
     let old = &packs[0];
+    permit_fixture_seed(&mut h);
     let add = pack_event(&mut h, "original", vec![old.to_cbor()], vec![]);
     h.commit_frame(vec![add]).unwrap();
     let read = h.publish_bob(
@@ -3362,7 +3472,14 @@ fn retirement_at_the_read_ordinal_cannot_supply_a_publication() {
     // The identical publication is valid if the rewrite happens one frame later.
     h.store.retired.get_mut(&old.physical_key).unwrap().1 = ordinal + 1;
     h.commit_frame(vec![read]).unwrap();
+    let volume = h.state.seed_volumes["acme"];
+    assert_eq!(
+        volume.l0_bytes,
+        packs[1..].iter().map(|p| p.pack_size_bytes).sum::<u64>()
+    );
+    assert_eq!(volume.landings, 0);
     h.commit_frame(vec![rewrite]).unwrap();
+    assert_eq!(h.state.seed_volumes["acme"], volume);
 
     // Independently check the production disk index, including byte resolution
     // from a surviving copy which is itself outside the original cut.
@@ -3457,6 +3574,7 @@ fn concurrent_rewrites_cannot_retire_each_others_only_surviving_copy() {
             vec![retired.to_cbor()],
         ));
     }
+    permit_fixture_seed(&mut h);
     let register = pack_event(&mut h, "initial", originals, vec![]);
     h.commit_frame(vec![register]).unwrap();
     let before = h.state.clone();
@@ -3472,6 +3590,7 @@ fn concurrent_rewrites_cannot_retire_each_others_only_surviving_copy() {
     // A replacement in an earlier frame is visible to both rewrites.
     let seq = h.alloc_ulid();
     let replacement = h.store.add_pack(&repo, PackKind::DataPack, seq, &members);
+    permit_fixture_seed(&mut h);
     let add = pack_event(&mut h, "replace", vec![replacement.to_cbor()], vec![]);
     h.commit_frame(vec![add]).unwrap();
     h.commit_frame(rewrites).unwrap();
@@ -3499,6 +3618,7 @@ fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintrod
         ],
     );
     // Initial pack registration via sys.packs.
+    permit_fixture_seed(&mut h);
     let e_init = pack_event(&mut h, "consolidate", vec![p_old.to_cbor()], vec![]);
     let first_ordinal = h.state.journal_len();
     h.commit_frame(vec![e_init]).unwrap();
@@ -3552,6 +3672,7 @@ fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintrod
         seq,
         &[(d2.clone(), MemberKind::WholeBlob, b2)],
     );
+    permit_fixture_seed(&mut h);
     let sibling = pack_event(&mut h, "other", vec![sibling_pm.to_cbor()], vec![]);
     let before = h.state.clone();
     for frame in [
@@ -3684,6 +3805,7 @@ fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintrod
         reintro_seq,
         &[(d1.clone(), MemberKind::WholeBlob, b1)],
     );
+    permit_fixture_seed(&mut h);
     let e_reintro = pack_event(&mut h, "consolidate", vec![p_reintro.to_cbor()], vec![]);
     let err_reintro = h.commit_frame(vec![e_reintro]).unwrap_err();
     assert!(

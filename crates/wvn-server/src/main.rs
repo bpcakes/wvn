@@ -14,15 +14,18 @@ use wvn_core::{
 };
 use wvn_kernel::ReadFreshness;
 use wvn_server::providers::{NativeVerifier, NativeZstd};
-use wvn_server::{Options, Providers, Writer, bootstrap, continuous_ms};
+use wvn_server::{Options, Providers, RecoveryAdvance, Writer, bootstrap, continuous_ms};
 use wvn_sim::{OpenSslFileSigner, OpenSslPqcVerifier};
 
 const USAGE: &str = "wvnd --store DIR --node ID --signing-key PEM --trust-genesis HEX
      [--expect-tip HEX] [--claim REASON] [--rebuild-view] [--bootstrap SIGNED_GENESIS]
+     [--recovery-clock CLOCK_MS --recovery-votes VOTES.cbor]
 Trusted local stdin commands (one per line)
   read [minimum_ordinal]      cut [minimum_ordinal]       checkpoint
+  upload REPO PACK_FILE      abort PHYSICAL_KEY          reap
   append ENTRIES.cbor        advance CLOCK_MS VOTES.cbor
-  retry REPO_OR_@global ACTOR IDEM REQUEST_HASH          quit";
+  retry REPO_OR_@global ACTOR IDEM REQUEST_HASH          quit
+  retry-hex REPO_OR_@global ACTOR UTF8_IDEM_HEX REQUEST_HASH";
 
 fn digest(hex: &str) -> Result<Digest> {
     let alg = match hex.len() {
@@ -60,25 +63,53 @@ fn array_file(path: &str) -> Result<Vec<CborValue>> {
 
 fn command(writer: &mut Writer<'_>, line: &str) -> Result<()> {
     let args: Vec<_> = line.split_whitespace().collect();
-    let mut freshness = ReadFreshness::ReadCut {
-        min_seen_ordinal: None,
-    };
-    match args.as_slice() {
+    let cut = match args.as_slice() {
         ["read" | "cut"] | ["read" | "cut", _] => {
             let min_seen_ordinal = args.get(1).map(|s| s.parse()).transpose()?;
-            freshness = if args[0] == "read" {
+            let freshness = if args[0] == "read" {
                 ReadFreshness::Ordinary { min_seen_ordinal }
             } else {
                 ReadFreshness::ReadCut { min_seen_ordinal }
             };
+            writer.read(freshness)?
+        }
+        ["upload", repo, path] => {
+            ensure!(
+                Path::new(path).symlink_metadata()?.is_file(),
+                "expected a regular pack"
+            );
+            let meta = writer.upload(SegmentId::parse(*repo)?, File::open(path)?)?;
+            let bytes = wvn_core::cbor_encode(&meta.to_cbor())?;
+            println!(
+                "OK key={} meta={}",
+                meta.physical_key,
+                wvn_core::hex_encode(&bytes)
+            );
+            return Ok(());
+        }
+        ["abort", key] => {
+            writer.abort_upload(key)?;
+            println!("OK aborted=1");
+            return Ok(());
+        }
+        ["reap"] => {
+            println!("OK deleted={}", writer.reap_orphans()?);
+            return Ok(());
         }
         ["checkpoint"] => writer.checkpoint()?,
         ["append", path] => writer.append(array_file(path)?)?,
         ["advance", clock, path] => {
             writer.publish_checkpoint(BoundedSqlInt::new(clock.parse()?)?, array_file(path)?)?
         }
-        ["retry", repo, actor, idem, hash] => {
+        ["retry" | "retry-hex", repo, actor, idem, hash] => {
             let scope = (*repo != "@global").then_some(*repo);
+            let decoded;
+            let idem = if args[0] == "retry-hex" {
+                decoded = String::from_utf8(wvn_core::hex_decode(idem)?)?;
+                decoded.as_str()
+            } else {
+                *idem
+            };
             let record = writer
                 .retry(scope, actor, idem, &digest(hash)?)?
                 .context("request not committed")?;
@@ -93,8 +124,7 @@ fn command(writer: &mut Writer<'_>, line: &str) -> Result<()> {
             return Ok(());
         }
         _ => bail!("unknown or malformed command"),
-    }
-    let cut = writer.read(freshness)?;
+    };
     println!(
         "OK journal_len={} tip={} epoch={} clock_ms={} restored_len={}",
         cut.len,
@@ -130,8 +160,15 @@ fn serve(mut writer: Writer<'_>) -> Result<()> {
             .checked_sub(last)
             .context("clock regression")?;
         if since >= 4000 {
+            if let Err(error) = writer.poll() {
+                if writer.halted() {
+                    return Err(error);
+                }
+                // Maintenance can fail before publication, e.g. while making a
+                // private backup. A later poll can retry while reads continue.
+                eprintln!("wvnd maintenance failed: {error:#}");
+            }
             last = continuous_ms()?;
-            writer.poll()?;
             continue;
         }
         match receiver.recv_timeout(Duration::from_millis(4000 - since)) {
@@ -144,6 +181,9 @@ fn serve(mut writer: Writer<'_>) -> Result<()> {
                     println!("ERR {}", format!("{e:#}").replace(['\r', '\n'], " "));
                 }
                 io::stdout().flush()?;
+                if writer.halted() {
+                    break;
+                }
             }
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
@@ -164,7 +204,7 @@ fn main() -> Result<()> {
             }
             "--rebuild-view" if !rebuild_view => rebuild_view = true,
             "--store" | "--node" | "--signing-key" | "--trust-genesis" | "--expect-tip"
-            | "--claim" | "--bootstrap" => {
+            | "--claim" | "--bootstrap" | "--recovery-clock" | "--recovery-votes" => {
                 let value = args
                     .next()
                     .filter(|v| !v.starts_with("--"))
@@ -179,6 +219,20 @@ fn main() -> Result<()> {
     let genesis = digest(get("--trust-genesis")?)?;
     let expected_tip = opts.get("--expect-tip").map(|v| digest(v)).transpose()?;
     let node = SegmentId::parse(get("--node")?)?;
+    let recovery = match (opts.get("--recovery-clock"), opts.get("--recovery-votes")) {
+        (None, None) => None,
+        (Some(ms), Some(path))
+            if opts.contains_key("--claim") && !opts.contains_key("--bootstrap") =>
+        {
+            Some(RecoveryAdvance {
+                clock: BoundedSqlInt::new(ms.parse()?)?,
+                votes: array_file(path)?,
+            })
+        }
+        _ => bail!(
+            "clock recovery requires --claim, --recovery-clock and --recovery-votes on an existing store"
+        ),
+    };
     let signer = OpenSslFileSigner::open(
         &OpenSslPqcVerifier::discover()?,
         Path::new(get("--signing-key")?),
@@ -186,7 +240,7 @@ fn main() -> Result<()> {
     if let Some(path) = opts.get("--bootstrap") {
         bootstrap(store, &genesis, &bounded_file(path)?, &NativeVerifier)?;
     }
-    let writer = Writer::open(
+    let writer = Writer::open_with_recovery(
         Options {
             store,
             genesis: &genesis,
@@ -200,6 +254,7 @@ fn main() -> Result<()> {
             verifier: &NativeVerifier,
             codec: Some(&NativeZstd),
         },
+        recovery,
     )?;
     serve(writer)
 }

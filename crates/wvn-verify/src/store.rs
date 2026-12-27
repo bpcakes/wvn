@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use wvn_cas::{ZstdCodec, decode_local_nibble_segment, verify_pack_seek_streaming};
+use wvn_cas::{ZstdCodec, decode_local_nibble_segment};
 use wvn_core::crypto::{Digest, PqcVerifier};
 use wvn_core::error::{CoreError, Result};
-use wvn_kernel::JournalReplayState;
+use wvn_kernel::{JournalReplayState, replay::FrameChanges};
 
 use crate::historical_members::HistoricalPackStore;
 
@@ -193,7 +193,7 @@ pub fn verify_store_directory(
     verifier: &dyn PqcVerifier,
     codec: Option<&dyn ZstdCodec>,
 ) -> Result<StoreVerificationReport> {
-    let (report, _) = verify_directory(
+    let (report, _, _) = verify_directory(
         store_dir,
         genesis_anchor,
         expected_tip,
@@ -215,24 +215,71 @@ pub fn inspect_store_for_recovery(
     verifier: &dyn PqcVerifier,
     codec: Option<&dyn ZstdCodec>,
 ) -> Result<(StoreVerificationReport, BTreeSet<String>)> {
-    verify_directory(
+    let (report, pending, _) = verify_directory(
         store_dir,
         genesis_anchor,
         expected_tip,
         verifier,
         codec,
         true,
-    )
+    )?;
+    Ok((report, pending))
 }
 
-fn verify_directory(
+/// Authenticated, process-local pack index bound to one writer and log cut.
+/// It is never restored from SQLite or reused by offline verification.
+pub struct WriterCatalog<'a> {
+    root: PathBuf,
+    tip: Digest,
+    packs: Option<HistoricalPackStore<'a>>,
+    codec: Option<&'a dyn ZstdCodec>,
+}
+
+impl std::fmt::Debug for WriterCatalog<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterCatalog")
+            .field("tip", &self.tip)
+            .field("packs", &self.packs)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn inspect_writer_store<'a>(
     store_dir: &Path,
     genesis_anchor: &Digest,
     expected_tip: Option<&Digest>,
     verifier: &dyn PqcVerifier,
-    codec: Option<&dyn ZstdCodec>,
+    codec: Option<&'a dyn ZstdCodec>,
+) -> Result<(StoreVerificationReport, BTreeSet<String>, WriterCatalog<'a>)> {
+    let (report, pending, packs) = verify_directory(
+        store_dir,
+        genesis_anchor,
+        expected_tip,
+        verifier,
+        codec,
+        true,
+    )?;
+    let catalog = WriterCatalog {
+        root: store_dir.to_owned(),
+        tip: report.tip_frame_digest.clone(),
+        packs: Some(packs),
+        codec,
+    };
+    Ok((report, pending, catalog))
+}
+
+fn verify_directory<'a>(
+    store_dir: &Path,
+    genesis_anchor: &Digest,
+    expected_tip: Option<&Digest>,
+    verifier: &dyn PqcVerifier,
+    codec: Option<&'a dyn ZstdCodec>,
     recover: bool,
-) -> Result<(StoreVerificationReport, BTreeSet<String>)> {
+) -> Result<(
+    StoreVerificationReport,
+    BTreeSet<String>,
+    HistoricalPackStore<'a>,
+)> {
     let len = journal_len(store_dir)?;
     // Pass 1: cryptographic journal fold & inventory collection.
     let mut pass1 = JournalReplayState::new(Some(genesis_anchor.clone()));
@@ -254,7 +301,8 @@ fn verify_directory(
     }
 
     let (pack_store, verified_unreferenced_packs, pending) =
-        verify_catalog(store_dir, pass1, codec, recover)?;
+        verify_catalog(&discover_pack_files(store_dir)?, &pass1, codec, recover)?;
+    drop(pass1);
     // Pass 2: complete historical content-aware semantic replay against verified HistoricalPackStore.
     let mut pass2 = JournalReplayState::new(Some(genesis_anchor.clone()));
     for ord in 0..len {
@@ -277,26 +325,18 @@ fn verify_directory(
             state: pass2,
         },
         pending,
+        pack_store,
     ))
 }
 
 fn verify_catalog<'a>(
-    store_dir: &Path,
-    mut pass1: JournalReplayState,
+    disk_packs: &BTreeMap<String, PathBuf>,
+    pass1: &JournalReplayState,
     codec: Option<&'a dyn ZstdCodec>,
     recover: bool,
 ) -> Result<(HistoricalPackStore<'a>, usize, BTreeSet<String>)> {
-    let disk_packs = discover_pack_files(store_dir)?;
-    let active_metas = pass1.active_pack_metas(None);
-    let active_keys: BTreeSet<&str> = active_metas
-        .iter()
-        .map(|m| m.physical_key.as_str())
-        .collect();
-
-    let mut redaction_frames = BTreeSet::new();
     let mut redacted_at: BTreeMap<(String, Vec<u8>), u64> = BTreeMap::new();
     for r in &pass1.redacted_log {
-        redaction_frames.insert(r.redacted_at_ordinal.get());
         redacted_at
             .entry((r.repo_id.as_str().to_owned(), r.digest.bytes().to_vec()))
             .or_insert(r.redacted_at_ordinal.get());
@@ -304,22 +344,37 @@ fn verify_catalog<'a>(
 
     // Authenticate every archived index before authorizing a purge of an
     // earlier retired copy. An unregistered orphan can never authorize itself.
-    let pack_store = HistoricalPackStore::build_and_verify(
-        &active_metas,
-        &disk_packs,
+    let mut pack_store = HistoricalPackStore::build_and_verify(
+        &pass1.active_pack_metas(None),
+        disk_packs,
         &pass1.retired_refs,
         &pass1.retired_at_ordinal,
         redacted_at,
-        std::mem::take(&mut pass1.live_redacted_by_repo),
+        pass1.live_redacted_by_repo.clone(),
         codec,
     )?;
+    let (extras, pending) = audit_disk(disk_packs, pass1, &mut pack_store, recover)?;
+    Ok((pack_store, extras, pending))
+}
+
+fn audit_disk(
+    disk_packs: &BTreeMap<String, PathBuf>,
+    pass1: &JournalReplayState,
+    pack_store: &mut HistoricalPackStore<'_>,
+    recover: bool,
+) -> Result<(usize, BTreeSet<String>)> {
+    let redaction_frames = pass1
+        .redacted_log
+        .iter()
+        .map(|r| r.redacted_at_ordinal.get())
+        .collect();
     let purge_keys = purge_inventory(
         &pass1.retired_at_ordinal,
         &redaction_frames,
         pack_store.erased_retirements(),
     );
     for key in &purge_keys {
-        if active_keys.contains(key.as_str()) || (!recover && disk_packs.contains_key(key)) {
+        if pack_store.is_active(key) || (!recover && disk_packs.contains_key(key)) {
             return Err(CoreError::protocol(
                 "ERR_UNPURGED_REDACTED_PACK",
                 format!("pack {key:?} in the redaction inventory is still present"),
@@ -328,34 +383,23 @@ fn verify_catalog<'a>(
     }
 
     // Audit any unreferenced/draining packs on disk: valid structure and ZERO redacted digests.
+    pack_store.prune_extras(disk_packs);
     let mut verified_unreferenced_packs = 0usize;
-    for (pkey, path) in &disk_packs {
-        if active_keys.contains(pkey.as_str()) || purge_keys.contains(pkey) {
+    for (pkey, path) in disk_packs {
+        if pack_store.is_active(pkey) || purge_keys.contains(pkey) {
             continue;
         }
-        let file = File::open(path)
-            .map_err(|e| CoreError::InvalidPack(format!("open extra pack {path:?} failed: {e}")))?;
-        let (_footer, _widx_dig, entries) = verify_pack_seek_streaming(file)?;
-        let parts: Vec<&str> = pkey.split('/').collect();
-        let repo_name = if parts.len() >= 4 { parts[1] } else { "" };
-        if let Some(redacted) = pack_store.erased_ids(repo_name) {
-            if entries.iter().any(|e| redacted.contains(&e.member_id)) {
-                return Err(CoreError::protocol(
-                    "ERR_UNPURGED_REDACTED_PACK",
-                    format!("unreferenced/retired pack {pkey:?} on disk contains redacted digest"),
-                ));
-            }
-        }
+        pack_store.audit_extra(pkey, path)?;
         verified_unreferenced_packs += 1;
     }
 
-    Ok((pack_store, verified_unreferenced_packs, purge_keys))
+    Ok((verified_unreferenced_packs, purge_keys))
 }
 
 /// Validate a proposed signed frame against a previously verified full-store
 /// cut. An append must still win the conditional write at this exact ordinal.
-/// Only the new frame runs twice, and purely administrative frames need no
-/// new pack reads. The authoritative state is untouched on every failure.
+/// Purely administrative frames need no new pack reads. The supplied state
+/// is untouched on every failure.
 pub fn verify_store_append(
     store_dir: &Path,
     prior: &JournalReplayState,
@@ -363,21 +407,107 @@ pub fn verify_store_append(
     verifier: &dyn PqcVerifier,
     codec: Option<&dyn ZstdCodec>,
 ) -> Result<(JournalReplayState, BTreeSet<String>)> {
-    let mut first = prior.clone();
-    first.apply_on_disk_frame(raw, verifier)?;
-    let frame = wvn_kernel::SignedJournalFrame::decode_on_disk(raw)?;
-    if frame
-        .entries
-        .iter()
-        .all(|e| wvn_kernel::parse_log_entry_envelope(e).is_ok_and(|(_, tag, _)| tag <= 9))
-    {
-        return Ok((first, BTreeSet::new()));
-    }
-    let redaction = first.redacted_log.len() > prior.redacted_log.len();
-    let (packs, _, purge_keys) = verify_catalog(store_dir, first, codec, redaction)?;
     let mut next = prior.clone();
-    next.apply_on_disk_frame_with_store(raw, verifier, Some(&packs))?;
-    Ok((next, purge_keys))
+    let mut catalog = WriterCatalog {
+        root: store_dir.to_owned(),
+        tip: prior
+            .tip_frame_digest()
+            .ok_or_else(|| CoreError::InvalidFrame("missing writer tip".into()))?
+            .clone(),
+        packs: None,
+        codec,
+    };
+    let (_, pending) = catalog.apply(&mut next, raw, verifier)?;
+    Ok((next, pending))
+}
+
+impl WriterCatalog<'_> {
+    /// Apply a candidate in place under the writer's storage pin. The kernel
+    /// rolls back failed validation. After success the caller must publish
+    /// this exact frame or discard the writer and recover from the log.
+    pub fn apply(
+        &mut self,
+        state: &mut JournalReplayState,
+        raw: &[u8],
+        verifier: &dyn PqcVerifier,
+    ) -> Result<(FrameChanges, BTreeSet<String>)> {
+        if state.tip_frame_digest() != Some(&self.tip) {
+            return Err(CoreError::InvalidFrame(
+                "writer catalog cut mismatch".into(),
+            ));
+        }
+        let frame = wvn_kernel::SignedJournalFrame::decode_on_disk(raw)?;
+        let mut content = false;
+        let mut rewrite = false;
+        let mut added = Vec::new();
+        for entry in &frame.entries {
+            let (_, tag, body) = wvn_kernel::parse_log_entry_envelope(entry)?;
+            content |= tag > 9;
+            match tag {
+                // Tentative hints only. The fold still validates every
+                // registration and isolates siblings using pre-frame PackCut.
+                10 | 14 | 21 => {
+                    let fields = body.as_array()?;
+                    let field = match tag {
+                        10 => 7,
+                        14 => 5,
+                        _ => {
+                            rewrite |= !fields
+                                .get(5)
+                                .ok_or_else(|| {
+                                    CoreError::InvalidFrame("missing retirements".into())
+                                })?
+                                .as_array()?
+                                .is_empty();
+                            4
+                        }
+                    };
+                    let metas = fields
+                        .get(field)
+                        .ok_or_else(|| CoreError::InvalidFrame("missing added packs".into()))?
+                        .as_array()?;
+                    let max_added = if tag == 21 { 128 } else { 256 };
+                    if metas.len() > max_added {
+                        return Err(CoreError::InvalidPack("too many added packs".into()));
+                    }
+                    for value in metas {
+                        added.push(wvn_cas::CatalogedPackMeta::from_cbor(value)?);
+                    }
+                }
+                20 => rewrite = true,
+                _ => {}
+            }
+        }
+        drop(frame);
+        let mut changes = FrameChanges::default();
+        if !content {
+            self.tip =
+                state.apply_on_disk_frame_tracking(raw, verifier, None, Some(&mut changes))?;
+            return Ok((changes, BTreeSet::new()));
+        }
+
+        let disk = discover_pack_files(&self.root)?;
+        let mut packs;
+        let pending;
+        if !rewrite && self.packs.as_ref().is_some_and(|p| p.unchanged(&disk)) {
+            packs = self.packs.take().expect("checked above");
+            packs.extend_verified(&added, &disk)?;
+            pending = audit_disk(&disk, state, &mut packs, false)?.1;
+        } else {
+            // A rewrite needs the post-frame inventory, including archived
+            // indexes for packs that may already be physically absent.
+            let mut projected = state.clone();
+            projected.apply_on_disk_frame(raw, verifier)?;
+            let redaction = projected.redacted_log.len() > state.redacted_log.len();
+            (packs, _, pending) = verify_catalog(&disk, &projected, self.codec, redaction)?;
+        }
+        // Never install tentative indexes on validation failure. The next
+        // content request will rebuild them from its verified prefix.
+        self.tip =
+            state.apply_on_disk_frame_tracking(raw, verifier, Some(&packs), Some(&mut changes))?;
+        self.packs = Some(packs);
+        Ok((changes, pending))
+    }
 }
 #[cfg(test)]
 mod tests {

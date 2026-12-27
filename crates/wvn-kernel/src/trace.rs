@@ -119,3 +119,131 @@ impl KernelTraceEvent {
         Self::from_cbor(&val)
     }
 }
+
+/// Bounded projections for differential replay. These record the journal
+/// cut and the catalog epoch, not the live lease or physical store.
+#[cfg(feature = "trace")]
+mod replay {
+    use super::*;
+    use crate::{JournalReplayState, MemberStore};
+    use wvn_core::{
+        CborValue::{Array, Map, Null, Text, Uint},
+        HashAlg, PqcVerifier, digest_bytes,
+    };
+
+    // Model identities in formal/traces/corpus.json. The simulation checks
+    // these against the pinned record before consuming the stream.
+    struct Model {
+        name: &'static str,
+        cfg: &'static str,
+        tla: &'static str,
+    }
+
+    const LOG: Model = Model {
+        name: machines::LOG_APPENDER,
+        cfg: "c9fad8e5f7f27f0351a9aa6107f6a1bc84805be280fcaf6cb1952f780d126385",
+        tla: "7f3e08caac96a8d7908a128f8dadccc53374851c89295994e4c5832125828b11",
+    };
+
+    const CATALOG: Model = Model {
+        name: machines::PACK_REDACTION,
+        cfg: "88deda4005464e4d4c041d1dd49715cedb321df3a054f84733977525ec11e17d",
+        tla: "07f4cdfdb38934c1dddbe69b3aec4e36dca06af0dcb9c964424f0980e210a437",
+    };
+
+    fn journal(state: &JournalReplayState) -> CborValue {
+        Array(vec![
+            Uint(state.journal_len()),
+            Uint(state.cur_epoch),
+            state
+                .epoch_owner
+                .get(&state.cur_epoch)
+                .map_or(Null, |s| Text(s.clone())),
+            state.clock.map_or(Null, |c| Uint(c.prev_clock_ms.get())),
+            state.tip_frame_digest().map_or(Null, Digest::to_cbor),
+        ])
+    }
+
+    fn catalog(state: &JournalReplayState) -> CborValue {
+        Array(vec![
+            Uint(state.storage_epoch.get()),
+            Uint(state.seen_pack_ulids.len() as u64),
+            Uint(state.retired_refs.len() as u64),
+            Uint(state.redacted_log.len() as u64),
+        ])
+    }
+
+    fn event(
+        ordinal: BoundedSqlInt,
+        writer_epoch: PositiveSqlInt,
+        model: Model,
+        action: &str,
+        before: CborValue,
+        after: CborValue,
+    ) -> Vec<u8> {
+        // Only fixed-size tuples, validated header fields and static labels
+        // reach this point. No fallible state transition follows acceptance.
+        let commit = |v| digest_bytes(HashAlg::Sha384, &cbor_encode(v).expect("bounded trace cut"));
+        let label = |s: &str| SegmentId::parse(s).expect("static trace label");
+        let trace_kind = if before == after {
+            TraceKind::Stutter(label("Unchanged"))
+        } else {
+            TraceKind::Action(label(action))
+        };
+        KernelTraceEvent {
+            ordinal,
+            writer_epoch,
+            machine: label(model.name),
+            trace_kind,
+            pre_state_digest: commit(&before),
+            post_state_digest: commit(&after),
+            abstract_projection: Map(vec![
+                (Text("args".into()), Array(vec![])),
+                (Text("after".into()), after),
+                (Text("before".into()), before),
+                (Text("cfg_sha256".into()), Text(model.cfg.into())),
+                (Text("tla_sha256".into()), Text(model.tla.into())),
+            ]),
+        }
+        .encode_canonical()
+        .expect("bounded trace event")
+    }
+
+    impl JournalReplayState {
+        /// Emit two canonical PS-PROJ-00 events per accepted full-store
+        /// frame, in journal then catalog order. Rejected frames emit none.
+        /// As in `apply_on_disk_frame_with_store`, supply a member store for
+        /// the content-aware pass. Each sink call carries one complete CBOR item.
+        pub fn apply_on_disk_frame_traced(
+            &mut self,
+            raw: &[u8],
+            verifier: &dyn PqcVerifier,
+            members: Option<&dyn MemberStore>,
+            mut emit: impl FnMut(&[u8]),
+        ) -> Result<Digest> {
+            let ordinal = BoundedSqlInt::new(self.journal_len())?;
+            let old_epoch = self.cur_epoch;
+            let old_log = journal(self);
+            let old_catalog = catalog(self);
+            let digest = self.apply_on_disk_frame_with_store(raw, verifier, members)?;
+            let epoch = PositiveSqlInt::new(self.cur_epoch).expect("validated writer epoch");
+            let action = if ordinal.get() == 0 {
+                "Genesis"
+            } else if old_epoch != self.cur_epoch {
+                "Claim"
+            } else {
+                "Offer"
+            };
+            emit(&event(ordinal, epoch, LOG, action, old_log, journal(self)));
+            emit(&event(
+                ordinal,
+                epoch,
+                CATALOG,
+                "CatalogEpoch",
+                old_catalog,
+                catalog(self),
+            ));
+            Ok(digest)
+        }
+    }
+}

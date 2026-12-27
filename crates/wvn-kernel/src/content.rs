@@ -163,11 +163,13 @@ pub trait MemberStore {
     /// `RetiredWidx`-archived with `retire_ordinal > ordinal`), matches its `.widx` dimensions
     /// (`pack_kind`, `hash_alg`, `widx_digest`, `entry_count`, `pack_size_bytes`, `index_offset`,
     /// `index_len`), and return its verified member set for registration-time checks.
+    /// Each surviving physical envelope's RawDict0 dependency must be in `visible`.
     fn verify_registered_pack(
         &self,
         repo_id: &str,
         meta: &CatalogedPackMeta,
         ordinal: u64,
+        visible: &PackCut<'_>,
     ) -> Result<PackMemberSet>;
 }
 

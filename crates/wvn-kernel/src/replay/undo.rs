@@ -89,6 +89,28 @@ impl UndoLog {
         self.ops.push(op);
     }
 
+    pub(super) fn projection_changes(&self) -> super::FrameChanges {
+        let mut changes = super::FrameChanges::default();
+        for op in &self.ops {
+            match op {
+                UndoOp::Idem(key) => {
+                    changes.requests.insert(key.clone());
+                }
+                UndoOp::ActivePack(repo, key, _) => {
+                    changes.packs.insert((repo.clone(), key.clone()));
+                }
+                UndoOp::BranchTip(key, _) => {
+                    changes.branches.insert(key.clone());
+                }
+                UndoOp::TruncateRedactedLog(start) => {
+                    changes.redacted_from.get_or_insert(*start);
+                }
+                _ => {}
+            }
+        }
+        changes
+    }
+
     /// Snapshot `state.identity` at most once per frame (only called by tags `0, 3..=8`).
     pub(crate) fn snapshot_identity_once(&mut self, state: &JournalReplayState) {
         if !self.identity_snapshotted {

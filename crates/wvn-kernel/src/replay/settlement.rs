@@ -257,20 +257,16 @@ impl JournalReplayState {
             ));
         }
 
-        let mut own_added = Vec::with_capacity(added.len());
-        for pm in added {
-            let reg = self.register_added_pack(
-                undo,
-                repo,
-                pm,
-                h_ep,
-                ord,
-                filter_repo,
-                frame_packs,
-                members,
-            )?;
-            own_added.push(reg.physical_key);
-        }
+        let own_added = self.register_added_packs(
+            undo,
+            repo,
+            added,
+            h_ep,
+            ord,
+            filter_repo,
+            frame_packs,
+            members,
+        )?;
 
         if filter_repo.is_some_and(|f| f != repo) {
             self.settled_attempts.insert(jkey.clone());
@@ -347,7 +343,6 @@ impl JournalReplayState {
                 receipt_id: rid,
                 payload_cbor: None,
                 check_spec_cbor: None,
-                diag_text: None,
             },
         );
         undo.push(UndoOp::Settlement(sk, prev_s));
@@ -560,7 +555,6 @@ impl JournalReplayState {
 
         // 5. Validate per-terminal_kind outcome payload & referenced pack closures.
         let mut verified_receipt: Option<(CborValue, BTreeSet<Vec<u8>>)> = None;
-        let mut diag_text: Option<String> = None;
 
         match tkind {
             0 => {
@@ -813,7 +807,7 @@ impl JournalReplayState {
                         false,
                     )? {
                         let d_val = cbor_decode(&diag_raw)?;
-                        diag_text = Some(validate_salted_text_blob(&d_val, 16_384)?);
+                        validate_salted_text_blob(&d_val, 16_384)?;
                     }
                 }
             }
@@ -899,7 +893,6 @@ impl JournalReplayState {
                 receipt_id: rid,
                 payload_cbor: Some(s_pay_val),
                 check_spec_cbor: Some(cspec_val),
-                diag_text,
             },
         );
         undo.push(UndoOp::Settlement(sk, prev_s));
@@ -916,6 +909,7 @@ impl JournalReplayState {
         h_clock: u64,
         h_node: &str,
         filter_repo: Option<&str>,
+        frame_packs: &FramePackOverlay,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
     ) -> Result<()> {
@@ -1110,21 +1104,38 @@ impl JournalReplayState {
                     ));
                 }
                 let neg_diag_dig = Digest::from_cbor(&neg_fp[11])?;
-                if let Some(ref dtxt) = s_neg.diag_text {
+                // A settlement authenticates the diagnostic at its own cut.
+                // Resolve it again here instead of retaining erasable plaintext
+                // across frames. Cold replay may only have a future tombstone.
+                let erased = store.redacted_at_ordinal(repo, neg_diag_dig.bytes());
+                if erased.is_some_and(|at| at <= ord) {
+                    return Err(CoreError::InvalidFrame(
+                        "QualifyScope diagnostic_blob already redacted at qualification cut".into(),
+                    ));
+                }
+                if let Some(raw) = resolve_member_checked(
+                    store,
+                    self.live_redacted_by_repo.get(repo),
+                    repo,
+                    repo_alg,
+                    &neg_diag_dig,
+                    MemberKind::WholeBlob,
+                    ord,
+                    &self.pre_frame_pack_cut(repo, frame_packs, &[]),
+                    true,
+                    false,
+                )? {
+                    let dtxt = validate_salted_text_blob(&cbor_decode(&raw)?, 16_384)?;
                     if !dtxt.contains(sub_str) {
                         return Err(CoreError::InvalidFrame(
                             "QualifyScope expected_diag_substring missing from diagnostic_blob"
                                 .into(),
                         ));
                     }
-                } else {
-                    let red_ord = store.redacted_at_ordinal(repo, neg_diag_dig.bytes());
-                    if !red_ord.is_some_and(|ro| ro > ord) {
-                        return Err(CoreError::InvalidFrame(
-                            "QualifyScope diagnostic_blob missing or already redacted at qualification cut"
-                                .into(),
-                        ));
-                    }
+                } else if erased.is_none() {
+                    return Err(CoreError::InvalidFrame(
+                        "QualifyScope diagnostic_blob missing at qualification cut".into(),
+                    ));
                 }
             }
 

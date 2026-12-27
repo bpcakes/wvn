@@ -153,18 +153,52 @@ impl JournalReplayState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn register_added_pack(
+    pub(super) fn register_added_packs(
         &mut self,
         undo: &mut UndoLog,
         repo_id: &str,
-        raw_pm: &CborValue,
+        added: &[CborValue],
         frame_epoch: u64,
         ord: u64,
         filter_repo: Option<&str>,
         frame_packs: &mut FramePackOverlay,
         members: Option<&dyn MemberStore>,
-    ) -> Result<CatalogedPackMeta> {
-        let pm = CatalogedPackMeta::from_cbor(raw_pm)?;
+    ) -> Result<Vec<String>> {
+        // Parse the whole entry before checking any dependency. A dictionary
+        // can be later in this entry, but never in a sibling slot.
+        let metas = added
+            .iter()
+            .map(CatalogedPackMeta::from_cbor)
+            .collect::<Result<Vec<_>>>()?;
+        let own: Vec<_> = metas.iter().map(|m| m.physical_key.clone()).collect();
+        let store = members.filter(|_| filter_repo.is_none_or(|f| f == repo_id));
+        for pm in metas {
+            self.register_added_pack(
+                undo,
+                repo_id,
+                pm,
+                frame_epoch,
+                ord,
+                frame_packs,
+                store,
+                &own,
+            )?;
+        }
+        Ok(own)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_added_pack(
+        &mut self,
+        undo: &mut UndoLog,
+        repo_id: &str,
+        pm: CatalogedPackMeta,
+        frame_epoch: u64,
+        ord: u64,
+        frame_packs: &mut FramePackOverlay,
+        members: Option<&dyn MemberStore>,
+        own: &[String],
+    ) -> Result<()> {
         let repo_alg = *self
             .repo_hash_algs
             .get(repo_id)
@@ -189,17 +223,16 @@ impl JournalReplayState {
             ));
         }
         undo.push(UndoOp::SeenPackUlid(ulid, false));
-        if filter_repo.is_none_or(|f| f == repo_id) {
-            if let Some(store) = members {
-                let mset = store.verify_registered_pack(repo_id, &pm, ord)?;
-                if let Some(already_red) = self.live_redacted_by_repo.get(repo_id) {
-                    for (mid, _) in &mset {
-                        if already_red.contains(mid) {
-                            return Err(CoreError::protocol(
-                                "ERR_REDACTED_CONTENT_REINTRODUCED",
-                                "pack contains previously redacted digest",
-                            ));
-                        }
+        if let Some(store) = members {
+            let visible = self.pre_frame_pack_cut(repo_id, frame_packs, own);
+            let mset = store.verify_registered_pack(repo_id, &pm, ord, &visible)?;
+            if let Some(already_red) = self.live_redacted_by_repo.get(repo_id) {
+                for (mid, _) in &mset {
+                    if already_red.contains(mid) {
+                        return Err(CoreError::protocol(
+                            "ERR_REDACTED_CONTENT_REINTRODUCED",
+                            "pack contains previously redacted digest",
+                        ));
                     }
                 }
             }
@@ -218,8 +251,8 @@ impl JournalReplayState {
             .added_by_repo
             .entry(repo_id.to_owned())
             .or_default()
-            .insert(pm.physical_key.clone());
-        Ok(pm)
+            .insert(pm.physical_key);
+        Ok(())
     }
 
     pub(super) fn verify_pinned_packs(
@@ -1254,20 +1287,30 @@ impl JournalReplayState {
                 (Vec::new(), BTreeSet::new())
             };
 
-            let mut own_added = Vec::with_capacity(m_added.len());
-            for pm in m_added {
-                let meta = self.register_added_pack(
-                    undo,
-                    repo,
-                    pm,
-                    h_ep,
-                    ord,
-                    filter_repo,
-                    frame_packs,
-                    members,
-                )?;
-                own_added.push(meta.physical_key);
+            if m_ns == "sys.packs"
+                && !m_added.is_empty()
+                && m_retired.is_empty()
+                && (!self
+                    .seed_volumes
+                    .get(repo)
+                    .is_some_and(|meter| meter.eligible())
+                    || !frame_packs.seeds.insert(repo.to_owned()))
+            {
+                return Err(CoreError::InvalidPack(
+                    "SeedPack requires 100 landings and 64 MiB of L0 since the previous seed"
+                        .into(),
+                ));
             }
+            let own_added = self.register_added_packs(
+                undo,
+                repo,
+                m_added,
+                h_ep,
+                ord,
+                filter_repo,
+                frame_packs,
+                members,
+            )?;
 
             if !parsed_rrefs.is_empty() {
                 undo.push(UndoOp::TruncateRetiredRefs(self.retired_refs.len()));

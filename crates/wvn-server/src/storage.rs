@@ -1,12 +1,14 @@
 //! Single-filesystem conditional publication and recovery of signed retirements.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail, ensure};
+use nix::fcntl::{Flock, FlockArg};
 use wvn_cas::{
     decode_local_nibble_segment, encode_local_nibble_segment, local::StagedFile,
     parse_pack_physical_key_any_digest,
@@ -17,6 +19,68 @@ use wvn_core::{
 };
 use wvn_kernel::{JournalReplayState, SignedJournalFrame};
 use wvn_verify::store::{discover_pack_files, read_journal_frame};
+
+pub fn lock_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "invalid local lock file");
+    Ok(file)
+}
+
+// Reserve part of the two-second takeover budget for contention. Reader
+// admission never queues behind a drain. Both exclusive lock attempts
+// share one deadline, measured with the suspend-inclusive clock.
+const PIN_WAIT_MS: u64 = 500;
+
+fn acquire(mut file: File, exclusive: bool, deadline: u64) -> Result<Flock<File>> {
+    let mode = if exclusive {
+        FlockArg::LockExclusiveNonblock
+    } else {
+        FlockArg::LockSharedNonblock
+    };
+    loop {
+        match Flock::lock(file, mode) {
+            Ok(guard) => return Ok(guard),
+            Err((returned, nix::errno::Errno::EWOULDBLOCK)) => {
+                ensure!(
+                    exclusive && crate::continuous_ms()? < deadline,
+                    "ERR_STORAGE_BUSY"
+                );
+                file = returned;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err((_, e)) => return Err(e).context("lock local storage cut"),
+        }
+        ensure!(crate::continuous_ms()? < deadline, "ERR_STORAGE_BUSY");
+    }
+}
+
+fn admission(root: &Path, exclusive: bool, deadline: u64) -> Result<Flock<File>> {
+    let gate = lock_file(&directory(root, ".wvnd")?.join("admission.lock"))?;
+    acquire(gate, exclusive, deadline)
+}
+
+pub fn check_reader(root: &Path) -> Result<()> {
+    // An exclusive waiter closes admission until existing readers leave.
+    drop(admission(root, false, 0)?);
+    Ok(())
+}
+
+/// Hold admission only while acquiring the storage lock. Readers keep
+/// their original lock through cancellation and cleanup. An exclusive
+/// timeout never authorizes a claim, purge or write past a live reader.
+pub fn pin(root: &Path, exclusive: bool) -> Result<Flock<File>> {
+    let deadline = crate::continuous_ms()?.saturating_add(PIN_WAIT_MS);
+    let _admission = admission(root, exclusive, deadline)?;
+    let file = lock_file(&root.join(".wvnd/storage.lock"))?;
+    acquire(file, exclusive, deadline)
+}
 
 pub fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
     let path = parent.join(name);
@@ -43,12 +107,15 @@ pub fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub fn commit_frame(
     root: &Path,
     proposed: &[u8],
-    prior: &JournalReplayState,
+    signing_key: &wvn_core::VerifyingKey,
     candidate: &JournalReplayState,
     verifier: &dyn wvn_core::PqcVerifier,
     takeover: bool,
 ) -> Result<()> {
-    let ordinal = prior.journal_len();
+    let ordinal = candidate
+        .journal_len()
+        .checked_sub(1)
+        .context("empty candidate")?;
     let journal = root.join("journal");
     let path = journal.join(format!("{ordinal}.cbor"));
     match put(&path, proposed) {
@@ -62,9 +129,21 @@ pub fn commit_frame(
                 }
                 bail!("ERR_WRITER_FENCED: another frame won at ordinal {ordinal}");
             }
-            // The signature can be randomized, the signed root cannot.
-            let mut check = prior.clone();
-            check.apply_on_disk_frame(&raw, verifier)?;
+            // Only the signature may be randomized. Check it with the key
+            // that authorized this exact proposal in the pre-frame state.
+            let proposal = SignedJournalFrame::decode_on_disk(proposed)?;
+            ensure!(
+                winner.writer_key_id == proposal.writer_key_id
+                    && winner.header_cbor == proposal.header_cbor
+                    && winner.entries == proposal.entries,
+                "winning frame differs from verified proposal"
+            );
+            verifier.verify(
+                signing_key,
+                wvn_core::domains::JFRAME_SIG,
+                &winner.header_cbor,
+                &winner.writer_sig,
+            )?;
             File::open(journal)?.sync_all()?;
             Ok(())
         }
@@ -72,15 +151,12 @@ pub fn commit_frame(
     }
 }
 
-fn read_record(path: &Path) -> Result<V> {
+pub(super) fn read_record(path: &Path) -> Result<V> {
     let meta = path.symlink_metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() <= 4096,
-        "invalid local delete record"
-    );
+    ensure!(meta.is_file() && meta.len() <= 4096, "invalid local record");
     let mut bytes = Vec::new();
     File::open(path)?.take(4097).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 4096, "oversized delete record");
+    ensure!(bytes.len() <= 4096, "oversized local record");
     Ok(cbor_decode(&bytes)?)
 }
 
@@ -113,7 +189,7 @@ fn existing(root: &Path, parts: &[&str]) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-fn observed_ms(file: &Path) -> Result<u64> {
+pub(super) fn observed_ms(file: &Path) -> Result<u64> {
     let meta = file.symlink_metadata()?;
     ensure!(meta.is_file(), "invalid purge object");
     let ms = u64::try_from(meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis())?;
@@ -179,6 +255,39 @@ fn finish_delete(
         V::Uint(clock),
     ]);
     put(&done, &cbor_encode(&record)?)?;
+    Ok(())
+}
+
+/// A crash after linking a final file can leave a second name for the
+/// same bytes. Only the exclusive holder can rule out a live publisher.
+pub fn clean_staging(root: &Path) -> Result<()> {
+    for subdir in ["checkpoints", "packs", "journal"] {
+        let Some(base) = existing(root, &[subdir])? else {
+            continue;
+        };
+        let mut stack = vec![base];
+        while let Some(dir) = stack.pop() {
+            let mut changed = false;
+            for entry in dir.read_dir()? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if subdir == "packs" && kind.is_dir() {
+                    stack.push(entry.path());
+                } else if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(wvn_cas::local::is_staging_name)
+                {
+                    ensure!(kind.is_file(), "invalid private staging file");
+                    fs::remove_file(entry.path())?;
+                    changed = true;
+                }
+            }
+            if changed {
+                File::open(dir)?.sync_all()?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -264,16 +373,35 @@ fn cache_key(parts: &[&str], encoded: bool) -> Result<SlashId> {
     Ok(SlashId::parse(names.join("/"))?)
 }
 
-// As with packs, an exported logical directory and a nibble-encoded local
-// directory are both supported. Never guess a scope on an ambiguous path.
-fn cache_inventory(
+type CacheFiles = BTreeMap<String, BTreeMap<String, PathBuf>>;
+
+// The two explicit roots cannot alias one another. Keep accepting old
+// mixed stores when the legacy path identifies exactly one scope.
+pub fn cache_inventory(
     root: &Path,
     state: &JournalReplayState,
-) -> Result<BTreeMap<String, BTreeMap<String, PathBuf>>> {
-    let mut files: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
-    let Some(base) = existing(root, &["cache"])? else {
-        return Ok(files);
-    };
+    pending: &BTreeSet<&str>,
+) -> Result<CacheFiles> {
+    let mut files = CacheFiles::new();
+    for (name, encoded) in [
+        ("cache-local", Some(true)),
+        ("cache-logical", Some(false)),
+        ("cache", None),
+    ] {
+        if let Some(base) = existing(root, &[name])? {
+            scan_cache(base, encoded, state, pending, &mut files)?;
+        }
+    }
+    Ok(files)
+}
+
+fn scan_cache(
+    base: PathBuf,
+    encoded: Option<bool>,
+    state: &JournalReplayState,
+    pending: &BTreeSet<&str>,
+    files: &mut CacheFiles,
+) -> Result<()> {
     let mut stack = vec![base.clone()];
     while let Some(dir) = stack.pop() {
         for entry in dir.read_dir()? {
@@ -291,16 +419,29 @@ fn cache_inventory(
                 .context("non-UTF8 cache path")?;
             let parts: Vec<_> = rel.split('/').collect();
             ensure!(parts.len() >= 2, "missing cache key");
-            let mapped = decode_local_nibble_segment(parts[0], parts[1])
-                .ok()
-                .filter(|s| state.repos.contains(s.as_str()));
+            let mapped = match encoded {
+                Some(false) => None,
+                Some(true) => {
+                    ensure!(parts.len() >= 3, "missing local cache key");
+                    Some(decode_local_nibble_segment(parts[0], parts[1])?)
+                }
+                None => decode_local_nibble_segment(parts[0], parts[1])
+                    .ok()
+                    .filter(|s| parts.len() >= 3 && state.repos.contains(s.as_str())),
+            };
             let (repo, suffix) = if let Some(id) = &mapped {
-                ensure!(!state.repos.contains(parts[0]), "ambiguous cache scope");
+                if encoded.is_none() && state.repos.contains(parts[0]) {
+                    ensure!(
+                        !pending.contains(id.as_str()) && !pending.contains(parts[0]),
+                        "ambiguous cache scope at {path:?}, move to cache-local or cache-logical"
+                    );
+                    continue;
+                }
                 (id.as_str(), &parts[2..])
             } else {
                 (parts[0], &parts[1..])
             };
-            if !state.live_redacted_by_repo.contains_key(repo) {
+            if !pending.contains(repo) {
                 continue;
             }
             let key = cache_key(suffix, mapped.is_some())?;
@@ -311,77 +452,144 @@ fn cache_inventory(
             ensure!(prior.is_none(), "duplicate cache object");
         }
     }
-    Ok(files)
+    Ok(())
+}
+
+fn cache_target(repo: &str, key: &str) -> V {
+    V::Array(vec![
+        V::Uint(2),
+        V::Array(vec![
+            V::Text(repo.to_owned()),
+            V::Text(key.to_owned()),
+            V::Text(format!("cache/{repo}/{key}")),
+        ]),
+    ])
+}
+
+fn cache_intents(
+    root: &Path,
+    scope: &[&str],
+    repo: &str,
+    attempt: &str,
+    completed: bool,
+) -> Result<BTreeSet<String>> {
+    let mut keys = BTreeSet::new();
+    // An intent can supply a missing logical key only. It can never add
+    // a path to the inventory or authorize deletion in a different repo.
+    if let Some(dir) = existing(root, scope)? {
+        for item in dir.read_dir()? {
+            let item = item?;
+            ensure!(
+                item.file_type()?.is_dir(),
+                "invalid cache receipt directory"
+            );
+            let path = item.path().join(format!("{attempt}.intent.cbor"));
+            if !path.try_exists()? {
+                continue;
+            }
+            let intent = read_record(&path)?;
+            let [_, V::Array(target), _, _, _] = intent.as_array()? else {
+                bail!("invalid cache intent")
+            };
+            let [V::Uint(2), V::Array(fields)] = target.as_slice() else {
+                bail!("invalid cache target")
+            };
+            let [_, V::Text(key), _] = fields.as_slice() else {
+                bail!("invalid cache key")
+            };
+            let key = SlashId::parse(key)?;
+            ensure!(
+                item.file_name() == hex_encode(&blake3_hash(key.as_str().as_bytes())).as_str(),
+                "misfiled cache intent"
+            );
+            let done = item.path().join(format!("{attempt}.done.cbor"));
+            if completed && done.try_exists()? {
+                let target = cache_target(repo, key.as_str());
+                let id = V::Text(attempt.to_owned());
+                check_record(&path, &target, &id, false)?;
+                check_record(&done, &target, &id, true)?;
+                continue;
+            }
+            keys.insert(key.as_str().to_owned());
+        }
+    }
+    Ok(keys)
 }
 
 fn purge_cache(root: &Path, state: &JournalReplayState, clock: u64) -> Result<()> {
-    let mut files = cache_inventory(root, state)?;
     let mut cuts = BTreeMap::new();
     for erased in &state.redacted_log {
         cuts.insert(&erased.repo_id, erased.redacted_at_ordinal.get());
     }
+    // Keep an explicit end to each frozen scan, even when it was empty.
+    // A done receipt refers to that incarnation of a cache key only. A
+    // later refill must survive until the next redaction of this repository.
+    let mut pending = BTreeSet::new();
+    let mut cycles = Vec::new();
     for (repo, ordinal) in cuts {
         let (hi, lo) = encode_local_nibble_segment(repo);
-        let scope = ["authority", "deletes", "cache", &hi, &lo];
         let attempt = encode_fixed_ulid(ordinal, 1)?;
+        let mut path = root.to_path_buf();
+        for part in [".wvnd", "purges", &hi, &lo] {
+            path = directory(&path, part)?;
+        }
+        let marker = path.join(format!("{attempt}.cbor"));
+        let digest = state
+            .frame_digests
+            .get(usize::try_from(ordinal)?)
+            .context("missing redaction frame")?;
+        let record = V::Array(vec![
+            V::Uint(1),
+            V::Text(repo.as_str().into()),
+            V::Uint(ordinal),
+            digest.to_cbor(),
+        ]);
+        let completed = marker.try_exists()?;
+        let scope = ["authority", "deletes", "cache", &hi, &lo];
+        if completed {
+            ensure!(
+                read_record(&marker)? == record,
+                "invalid completed cache purge"
+            );
+        }
+        let keys = cache_intents(root, &scope, repo.as_str(), &attempt, completed)?;
+        if completed && keys.is_empty() {
+            continue;
+        }
+        pending.insert(repo.as_str());
+        cycles.push((repo, hi, lo, attempt, marker, record, completed, keys));
+    }
+    let mut files = if pending.is_empty() {
+        BTreeMap::new()
+    } else {
+        cache_inventory(root, state, &pending)?
+    };
+    for (repo, hi, lo, attempt, marker, record, completed, mut keys) in cycles {
         let mut inventory = files.remove(repo.as_str()).unwrap_or_default();
-        let mut keys: BTreeSet<_> = inventory.keys().cloned().collect();
-        // An intent can supply a missing logical key only. It can never add
-        // a path to the inventory or authorize deletion in a different repo.
-        if let Some(dir) = existing(root, &scope)? {
-            for item in dir.read_dir()? {
-                let item = item?;
-                ensure!(
-                    item.file_type()?.is_dir(),
-                    "invalid cache receipt directory"
-                );
-                let path = item.path().join(format!("{attempt}.intent.cbor"));
-                if !path.try_exists()? {
-                    continue;
-                }
-                let intent = read_record(&path)?;
-                let [_, V::Array(target), _, _, _] = intent.as_array()? else {
-                    bail!("invalid cache intent")
-                };
-                let [V::Uint(2), V::Array(fields)] = target.as_slice() else {
-                    bail!("invalid cache target")
-                };
-                let [_, V::Text(key), _] = fields.as_slice() else {
-                    bail!("invalid cache key")
-                };
-                let key = SlashId::parse(key)?;
-                ensure!(
-                    item.file_name() == hex_encode(&blake3_hash(key.as_str().as_bytes())).as_str(),
-                    "misfiled cache intent"
-                );
-                keys.insert(key.as_str().to_owned());
-            }
+        if !completed {
+            keys.extend(inventory.keys().cloned());
         }
         for key in keys {
             let id = hex_encode(&blake3_hash(key.as_bytes()));
-            let target = V::Array(vec![
-                V::Uint(2),
-                V::Array(vec![
-                    V::Text(repo.as_str().to_owned()),
-                    V::Text(key.clone()),
-                    V::Text(format!("cache/{}/{key}", repo.as_str())),
-                ]),
-            ]);
-            finish_delete(
-                root,
-                &["authority", "deletes", "cache", &hi, &lo, &id],
-                &attempt,
-                target,
-                inventory.remove(&key).as_deref(),
-                clock,
-            )?;
+            let target = cache_target(repo.as_str(), &key);
+            let scope = ["authority", "deletes", "cache", &hi, &lo, &id];
+            let file = inventory.remove(&key);
+            // A missing terminal receipt still needs a provider observation.
+            // Never authorize unlinking a new incarnation with an old intent.
+            ensure!(
+                !completed || file.is_none(),
+                "cache refill with incomplete prior receipt"
+            );
+            finish_delete(root, &scope, &attempt, target, file.as_deref(), clock)?;
+        }
+        if !completed {
+            put(&marker, &cbor_encode(&record)?)?;
         }
     }
     Ok(())
 }
 
-/// Only the single-threaded active writer reaches this function. At this
-/// boundary the candidate member store and all its file handles are dropped.
+/// The caller holds the exclusive journal pin for the entire recovery.
 pub fn finish_purges(
     root: &Path,
     state: &JournalReplayState,
@@ -390,6 +598,7 @@ pub fn finish_purges(
     let Some(last) = state.redacted_log.last() else {
         return Ok(());
     };
+    clean_staging(root)?;
     let disk = discover_pack_files(root)?;
     let clock = state
         .clock
@@ -409,29 +618,40 @@ pub fn finish_purges(
             .retired_at_ordinal
             .get(key)
             .context("missing retirement index")?;
-        let repo = retired.repo_id.as_str();
-        let (_, incarnation, _, _) =
-            parse_pack_physical_key_any_digest(key, repo, retired.pack_kind)?;
-        let target = V::Array(vec![
-            V::Uint(0),
-            V::Array(vec![
-                V::Text(repo.into()),
-                V::Uint(retired.pack_kind as u64),
-                V::Text(key.clone()),
-                V::Text(incarnation.clone()),
-            ]),
-        ]);
-        let (hi, lo) = encode_local_nibble_segment(&retired.repo_id);
-        let parts = ["authority", "deletes", "pack", &hi, &lo, &incarnation];
-        finish_delete(
+        finish_pack_delete(
             root,
-            &parts,
+            &retired.repo_id,
+            retired.pack_kind,
+            key,
             &encode_fixed_ulid(ordinal, 1)?,
-            target,
             disk.get(key).map(PathBuf::as_path),
             clock,
         )?;
     }
     ensure!(remaining.is_empty(), "unresolved purge at recovery");
     Ok(())
+}
+
+pub(super) fn finish_pack_delete(
+    root: &Path,
+    repo: &wvn_core::SegmentId,
+    kind: wvn_cas::PackKind,
+    key: &str,
+    attempt: &str,
+    file: Option<&Path>,
+    clock: u64,
+) -> Result<()> {
+    let (_, incarnation, _, _) = parse_pack_physical_key_any_digest(key, repo.as_str(), kind)?;
+    let target = V::Array(vec![
+        V::Uint(0),
+        V::Array(vec![
+            V::Text(repo.as_str().into()),
+            V::Uint(kind as u64),
+            V::Text(key.into()),
+            V::Text(incarnation.clone()),
+        ]),
+    ]);
+    let (hi, lo) = encode_local_nibble_segment(repo);
+    let parts = ["authority", "deletes", "pack", &hi, &lo, &incarnation];
+    finish_delete(root, &parts, attempt, target, file, clock)
 }

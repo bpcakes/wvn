@@ -128,19 +128,20 @@ impl JournalReplayState {
 
         // Register entry's added packs in `frame_packs` so sibling entries stay isolated while
         // this entry sees `pre_frame_active_packs ∪ own_added`.
-        let mut own_added = Vec::with_capacity(added.len());
-        for pm in added {
-            let reg = self.register_added_pack(
-                undo,
-                repo,
-                pm,
-                h_ep,
-                ord,
-                filter_repo,
-                frame_packs,
-                members,
-            )?;
-            own_added.push(reg.physical_key);
+        let own_added = self.register_added_packs(
+            undo,
+            repo,
+            added,
+            h_ep,
+            ord,
+            filter_repo,
+            frame_packs,
+            members,
+        )?;
+        let traffic = frame_packs.traffic.entry(repo.to_owned()).or_default();
+        for key in &own_added {
+            let bytes = self.active_packs[repo][key].pack_size_bytes;
+            traffic.l0_bytes = traffic.l0_bytes.saturating_add(bytes);
         }
 
         if filter_repo.is_some_and(|f| f != repo) {

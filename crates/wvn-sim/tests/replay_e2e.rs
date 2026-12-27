@@ -25,6 +25,79 @@ use wvn_verify::{SystemZstdCodec, verify_portable_bundle_reader, verify_store_di
 
 const B3: HashAlg = HashAlg::Blake3_256;
 
+/// Independently recompute the commitments sent to Lean's KernelEvent.inspect.
+fn check_event(
+    raw: &[u8],
+    previous: &mut BTreeMap<SegmentId, Digest>,
+    oracle: Option<&mut wvn_sim::OracleClient>,
+) -> wvn_kernel::KernelTraceEvent {
+    use CborValue::{Array, Bool, Bytes, Text, Uint};
+    use wvn_kernel::{KernelTraceEvent, TraceKind};
+    use wvn_sim::OracleReply;
+
+    let event = KernelTraceEvent::decode_canonical(raw).unwrap();
+    assert_eq!(event.encode_canonical().unwrap(), raw);
+    let projection = event.abstract_projection.as_map().unwrap();
+    let get = |field: &str| {
+        &projection
+            .iter()
+            .find(|(k, _)| k == &Text(field.into()))
+            .unwrap()
+            .1
+    };
+    let name = event.machine.as_str();
+    let cfg = get("cfg_sha256").as_text().unwrap();
+    let tla = get("tla_sha256").as_text().unwrap();
+    let pin = format!(r#""{name}":{{"cfg_sha256":"{cfg}","tla_sha256":"{tla}""#);
+    assert!(
+        include_str!("../../../formal/traces/corpus.json")
+            .lines()
+            .next()
+            .unwrap()
+            .contains(&pin)
+    );
+    let before = get("before");
+    let after = get("after");
+    assert_eq!(
+        matches!(event.trace_kind, TraceKind::Action(_)),
+        before != after
+    );
+    if let Some(prior) = previous.insert(event.machine.clone(), event.post_state_digest.clone()) {
+        assert_eq!(prior, event.pre_state_digest);
+    }
+    let mut points = Vec::new();
+    for (state, expected) in [
+        (before, &event.pre_state_digest),
+        (after, &event.post_state_digest),
+    ] {
+        let bytes = cbor_encode(state).unwrap();
+        let digest = digest_bytes(HashAlg::Sha384, &bytes);
+        assert_eq!(&digest, expected);
+        let point = Array(vec![Uint(2), Bytes(bytes), Bytes(digest.bytes().to_vec())]);
+        if !points.contains(&point) {
+            points.push(point);
+        }
+    }
+    if let Some(oracle) = oracle {
+        let obs = Array(points);
+        assert_eq!(
+            oracle
+                .call(216, &[Bytes(raw.to_vec()), obs.clone()])
+                .unwrap(),
+            OracleReply::Decision(Bool(true))
+        );
+        let mut bad = event.clone();
+        bad.pre_state_digest = digest_bytes(HashAlg::Sha384, b"wrong cut");
+        assert_eq!(
+            oracle
+                .call(216, &[Bytes(bad.encode_canonical().unwrap()), obs])
+                .unwrap(),
+            OracleReply::Decision(Bool(false))
+        );
+    }
+    event
+}
+
 fn pqc_verifier_or_skip() -> Option<OpenSslPqcVerifier> {
     match OpenSslPqcVerifier::discover() {
         Ok(v) => Some(v),
@@ -451,50 +524,57 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
         ]),
     ]);
 
-    let mut seq_inner = vec![
-        CborValue::Text("release/build".into()),
-        CborValue::Uint(1),
-        CborValue::Text("usr_alice".into()),
-        CborValue::Text("usr_alice".into()),
-        CborValue::Text("idem_seq_1".into()),
-        CborValue::Null,
-        CborValue::Null,
-    ];
-    let seq_body_tmp = vec![CborValue::Uint(0), CborValue::Array(seq_inner.clone())];
-    let rh_seq = compute_logged_request_hash(B3, Some("payroll"), 19, &seq_body_tmp).unwrap();
-    let ca_seq_pre = cbor_encode(&CborValue::Array(vec![
-        CborValue::Uint(1),
-        CborValue::Text("payroll".into()),
-        CborValue::Uint(19),
-        CborValue::Text("usr_alice".into()),
-        CborValue::Text("usr_alice".into()),
-        CborValue::Text("idem_seq_1".into()),
-        rh_seq.to_cbor(),
-    ]))
-    .unwrap();
-    seq_inner[5] = rh_seq.to_cbor();
-    seq_inner[6] = CborValue::Array(vec![
-        CborValue::Uint(0),
-        CborValue::Array(vec![
-            alice.key_id().to_cbor(),
-            alice
-                .sign(domains::CALLER_AUTH, &ca_seq_pre)
-                .unwrap()
-                .to_cbor(),
-        ]),
-    ]);
+    let sequence = |number| {
+        let mut seq_inner = vec![
+            CborValue::Text("release/build".into()),
+            CborValue::Uint(number),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Text(format!("idem_seq_{number}")),
+            CborValue::Null,
+            CborValue::Null,
+        ];
+        let seq_body_tmp = vec![CborValue::Uint(0), CborValue::Array(seq_inner.clone())];
+        let rh_seq = compute_logged_request_hash(B3, Some("payroll"), 19, &seq_body_tmp).unwrap();
+        let ca_seq_pre = cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(1),
+            CborValue::Text("payroll".into()),
+            CborValue::Uint(19),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Text("usr_alice".into()),
+            CborValue::Text(format!("idem_seq_{number}")),
+            rh_seq.to_cbor(),
+        ]))
+        .unwrap();
+        seq_inner[5] = rh_seq.to_cbor();
+        seq_inner[6] = CborValue::Array(vec![
+            CborValue::Uint(0),
+            CborValue::Array(vec![
+                alice.key_id().to_cbor(),
+                alice
+                    .sign(domains::CALLER_AUTH, &ca_seq_pre)
+                    .unwrap()
+                    .to_cbor(),
+            ]),
+        ]);
 
+        (
+            CborValue::Array(vec![
+                CborValue::Text("payroll".into()),
+                CborValue::Uint(19),
+                CborValue::Array(vec![CborValue::Uint(0), CborValue::Array(seq_inner)]),
+            ]),
+            rh_seq,
+        )
+    };
+    let (first_sequence, rh_seq) = sequence(1);
     let f3_entries = vec![
         CborValue::Array(vec![
             CborValue::Text("acme".into()),
             CborValue::Uint(10),
             CborValue::Array(pub_body),
         ]),
-        CborValue::Array(vec![
-            CborValue::Text("payroll".into()),
-            CborValue::Uint(19),
-            CborValue::Array(vec![CborValue::Uint(0), CborValue::Array(seq_inner)]),
-        ]),
+        first_sequence,
     ];
 
     // Frame 4: ClaimWriterEpoch to epoch 2 (node_standby, +10s lease fence)
@@ -539,8 +619,30 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
     let tip_anchor = on_disk_frames.last().unwrap().1.clone();
 
     let mut replay = JournalReplayState::new(Some(genesis_anchor.clone()));
-    for (raw, expected_dig) in &on_disk_frames {
-        let got = replay.apply_on_disk_frame(raw, &verifier).unwrap();
+    let mut prior = BTreeMap::new();
+    for (ordinal, (raw, expected_dig)) in on_disk_frames.iter().enumerate() {
+        let mut machines = Vec::new();
+        let got = replay
+            .apply_on_disk_frame_traced(raw, &verifier, None, |wire| {
+                let event = check_event(wire, &mut prior, None);
+                assert_eq!(event.ordinal.get(), ordinal as u64);
+                if event.machine.as_str() == wvn_kernel::machines::LOG_APPENDER {
+                    let label = ["Genesis", "Offer", "Offer", "Offer", "Claim"][ordinal];
+                    assert_eq!(
+                        event.trace_kind,
+                        wvn_kernel::TraceKind::Action(SegmentId::parse(label).unwrap())
+                    );
+                }
+                machines.push(event.machine);
+            })
+            .unwrap();
+        assert_eq!(
+            machines.iter().map(SegmentId::as_str).collect::<Vec<_>>(),
+            [
+                wvn_kernel::machines::LOG_APPENDER,
+                wvn_kernel::machines::PACK_REDACTION
+            ]
+        );
         assert_eq!(&got, expected_dig);
     }
     assert_eq!(replay.cur_epoch, 2);
@@ -578,7 +680,9 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
     let snap = replay.clone();
     assert!(
         replay
-            .apply_on_disk_frame(&on_disk_frames[4].0, &verifier)
+            .apply_on_disk_frame_traced(&on_disk_frames[4].0, &verifier, None, |_| panic!(
+                "rejected frame emitted a trace"
+            ))
             .is_err()
     );
     assert_eq!(replay, snap);
@@ -612,6 +716,94 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
         assert_eq!(store_report.tip_frame_digest, tip_anchor);
         assert_eq!(store_report.verified_active_packs, 2);
         assert_eq!(store_report.verified_unreferenced_packs, 0);
+
+        // Start from the signed prefix. Both packs are still unregistered.
+        // The live writer must validate and register them at the publication
+        // cut, then produce exactly the state of a cold two-pass fold.
+        for ord in [3, 4] {
+            std::fs::remove_file(sdir.join(format!("journal/{ord}.cbor"))).unwrap();
+        }
+        let (prefix, pending, mut catalog) = wvn_verify::store::inspect_writer_store(
+            &sdir,
+            &genesis_anchor,
+            Some(&on_disk_frames[2].1),
+            &verifier,
+            None,
+        )
+        .unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(prefix.verified_unreferenced_packs, 2);
+        let mut live = prefix.state;
+        // This unregistered copy participates only in the extra-pack audit.
+        let paths = wvn_verify::store::discover_pack_files(&sdir).unwrap();
+        let original = &paths[&acme_packs[0].0.physical_key];
+        let extra = original.with_file_name(format!(
+            "{}-{}{}",
+            acme_packs[0].0.pack_digest.to_hex(),
+            wvn_core::encode_fixed_ulid(1, 9090).unwrap(),
+            acme_packs[0].0.pack_kind.extension()
+        ));
+        std::fs::copy(original, &extra).unwrap();
+        let (updates, _) = catalog
+            .apply(&mut live, &on_disk_frames[3].0, &verifier)
+            .unwrap();
+        assert_eq!(updates.packs.len(), 2);
+        assert_eq!(updates.requests.len(), 2);
+        assert!(updates.requests.contains(&seq_key));
+        let (claim, _) = catalog
+            .apply(&mut live, &on_disk_frames[4].0, &verifier)
+            .unwrap();
+        assert!(claim.packs.is_empty() && claim.requests.is_empty());
+        assert_eq!(live, store_report.state);
+
+        // The next operation reads no pack itself. A replaced immutable
+        // file must still invalidate the cache, even at the original size.
+        let (next, _, _) = sign_frame_raw_and_projected(
+            5,
+            Some(&tip_anchor),
+            2,
+            "node_standby",
+            12_010,
+            &[sequence(2).0],
+            &node2,
+            &seeds,
+            None,
+        );
+        let disk = wvn_verify::store::discover_pack_files(&sdir).unwrap();
+        let path = &disk[&acme_packs[0].0.physical_key];
+        let saved = std::fs::read(path).unwrap();
+        let mut altered = saved.clone();
+        altered[0] ^= 1;
+        let temp = sdir.join("replacement");
+        std::fs::write(&temp, altered).unwrap();
+        std::fs::rename(temp, path).unwrap();
+        assert!(catalog.apply(&mut live, &next, &verifier).is_err());
+        assert_eq!(live, store_report.state);
+        std::fs::write(path, saved).unwrap();
+        let (retry, _) = catalog.apply(&mut live, &next, &verifier).unwrap();
+        assert_eq!(retry.requests.len(), 1);
+        assert!(retry.packs.is_empty());
+        let mut damaged = std::fs::read(&extra).unwrap();
+        damaged[0] ^= 1;
+        let temp = sdir.join("replacement-extra");
+        std::fs::write(&temp, damaged).unwrap();
+        std::fs::rename(temp, extra).unwrap();
+        let (third, _, _) = sign_frame_raw_and_projected(
+            6,
+            live.tip_frame_digest(),
+            2,
+            "node_standby",
+            12_020,
+            &[sequence(3).0],
+            &node2,
+            &seeds,
+            None,
+        );
+        assert!(matches!(
+            catalog.apply(&mut live, &third, &verifier),
+            Err(CoreError::InvalidPack(_))
+        ));
+        assert_eq!(live.journal_len(), 6);
         let _ = std::fs::remove_dir_all(&sdir);
     }
     let _ = std::fs::remove_dir_all(&store_base);
@@ -784,6 +976,14 @@ fn rust_replays_reference_16_frame_store_and_4_bundles() {
     assert_eq!(store_report.verified_unreferenced_packs, 0);
     assert_eq!(store_report.verified_retired_widx, 1);
     assert_eq!(store_state.cur_epoch, 2);
+    // The two repositories land together in frame 8. Replacing a
+    // previously published pack in frame 14 does not erase its traffic.
+    assert_eq!(store_state.seed_volumes.len(), 2);
+    for repo in ["acme", "payroll"] {
+        let volume = store_state.seed_volumes[repo];
+        assert_eq!(volume.landings, 1);
+        assert!(volume.l0_bytes > 0);
+    }
     // The reference history changes the pack catalog in frames 4, 6, 10,
     // 12 and 14. Frames 4 and 6 each contain multiple pack-bearing slots.
     assert_eq!(store_state.storage_epoch.get(), 5);
@@ -794,15 +994,62 @@ fn rust_replays_reference_16_frame_store_and_4_bundles() {
         let mut prefix = JournalReplayState::new(Some(genesis_anchor.clone()));
         let mut changes = Vec::new();
         let mut frames = Vec::new();
+        let mut seed_events = Vec::new();
+        let mut trace_tips = BTreeMap::new();
         for ordinal in 0..store_report.journal_len {
             let raw =
                 std::fs::read(export_dir.join(format!("store/journal/{ordinal}.cbor"))).unwrap();
             let prior = prefix.storage_epoch;
-            prefix.apply_on_disk_frame(&raw, &verifier).unwrap();
-            changes.push(Bool(prefix.storage_epoch != prior));
+            prefix
+                .apply_on_disk_frame_traced(&raw, &verifier, None, |wire| {
+                    let event = check_event(wire, &mut trace_tips, Some(&mut oracle));
+                    assert_eq!(event.ordinal.get(), ordinal);
+                    if event.machine.as_str() == wvn_kernel::machines::PACK_REDACTION {
+                        changes.push(Bool(matches!(
+                            event.trace_kind,
+                            wvn_kernel::TraceKind::Action(_)
+                        )));
+                    }
+                })
+                .unwrap();
+            assert_eq!(changes.len(), ordinal as usize + 1);
+            assert_eq!(changes.last(), Some(&Bool(prefix.storage_epoch != prior)));
+            let frame = wvn_kernel::SignedJournalFrame::decode_on_disk(&raw).unwrap();
+            for entry in &frame.entries {
+                let (_, tag, _) = wvn_kernel::parse_log_entry_envelope(entry).unwrap();
+                if matches!(tag, 10 | 17 | 21) {
+                    seed_events.push(Bytes(cbor_encode(entry).unwrap()));
+                }
+            }
             frames.push(Bytes(raw));
         }
         assert_eq!(prefix.storage_epoch, store_state.storage_epoch);
+        assert_eq!(prefix.seed_volumes, store_state.seed_volumes);
+        // Give Lean the actual encoded entries so it independently selects
+        // physical pack sizes, scopes the traffic and counts landings.
+        for repo in ["acme", "payroll", "web"] {
+            let volume = prefix.seed_volumes.get(repo).copied().unwrap_or_default();
+            let reply = oracle
+                .call(
+                    335,
+                    &[
+                        Bytes(repo.as_bytes().to_vec()),
+                        Uint(0),
+                        Uint(0),
+                        Array(seed_events.clone()),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                reply,
+                OracleReply::Decision(Array(vec![
+                    Uint(volume.landings),
+                    Uint(volume.l0_bytes),
+                    Bool(volume.eligible()),
+                ])),
+                "{repo}"
+            );
+        }
         let epoch = Uint(prefix.storage_epoch.get());
         // CatalogEpoch on the same signed frame bytes, with a reader pinned
         // at the final epoch. Compare every transition as well as the tip.
@@ -857,6 +1104,13 @@ fn rust_replays_reference_16_frame_store_and_4_bundles() {
             "{fname}"
         );
         assert_eq!(report.state.cur_epoch, 2, "{fname}");
+        if let Some(repo) = &report.manifest.manifest.filter_repo {
+            assert_eq!(
+                report.state.seed_volumes.get(repo.as_str()),
+                store_state.seed_volumes.get(repo.as_str()),
+                "{fname}"
+            );
+        }
         if fname == "full.wvnbndl" {
             assert_eq!(
                 &report.state, store_state,

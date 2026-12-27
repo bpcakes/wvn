@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Transaction, params};
@@ -13,6 +13,7 @@ use wvn_cas::local::StagedFile;
 use wvn_core::{Digest, DigestHasher, HashAlg, cbor_encode};
 use wvn_kernel::{
     JournalReplayState, ReplayCheckpoint, SignedJournalFrame, parse_log_entry_envelope,
+    replay::FrameChanges,
 };
 use wvn_verify::store::read_journal_frame;
 
@@ -20,7 +21,7 @@ use crate::storage::directory;
 
 // An oversized or incompatible cache gets a cold rebuild. Never allocate a
 // buffer or consume unbounded disk space based on a compressed size header.
-const MAX_SNAPSHOT_BYTES: u64 = 8 << 30;
+const MAX_RESTORE_BYTES: u64 = 8 << 30;
 const SCHEMA: &str = "
 PRAGMA user_version=1;
 CREATE TABLE cursor(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -47,10 +48,6 @@ pub(crate) struct View {
 
 fn hash(reader: &mut File, alg: HashAlg) -> Result<Digest> {
     reader.rewind()?;
-    ensure!(
-        reader.metadata()?.len() <= MAX_SNAPSHOT_BYTES,
-        "checkpoint too large"
-    );
     let mut hasher = DigestHasher::new(alg);
     let mut block = [0; 65536];
     loop {
@@ -101,7 +98,8 @@ impl View {
         );
         let mut src = File::open(path)?;
         ensure!(
-            hash(&mut src, cp.compressed_digest.alg())? == cp.compressed_digest,
+            src.metadata()?.len() <= MAX_RESTORE_BYTES
+                && hash(&mut src, cp.compressed_digest.alg())? == cp.compressed_digest,
             "compressed checkpoint digest mismatch"
         );
         let dst = scratch.path().join("view.db");
@@ -112,9 +110,9 @@ impl View {
             .open(&dst)?;
         let mut decoder = zstd::Decoder::new(src)?;
         decoder.window_log_max(27)?;
-        let bytes = io::copy(&mut decoder.take(MAX_SNAPSHOT_BYTES + 1), &mut file)?;
+        let bytes = io::copy(&mut decoder.take(MAX_RESTORE_BYTES + 1), &mut file)?;
         ensure!(
-            bytes <= MAX_SNAPSHOT_BYTES
+            bytes <= MAX_RESTORE_BYTES
                 && hash(&mut file, cp.uncompressed_digest.alg())? == cp.uncompressed_digest,
             "uncompressed checkpoint digest mismatch"
         );
@@ -177,17 +175,22 @@ impl View {
         for ord in self.restored_len..state.journal_len() {
             insert_frame(&tx, state, ord, &read_journal_frame(root, ord)?)?;
         }
-        write_projection(&tx, state)?;
+        write_projection(&tx, state, None)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn commit(&mut self, state: &JournalReplayState, raw: &[u8]) -> Result<()> {
+    pub fn commit(
+        &mut self,
+        state: &JournalReplayState,
+        raw: &[u8],
+        changes: &FrameChanges,
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
         let cursor: u64 = tx.query_row("SELECT applied_log_len FROM cursor", [], |r| r.get(0))?;
         ensure!(cursor + 1 == state.journal_len(), "stale view cursor");
         insert_frame(&tx, state, cursor, raw)?;
-        write_projection(&tx, state)?;
+        write_projection(&tx, state, Some(changes))?;
         tx.commit()?;
         Ok(())
     }
@@ -209,7 +212,10 @@ impl View {
         Ok(())
     }
 
-    pub fn snapshot(&self, root: &Path, len: u64) -> Result<(Digest, Digest)> {
+    /// The caller holds the exclusive storage pin and has probed the tip.
+    /// A frame at ordinal < len cannot have signed a checkpoint covering len.
+    pub fn snapshot(&self, root: &Path, len: u64) -> Result<Snapshot> {
+        ensure!(self.cut()?.0 == len, "checkpoint cut changed");
         let backup = tempfile::NamedTempFile::new_in(self.scratch.path())?;
         self.db.backup("main", backup.path(), None)?;
         let mut raw = File::open(backup.path())?;
@@ -219,17 +225,37 @@ impl View {
         zstd::stream::copy_encode(&mut raw, staged.file(), 3)?;
         staged.file().flush()?;
         let compressed = hash(staged.file(), HashAlg::Blake3_256)?;
-        if let Err(e) = staged.publish() {
-            if e.kind() != io::ErrorKind::AlreadyExists {
-                return Err(e.into());
+        Ok(Snapshot {
+            path,
+            staged,
+            compressed,
+            plain,
+        })
+    }
+}
+
+/// Keep bytes private until the kernel has admitted their signed frame.
+pub(super) struct Snapshot {
+    path: PathBuf,
+    staged: StagedFile,
+    pub compressed: Digest,
+    pub plain: Digest,
+}
+
+impl Snapshot {
+    pub fn publish(self) -> Result<()> {
+        // A crash can leave an unsigned image. SQLite
+        // backups need not reproduce the same bytes across rebuilds.
+        match self.path.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "invalid unsigned checkpoint");
+                std::fs::remove_file(&self.path)?;
             }
-            ensure!(
-                path.symlink_metadata()?.is_file()
-                    && hash(&mut File::open(path)?, compressed.alg())? == compressed,
-                "different checkpoint already exists for cut {len}"
-            );
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        Ok((compressed, plain))
+        self.staged.publish()?;
+        Ok(())
     }
 }
 
@@ -261,14 +287,17 @@ fn insert_frame(
     Ok(())
 }
 
-fn write_projection(tx: &Transaction<'_>, state: &JournalReplayState) -> Result<()> {
-    // All indexes are derived from verified state. In particular a cache
-    // cannot grant roles, add a pack or invent a request result.
-    tx.execute_batch(
-        "DELETE FROM requests; DELETE FROM packs;
-        DELETE FROM branches; DELETE FROM redacted;",
-    )?;
-    for ((scope, actor, idem), req) in &state.idem_table {
+fn write_projection(
+    tx: &Transaction<'_>,
+    state: &JournalReplayState,
+    changes: Option<&FrameChanges>,
+) -> Result<()> {
+    let request = |key: &(Option<String>, String, String)| -> Result<()> {
+        let (scope, actor, idem) = key;
+        let req = state
+            .idem_table
+            .get(key)
+            .context("missing request result")?;
         tx.execute(
             "INSERT INTO requests VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![
@@ -281,20 +310,62 @@ fn write_projection(tx: &Transaction<'_>, state: &JournalReplayState) -> Result<
                 req.issued_sequence
             ],
         )?;
-    }
-    for pack in state.active_packs.values().flat_map(|repo| repo.values()) {
+        Ok(())
+    };
+    let pack = |pack: &wvn_cas::CatalogedPackMeta| -> Result<()> {
         tx.execute(
             "INSERT INTO packs VALUES (?1,?2)",
             params![pack.physical_key, cbor_encode(&pack.to_cbor())?],
         )?;
-    }
-    for ((repo, branch), tip) in &state.branch_tips {
+        Ok(())
+    };
+    let branch = |key: &(String, String)| -> Result<()> {
+        let (repo, branch) = key;
+        let tip = state
+            .branch_tips
+            .get(key)
+            .context("missing updated branch")?;
         tx.execute(
-            "INSERT INTO branches VALUES (?1,?2,?3)",
+            "INSERT OR REPLACE INTO branches VALUES (?1,?2,?3)",
             params![repo, branch, tip.bytes()],
         )?;
-    }
-    for item in &state.redacted_log {
+        Ok(())
+    };
+    let redacted = if let Some(changes) = changes {
+        changes.requests.iter().try_for_each(request)?;
+        for (repo, key) in &changes.packs {
+            if let Some(meta) = state
+                .active_packs
+                .get(repo)
+                .and_then(|packs| packs.get(key))
+            {
+                pack(meta)?;
+            } else {
+                ensure!(
+                    tx.execute("DELETE FROM packs WHERE key=?1", [key])? == 1,
+                    "missing retired pack"
+                );
+            }
+        }
+        changes.branches.iter().try_for_each(branch)?;
+        changes.redacted_from.unwrap_or(state.redacted_log.len())
+    } else {
+        // On recovery rebuild every index from verified state, even when
+        // a checkpoint provided the frames and entries prefix.
+        tx.execute_batch(
+            "DELETE FROM requests; DELETE FROM packs;
+             DELETE FROM branches; DELETE FROM redacted;",
+        )?;
+        state.idem_table.keys().try_for_each(request)?;
+        state
+            .active_packs
+            .values()
+            .flat_map(|repo| repo.values())
+            .try_for_each(pack)?;
+        state.branch_tips.keys().try_for_each(branch)?;
+        0
+    };
+    for item in &state.redacted_log[redacted..] {
         tx.execute(
             "INSERT OR IGNORE INTO redacted VALUES (?1,?2,?3)",
             params![

@@ -53,6 +53,37 @@ pub struct ScopeQualRecord {
     pub signers: Vec<(Digest, String)>,
 }
 
+/// PS-MUT-GC-01. Only accepted publications and landings create demand.
+/// Capping at each threshold keeps the meter independent of history length.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SeedVolume {
+    pub landings: u64,
+    pub l0_bytes: u64,
+}
+
+impl SeedVolume {
+    pub const THRESHOLD: Self = Self {
+        landings: 100,
+        l0_bytes: 64 << 20,
+    };
+
+    #[must_use]
+    pub fn eligible(self) -> bool {
+        self.landings >= Self::THRESHOLD.landings && self.l0_bytes >= Self::THRESHOLD.l0_bytes
+    }
+
+    fn add(&mut self, traffic: Self) {
+        self.landings = self
+            .landings
+            .saturating_add(traffic.landings)
+            .min(Self::THRESHOLD.landings);
+        self.l0_bytes = self
+            .l0_bytes
+            .saturating_add(traffic.l0_bytes)
+            .min(Self::THRESHOLD.l0_bytes);
+    }
+}
+
 /// Lightweight O(frame-size) pack-key overlay tracking packs added or retired within the
 /// currently executing frame so every entry views the exact pre-frame active pack cut without
 /// cloning `active_packs` per frame.
@@ -61,6 +92,10 @@ pub(super) struct FramePackOverlay {
     pub added_by_repo: BTreeMap<String, BTreeSet<String>>,
     pub retired_by_repo: BTreeMap<String, BTreeSet<String>>,
     pub multiple_rewrites: BTreeSet<String>,
+    // Eligibility uses the frozen pre-frame meter. Discard these deltas
+    // on any rejection, including a failure in a later sibling.
+    traffic: BTreeMap<String, SeedVolume>,
+    seeds: BTreeSet<String>,
 }
 
 /// Ring 0 Revision metadata indexed during journal replay.
@@ -113,8 +148,6 @@ pub struct ReplaySettlement {
     pub payload_cbor: Option<CborValue>,
     /// Decoded `CheckSpec` when verified with a `MemberStore`.
     pub check_spec_cbor: Option<CborValue>,
-    /// Decoded `diagnostic_blob` text when present and unredacted.
-    pub diag_text: Option<String>,
 }
 
 /// Ring 0 receipt metadata indexed during journal replay (`tag = 14`).
@@ -187,6 +220,16 @@ pub struct ReplayCheckpoint {
 /// Index key for a module's event stream (scope, namespace, event key).
 pub type ModuleEventKey = (Option<String>, String, String);
 
+/// Keys touched by a successful frame in the writer's materialized indexes.
+/// Values are always read from the final verified state, including removals.
+#[derive(Debug, Default)]
+pub struct FrameChanges {
+    pub requests: BTreeSet<(Option<String>, String, String)>,
+    pub packs: BTreeSet<(String, String)>,
+    pub branches: BTreeSet<(String, String)>,
+    pub redacted_from: Option<usize>,
+}
+
 /// Complete Sans-IO Ring 0 transactional journal replay state supporting atomic two-pass
 /// `apply_frame` across all 22 log entry tags (`0..=21`) and full or filtered `WVNBNDL1` streams.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -209,6 +252,8 @@ pub struct JournalReplayState {
     /// Positions preserve event order without copying opaque payloads into RAM.
     pub module_events: BTreeMap<ModuleEventKey, Vec<JournalPosition>>,
     pub active_packs: BTreeMap<String, BTreeMap<String, CatalogedPackMeta>>,
+    /// Absent means zero, including immediately after a seed.
+    pub seed_volumes: BTreeMap<String, SeedVolume>,
     pub seen_pack_ulids: BTreeSet<String>,
     pub retired_refs: Vec<RetiredPackRef>,
     /// `physical_key -> ordinal` at which the pack was retired via `RedactContent` or `ConsolidatePacks`.
@@ -362,6 +407,14 @@ impl JournalReplayState {
         header.validate()?;
         Ok(header)
     }
+
+    /// Determine the clock limits for a full local proposal. Signed authority
+    /// is still validated when the frame is applied.
+    pub fn proposal_clock_class(&self, entries: &[CborValue]) -> Result<FrameClockClass> {
+        let claim = entries.len() == 1 && parse_log_entry_envelope(&entries[0])?.1 == 1;
+        classify_frame_clock(&self.identity, entries, 0, claim)
+    }
+
     /// Apply one raw on-disk `SignedJournalFrame` (`journal/<ordinal>.cbor`) atomically (Pass 1 structural fold).
     pub fn apply_on_disk_frame(
         &mut self,
@@ -378,6 +431,18 @@ impl JournalReplayState {
         raw_cbor: &[u8],
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
+    ) -> Result<Digest> {
+        self.apply_on_disk_frame_tracking(raw_cbor, verifier, members, None)
+    }
+
+    /// As in [Self::apply_on_disk_frame_with_store], optionally collecting
+    /// projection changes from the same atomic transaction on success.
+    pub fn apply_on_disk_frame_tracking(
+        &mut self,
+        raw_cbor: &[u8],
+        verifier: &dyn PqcVerifier,
+        members: Option<&dyn MemberStore>,
+        changes: Option<&mut FrameChanges>,
     ) -> Result<Digest> {
         let frame = SignedJournalFrame::decode_on_disk(raw_cbor)?;
         let mut seeds = BTreeMap::new();
@@ -396,6 +461,7 @@ impl JournalReplayState {
             None,
             verifier,
             members,
+            changes,
         )
     }
 
@@ -472,6 +538,7 @@ impl JournalReplayState {
             filter_repo,
             verifier,
             members,
+            None,
         )
     }
 
@@ -488,6 +555,7 @@ impl JournalReplayState {
         filter_repo: Option<&str>,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
+        changes: Option<&mut FrameChanges>,
     ) -> Result<Digest> {
         let ord = self.frame_digests.len() as u64;
         if header.ordinal.get() != ord {
@@ -502,7 +570,7 @@ impl JournalReplayState {
         // Genesis Frame (ordinal == 0)
         // ====================================================================
         if ord == 0 {
-            return self.apply_genesis_frame(
+            let digest = self.apply_genesis_frame(
                 header_cbor,
                 header,
                 writer_key_id,
@@ -511,7 +579,11 @@ impl JournalReplayState {
                 withheld_count,
                 fdig,
                 verifier,
-            );
+            )?;
+            if let Some(changes) = changes {
+                *changes = FrameChanges::default();
+            }
+            return Ok(digest);
         }
 
         // ====================================================================
@@ -635,6 +707,9 @@ impl JournalReplayState {
         );
         match res {
             Ok(()) => {
+                if let Some(changes) = changes {
+                    *changes = undo.projection_changes();
+                }
                 self.frame_digests.push(fdig.clone());
                 Ok(fdig)
             }
@@ -946,6 +1021,7 @@ impl JournalReplayState {
                     h_clock,
                     h_node,
                     filter_repo,
+                    &frame_packs,
                     verifier,
                     members,
                 )?,
@@ -986,6 +1062,11 @@ impl JournalReplayState {
                     if let Some(sr) = ret_opt {
                         staged_retracts.entry(lg_id.clone()).or_default().push(sr);
                     }
+                    frame_packs
+                        .traffic
+                        .entry(win.repo_id.clone())
+                        .or_default()
+                        .landings += 1;
                     staged_landings.entry(lg_id).or_default().push(win);
                 }
                 18 => self.apply_release_lifecycle(
@@ -1211,6 +1292,14 @@ impl JournalReplayState {
                 filter_repo,
             )?;
             self.storage_epoch = self.storage_epoch.checked_succ()?;
+        }
+        // Sibling traffic cannot pay for this frame's seed. Carry it
+        // forward regardless of the ordering of the disclosed slots.
+        for repo in frame_packs.seeds {
+            self.seed_volumes.remove(&repo);
+        }
+        for (repo, delta) in frame_packs.traffic {
+            self.seed_volumes.entry(repo).or_default().add(delta);
         }
         self.revisions.extend(pending_revisions);
         self.checkpoints_catalog.extend(checkpoints);

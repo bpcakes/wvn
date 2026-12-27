@@ -5,13 +5,14 @@ pub mod providers;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod uploads;
 mod view;
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{Flock, FlockArg};
@@ -19,15 +20,46 @@ use nix::time::{ClockId, clock_gettime};
 use wvn_cas::{ZstdCodec, encode_local_nibble_segment};
 use wvn_core::{
     BoundedSqlInt, CborValue as V, Digest, PositiveSqlInt, PqcSigner, PqcVerifier, SegmentId,
-    bounds::{MAX_AUTONOMOUS_CLOCK_STEP_MS, WRITER_READ_LEASE_MS},
+    bounds::{MAX_AUTONOMOUS_CLOCK_STEP_MS, MAX_SINGLE_FRAME_CLOCK_JUMP_MS, WRITER_READ_LEASE_MS},
     cbor_decode, cbor_encode, domains,
 };
 use wvn_kernel::{
-    JournalReplayState, ReadFreshness, ReadLeaseState, ReplayRequest, parse_log_entry_envelope,
+    FrameClockClass, JournalReplayState, ReadFreshness, ReadLeaseState, ReplayRequest,
+    parse_log_entry_envelope,
 };
-use wvn_verify::store::{inspect_store_for_recovery, read_journal_frame, verify_store_append};
+use wvn_verify::store::{WriterCatalog, inspect_writer_store, read_journal_frame};
 
-use crate::view::View;
+use crate::view::{Snapshot, View};
+
+fn wall_ms() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+
+// PS-CORE-03. Check the *uncapped* wall gap, including across restart.
+// Only a quorum-verified tag 9 may cross this boundary.
+fn ordinary_clock(
+    previous: BoundedSqlInt,
+    wall: u64,
+    class: FrameClockClass,
+) -> Result<BoundedSqlInt> {
+    let gap = wall.saturating_sub(previous.get());
+    ensure!(
+        gap <= MAX_SINGLE_FRAME_CLOCK_JUMP_MS,
+        "ERR_CLOCK_JUMP_REQUIRES_ADMIN"
+    );
+    let step = match class {
+        FrameClockClass::ClaimWriterEpoch => {
+            gap.clamp(WRITER_READ_LEASE_MS, MAX_AUTONOMOUS_CLOCK_STEP_MS)
+        }
+        FrameClockClass::WriterAutonomousOnly => gap.min(MAX_AUTONOMOUS_CLOCK_STEP_MS),
+        FrameClockClass::ClientOrAdminSigned { .. } => gap,
+        FrameClockClass::AdminAdvanceClockQuorum => bail!("explicit voted clock required"),
+    };
+    Ok(previous.checked_add(step)?)
+}
 
 /// Suspend-inclusive, independent of the wall clock. Darwin's raw monotonic
 /// clock includes sleep, unlike CLOCK_UPTIME_RAW and std::time::Instant.
@@ -72,13 +104,47 @@ pub struct Cut {
     pub restored_len: u64,
 }
 
+/// Maximum time for one cooperative local read, including the tip probe.
+pub const READ_PIN_MS: u64 = 250;
+
+/// A borrowed cancellation check for sub-operations at one pinned cut.
+/// A caller must check before each bounded I/O chunk and before publishing
+/// a refill. Never hold a pin while waiting for a network client.
+pub struct ReaderPin<'a> {
+    root: &'a Path,
+    deadline: u64,
+}
+
+impl ReaderPin<'_> {
+    pub fn check(&self) -> Result<()> {
+        storage::check_reader(self.root)?;
+        ensure!(continuous_ms()? < self.deadline, "ERR_READ_PIN_EXPIRED");
+        Ok(())
+    }
+}
+
+/// Votes must authorize the target in the *incoming* writer epoch.
+pub struct RecoveryAdvance {
+    pub clock: BoundedSqlInt,
+    pub votes: Vec<V>,
+}
+
+enum Publication {
+    Ordinary,
+    Claim,
+    Checkpoint { image: Snapshot, voted: bool },
+    PreverifiedClaim,
+}
+
 pub struct Writer<'a> {
     root: PathBuf,
     node: SegmentId,
     providers: Providers<'a>,
     state: JournalReplayState,
+    catalog: WriterCatalog<'a>,
     lease: ReadLeaseState,
     view: View,
+    uploads: uploads::Uploads,
     last_commit_ms: u64,
     _node_lock: Flock<File>,
 }
@@ -87,14 +153,7 @@ fn lock_node(root: &Path, node: &SegmentId) -> Result<Flock<File>> {
     let locks = storage::directory(root, ".wvnd")?;
     let (a, b) = encode_local_nibble_segment(node);
     let lock = storage::directory(&locks, &a)?.join(b);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(lock)?;
+    let file = storage::lock_file(&lock)?;
     Flock::lock(file, FlockArg::LockExclusiveNonblock)
         .map_err(|(_, e)| e)
         .context("a local process already owns this WriterNode")
@@ -119,20 +178,44 @@ pub fn bootstrap(
         "expected a local store directory"
     );
     let journal = storage::directory(root, "journal")?;
-    ensure!(journal.read_dir()?.next().is_none(), "journal is not empty");
+    let _guard = storage::pin(root, true)?;
+    // A crash before hard-link publication can leave staging files behind.
+    // Only the exact private staging namespace is safe to ignore here.
+    for entry in journal.read_dir()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let staging = name.to_str().is_some_and(wvn_cas::local::is_staging_name);
+        ensure!(
+            staging && entry.file_type()?.is_file(),
+            "journal is not empty"
+        );
+    }
     storage::put(&journal.join("0.cbor"), raw)?;
     Ok(())
 }
 
 impl<'a> Writer<'a> {
     pub fn open(opts: Options<'_>, providers: Providers<'a>) -> Result<Self> {
+        Self::open_with_recovery(opts, providers, None)
+    }
+
+    pub fn open_with_recovery(
+        opts: Options<'_>,
+        providers: Providers<'a>,
+        recovery: Option<RecoveryAdvance>,
+    ) -> Result<Self> {
+        ensure!(
+            opts.claim.is_some() || recovery.is_none(),
+            "clock recovery requires --claim"
+        );
         let root = opts.store;
         ensure!(
             root.symlink_metadata()?.is_dir() && root.join("journal").symlink_metadata()?.is_dir(),
             "invalid store or journal directory"
         );
         let lock = lock_node(root, &opts.node)?;
-        let (report, pending) = inspect_store_for_recovery(
+        let _guard = storage::pin(root, true)?;
+        let (report, pending, catalog) = inspect_writer_store(
             root,
             opts.genesis,
             opts.expected_tip,
@@ -165,29 +248,79 @@ impl<'a> Writer<'a> {
             node: opts.node,
             providers,
             state,
+            catalog,
             lease,
             view,
             last_commit_ms: now,
+            uploads: uploads::Uploads::new(now),
             _node_lock: lock,
         };
-        if let Some(reason) = opts.claim {
-            let epoch = writer.lease.held_epoch.checked_succ()?.get();
-            let clock = writer
-                .lease
-                .last_journal_clock_ms
-                .checked_add(WRITER_READ_LEASE_MS)?;
-            let body = V::Array(vec![
-                V::Uint(epoch),
-                V::Text(writer.node.as_str().into()),
-                V::Text(reason.into()),
-            ]);
-            writer.offer(vec![V::Array(vec![V::Null, V::Uint(1), body])], clock, true)?;
-        } else {
-            writer.probe()?;
-        }
-        storage::finish_purges(root, &writer.state, &pending)?;
         writer.probe()?;
+        if let Some(reason) = opts.claim {
+            writer.claim(reason, recovery)?;
+        }
+        if writer.state.redacted_log.is_empty() {
+            storage::clean_staging(root)?;
+        } else {
+            storage::finish_purges(root, &writer.state, &pending)?;
+        }
+        writer.probe()?;
+        let start = continuous_ms()?;
+        writer.uploads = uploads::Uploads::new(start);
+        writer.reap_at(start)?;
         Ok(writer)
+    }
+
+    fn claim(&mut self, reason: &str, recovery: Option<RecoveryAdvance>) -> Result<()> {
+        self.lease.check_append_capacity()?;
+        let epoch = self.lease.held_epoch.checked_succ()?;
+        let previous = self.lease.last_journal_clock_ms;
+        let wall = wall_ms()?;
+        let body = V::Array(vec![
+            V::Uint(epoch.get()),
+            V::Text(self.node.as_str().into()),
+            V::Text(reason.into()),
+        ]);
+        let entries = vec![V::Array(vec![V::Null, V::Uint(1), body])];
+        let Some(advance) = recovery else {
+            let clock = ordinary_clock(previous, wall, FrameClockClass::ClaimWriterEpoch)?;
+            self.offer(entries, clock, Publication::Claim)?;
+            return Ok(());
+        };
+
+        // No catch-up loop. Only the voted singleton may perform the large
+        // jump. Verify both exact signed frames before publishing either one.
+        ensure!(
+            wall.saturating_sub(previous.get()) > MAX_SINGLE_FRAME_CLOCK_JUMP_MS,
+            "recovery requires an extended outage"
+        );
+        ensure!(
+            !advance.votes.is_empty()
+                && wall.saturating_sub(advance.clock.get()) <= MAX_SINGLE_FRAME_CLOCK_JUMP_MS,
+            "recovery requires votes for a current clock"
+        );
+        let clock = previous.checked_add(WRITER_READ_LEASE_MS)?;
+        let mut next = self.lease.clone();
+        next.record_takeover(
+            next.applied_log_len.checked_add(1)?,
+            epoch,
+            clock,
+            continuous_ms()?,
+        )?;
+        next.check_append_capacity()?;
+        let claim = self.sign(&self.state, entries, clock)?;
+        let mut candidate = self.state.clone();
+        candidate.apply_on_disk_frame(&claim, self.providers.verifier)?;
+        // The signed image covers the last cut before the claim. Its tail
+        // will contain both recovery frames on the next boot.
+        let (checkpoint, publication) = self.checkpoint_entry(advance.clock, advance.votes)?;
+        let voted = self.sign(&candidate, vec![checkpoint], advance.clock)?;
+        candidate.apply_on_disk_frame(&voted, self.providers.verifier)?;
+        drop(candidate);
+        self.probe()?;
+        self.install(&claim, clock, Publication::PreverifiedClaim)?;
+        self.install(&voted, advance.clock, publication)?;
+        Ok(())
     }
 
     fn probe(&mut self) -> Result<()> {
@@ -258,11 +391,47 @@ impl<'a> Writer<'a> {
         })
     }
 
+    /// One short local operation. Use `with_reader_pin` for chunked work.
+    pub fn with_pinned_cut<T>(&mut self, operation: impl FnOnce(&Cut) -> Result<T>) -> Result<T> {
+        self.with_reader_pin(|cut, _| operation(cut))
+    }
+
+    /// Keep all local access and refill publication inside this callback.
+    /// No late result is served. A blocked syscall cannot be interrupted
+    /// safely, so a concurrent exclusive operation can time out and retry.
+    pub fn with_reader_pin<T>(
+        &mut self,
+        operation: impl FnOnce(&Cut, &ReaderPin<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let deadline = continuous_ms()?.saturating_add(READ_PIN_MS);
+        let _guard = storage::pin(&self.root, false)?;
+        let cut = self.read(ReadFreshness::ReadCut {
+            min_seen_ordinal: None,
+        })?;
+        let pin = ReaderPin {
+            root: &self.root,
+            deadline,
+        };
+        pin.check()?;
+        let result = operation(&cut, &pin)?;
+        pin.check()?;
+        Ok(result)
+    }
+
     /// Drive at least once per five seconds from the local service loop.
     pub fn poll(&mut self) -> Result<()> {
         self.probe()?;
-        if continuous_ms()?.saturating_sub(self.last_commit_ms) >= MAX_AUTONOMOUS_CLOCK_STEP_MS {
+        // Keep probing and serving reads while the operator gathers votes.
+        // Leave one service-loop interval for scheduling the hourly heartbeat.
+        if continuous_ms()?.saturating_sub(self.last_commit_ms)
+            >= MAX_AUTONOMOUS_CLOCK_STEP_MS - 5000
+            && wall_ms()?.saturating_sub(self.lease.last_journal_clock_ms.get())
+                <= MAX_SINGLE_FRAME_CLOCK_JUMP_MS
+        {
             self.checkpoint()?;
+        }
+        if self.uploads.due(continuous_ms()?) {
+            self.reap_orphans()?;
         }
         Ok(())
     }
@@ -272,13 +441,11 @@ impl<'a> Writer<'a> {
     }
 
     fn next_clock(&self) -> Result<BoundedSqlInt> {
-        let elapsed = continuous_ms()?
-            .checked_sub(self.last_commit_ms)
-            .context("clock regression")?;
-        Ok(self
-            .lease
-            .last_journal_clock_ms
-            .checked_add(elapsed.min(MAX_AUTONOMOUS_CLOCK_STEP_MS))?)
+        ordinary_clock(
+            self.lease.last_journal_clock_ms,
+            wall_ms()?,
+            FrameClockClass::WriterAutonomousOnly,
+        )
     }
 
     /// Look up the result of an already authenticated request before issuing
@@ -322,42 +489,67 @@ impl<'a> Writer<'a> {
         Ok(None)
     }
 
-    pub fn checkpoint(&mut self) -> Result<()> {
+    pub fn checkpoint(&mut self) -> Result<Cut> {
         self.publish_checkpoint(self.next_clock()?, Vec::new())
     }
 
     /// Clock jumps requiring administrative votes pass through the same
     /// verified tag-9 path as ordinary hourly heartbeats.
-    pub fn publish_checkpoint(&mut self, clock: BoundedSqlInt, votes: Vec<V>) -> Result<()> {
+    pub fn publish_checkpoint(&mut self, clock: BoundedSqlInt, votes: Vec<V>) -> Result<Cut> {
+        let _guard = storage::pin(&self.root, true)?;
         self.probe()?;
+        self.lease.check_append_capacity()?;
+        if votes.is_empty() {
+            self.next_clock()?;
+        }
+        let (entry, publication) = self.checkpoint_entry(clock, votes)?;
+        self.offer(vec![entry], clock, publication)
+    }
+
+    fn checkpoint_entry(&self, clock: BoundedSqlInt, votes: Vec<V>) -> Result<(V, Publication)> {
+        let voted = !votes.is_empty();
         let len = self.state.journal_len();
         let tip = self.state.tip_frame_digest().context("missing tip")?;
-        let (compressed, plain) = self.view.snapshot(&self.root, len)?;
+        let image = self.view.snapshot(&self.root, len)?;
         let body = V::Array(vec![
             V::Uint(len),
             tip.to_cbor(),
-            compressed.to_cbor(),
-            plain.to_cbor(),
+            image.compressed.to_cbor(),
+            image.plain.to_cbor(),
             V::Uint(clock.get()),
             V::Array(votes),
         ]);
-        self.offer(
-            vec![V::Array(vec![V::Null, V::Uint(9), body])],
-            clock,
-            false,
-        )
+        Ok((
+            V::Array(vec![V::Null, V::Uint(9), body]),
+            Publication::Checkpoint { image, voted },
+        ))
     }
 
     /// Accept canonical entries from the trusted local sequencer only. All
     /// actor, role, clock, pack and pre-frame checks still run in the kernel.
-    pub fn append(&mut self, entries: Vec<V>) -> Result<()> {
-        self.probe()?;
+    pub fn append(&mut self, entries: Vec<V>) -> Result<Cut> {
+        let mut erasing = false;
         for entry in &entries {
             let (_, tag, _) = parse_log_entry_envelope(entry)?;
             ensure!(!matches!(tag, 0 | 1 | 9), "reserved writer operation");
-            self.check_drain(entry)?;
+            erasing |= tag == 20;
         }
-        self.offer(entries, self.next_clock()?, false)
+        let _guard = storage::pin(&self.root, erasing)?;
+        self.probe()?;
+        for entry in &entries {
+            self.check_drain(entry)?;
+            if erasing {
+                let repo = parse_log_entry_envelope(entry)?
+                    .0
+                    .context("missing redaction scope")?;
+                storage::cache_inventory(&self.root, &self.state, &BTreeSet::from([repo]))?;
+            }
+        }
+        let class = self.state.proposal_clock_class(&entries)?;
+        let clock = ordinary_clock(self.lease.last_journal_clock_ms, wall_ms()?, class)?;
+        self.uploads
+            .check(&entries, self.state.cur_epoch, clock.get())?;
+        self.offer(entries, clock, Publication::Ordinary)
     }
 
     fn check_drain(&self, entry: &V) -> Result<()> {
@@ -370,73 +562,111 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn offer(&mut self, entries: Vec<V>, clock: BoundedSqlInt, takeover: bool) -> Result<()> {
+    fn offer(
+        &mut self,
+        entries: Vec<V>,
+        clock: BoundedSqlInt,
+        publication: Publication,
+    ) -> Result<Cut> {
         self.lease.check_append_capacity()?;
-        let header = self
-            .state
+        let raw = self.sign(&self.state, entries, clock)?;
+        self.install(&raw, clock, publication)
+    }
+
+    fn sign(
+        &self,
+        state: &JournalReplayState,
+        entries: Vec<V>,
+        clock: BoundedSqlInt,
+    ) -> Result<Vec<u8>> {
+        let header = state
             .propose_header(self.node.clone(), clock, &entries)?
             .encode_canonical()?;
         let signer = self.providers.signer;
-        let id = active_key(&self.state, &self.node, signer)?;
+        let id = active_key(state, &self.node, signer)?;
         let sig = signer.sign(domains::JFRAME_SIG, &header)?;
-        let raw = cbor_encode(&V::Array(vec![
+        Ok(cbor_encode(&V::Array(vec![
             V::Bytes(header),
             id.to_cbor(),
             sig.to_cbor(),
             V::Array(entries),
-        ]))?;
-        let (next, purge_keys) = verify_store_append(
-            &self.root,
-            &self.state,
-            &raw,
-            self.providers.verifier,
-            self.providers.codec,
-        )?;
-        // Once the conditional write is attempted any uncertain outcome must
-        // stop service. Only a fresh verified scan can decide what committed.
-        if let Err(error) = self.publish(next, &raw, clock, takeover, &purge_keys) {
+        ]))?)
+    }
+
+    fn install(
+        &mut self,
+        raw: &[u8],
+        clock: BoundedSqlInt,
+        publication: Publication,
+    ) -> Result<Cut> {
+        let (changes, purge_keys) =
+            self.catalog
+                .apply(&mut self.state, raw, self.providers.verifier)?;
+        // The private state now contains the verified candidate. Fence on
+        // every subsequent error, including an uncertain publication.
+        let result = self.publish(&changes, raw, clock, publication, &purge_keys);
+        if result.is_err() {
             self.lease.halt_fenced();
-            return Err(error);
         }
-        Ok(())
+        result
     }
 
     fn publish(
         &mut self,
-        next: JournalReplayState,
+        changes: &wvn_kernel::replay::FrameChanges,
         raw: &[u8],
         clock: BoundedSqlInt,
-        takeover: bool,
+        publication: Publication,
         purge_keys: &BTreeSet<String>,
-    ) -> Result<()> {
+    ) -> Result<Cut> {
+        if !matches!(
+            publication,
+            Publication::PreverifiedClaim | Publication::Checkpoint { voted: true, .. }
+        ) {
+            self.next_clock()?;
+        }
+        let takeover = matches!(
+            publication,
+            Publication::Claim | Publication::PreverifiedClaim
+        );
+        if let Publication::Checkpoint { image, .. } = publication {
+            image.publish()?;
+        }
         storage::commit_frame(
             &self.root,
             raw,
+            self.providers.signer.verifying_key(),
             &self.state,
-            &next,
             self.providers.verifier,
             takeover,
         )?;
-        self.view.commit(&next, raw)?;
+        self.view.commit(&self.state, raw, changes)?;
         let now = continuous_ms()?;
-        let len = BoundedSqlInt::new(next.journal_len())?;
+        let len = BoundedSqlInt::new(self.state.journal_len())?;
         if takeover {
-            self.lease
-                .record_takeover(len, PositiveSqlInt::new(next.cur_epoch)?, clock, now)?;
+            self.lease.record_takeover(
+                len,
+                PositiveSqlInt::new(self.state.cur_epoch)?,
+                clock,
+                now,
+            )?;
         } else {
             self.lease.record_tip_advanced(len, clock, now)?;
         }
-        let purge = next.redacted_log.len() > self.state.redacted_log.len();
-        self.state = next;
+        self.uploads.committed(changes);
         self.last_commit_ms = now;
-        if purge {
+        if changes.redacted_from.is_some() {
             storage::finish_purges(&self.root, &self.state, purge_keys)?;
         }
-        self.probe()?;
+        // A successful self-rotation must return the acknowledged position
+        // even though the retired key can never serve another request.
+        let cut = self.read(ReadFreshness::ReadCut {
+            min_seen_ordinal: None,
+        })?;
         if active_key(&self.state, &self.node, self.providers.signer).is_err() {
             self.lease.halt_fenced();
         }
-        Ok(())
+        Ok(cut)
     }
 }
 
