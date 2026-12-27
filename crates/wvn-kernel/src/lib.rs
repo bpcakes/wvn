@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod content;
 pub mod evidence;
+mod flat_files;
 pub mod footprint;
 pub mod frame;
 pub mod lease;
@@ -36,9 +37,9 @@ pub use frame::{
 };
 pub use lease::{ReadFreshness, ReadLeaseState};
 pub use replay::{
-    ChangeAuthorSet, JobAttemptRef, JournalReplayState, ReplayDispatchedJob, ReplayReceipt,
-    ReplayRelease, ReplayRevision, ReplaySettlement, ScopeQualKey, ScopeQualRecord,
-    scan_bundle_frame_repo_seeds,
+    ChangeAuthorSet, JobAttemptRef, JournalPosition, JournalReplayState, ModuleEventKey,
+    ReplayCheckpoint, ReplayDispatchedJob, ReplayReceipt, ReplayRelease, ReplayRequest,
+    ReplayRevision, ReplaySettlement, ScopeQualKey, ScopeQualRecord, scan_bundle_frame_repo_seeds,
 };
 pub use trace::{KernelTraceEvent, TraceKind, machines};
 pub use train::{

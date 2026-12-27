@@ -12,7 +12,7 @@ use wvn_core::crypto::{Digest, HashAlg};
 use wvn_core::error::Result;
 
 use crate::content::{
-    FlatEntry, MemberStore, PackCut, compute_scope_digest_for_tree, resolve_member_checked,
+    FlatFiles, MemberStore, PackCut, compute_scope_digest_for_tree, resolve_member_checked,
     validate_env_fp_obj, validate_salted_env_map,
 };
 use crate::replay::{JournalReplayState, ReplayReceipt};
@@ -181,10 +181,10 @@ pub struct CheckEvalCtx<'a> {
     pub repo_id: &'a str,
     pub repo_alg: HashAlg,
     pub base_tree: Option<&'a Digest>,
-    pub base_flat: Option<&'a BTreeMap<String, FlatEntry>>,
+    pub base_flat: Option<&'a FlatFiles>,
     pub base_dirs: u64,
     pub cand_tree: &'a Digest,
-    pub cand_flat: &'a BTreeMap<String, FlatEntry>,
+    pub cand_flat: &'a FlatFiles,
     pub cand_dirs: u64,
     pub check_id: &'a str,
     pub pol_chk: &'a CborValue,

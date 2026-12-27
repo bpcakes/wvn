@@ -107,8 +107,14 @@ pub fn write_uint_header(out: &mut Vec<u8>, major: u8, val: u64) {
 /// Map keys are automatically sorted in strictly ascending byte order of encoded CBOR key bytes;
 /// duplicate map keys, depth `> 32`, container length `> 65,536`, and `tstr` `> 65,536` B fail closed.
 pub fn encode(value: &CborValue) -> Result<Vec<u8>> {
+    encode_nested(value, 0)
+}
+
+/// Encode a value that will be placed inside `depth` enclosing containers.
+/// The nesting limit applies to the complete document, including its wrappers.
+pub fn encode_nested(value: &CborValue, depth: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    encode_into(value, 0, &mut out)?;
+    encode_into(value, depth, &mut out)?;
     Ok(out)
 }
 
@@ -192,6 +198,19 @@ pub fn decode(data: &[u8]) -> Result<CborValue> {
         )));
     }
     Ok(val)
+}
+
+/// Read the full encoded size of a canonical byte string from its header.
+/// Streaming consumers need at most nine bytes, regardless of payload size.
+pub fn byte_string_encoded_len(prefix: &[u8]) -> Result<u64> {
+    let Some(&first) = prefix.first().filter(|&&b| b >> 5 == 2) else {
+        return Err(CoreError::InvalidCbor("expected byte string header".into()));
+    };
+    let mut pos = 1;
+    let payload = read_uint_arg(prefix, &mut pos, first & 31)?;
+    payload
+        .checked_add(pos as u64)
+        .ok_or_else(|| CoreError::InvalidCbor("byte string length overflow".into()))
 }
 
 fn read_uint_arg(data: &[u8], pos: &mut usize, ai: u8) -> Result<u64> {

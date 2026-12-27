@@ -11,8 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-use wvn_cas::{ChunkManifest, MemberKind, PackKind, parse_pack_frame_envelope};
+use wvn_cas::{
+    ChunkManifest, MemberKind, PackKind, parse_pack_frame_envelope,
+    verify_bundle_meta_page_schedule,
+};
 use wvn_core::bounds::{MAX_AUTONOMOUS_CLOCK_STEP_MS, MAX_JOURNAL_CLOCK_MS, WRITER_READ_LEASE_MS};
+use wvn_core::merge::same_markdown_evidence;
 use wvn_core::{
     BoundedSqlInt, CborValue as V, Digest, FixedUlid, HashAlg, PositiveSqlInt, Signature,
     VerifyingKey, cbor_decode, clean_auto_restack_3way, clean_auto_restack_3way_budgeted,
@@ -20,7 +24,9 @@ use wvn_core::{
 };
 use wvn_kernel::{
     CoLandGroupSpec, ReadFreshness, ReadLeaseState, coland_group_commit_preimage,
-    coland_member_tag_preimage, content::seg_glob_match, path_rule_prefix,
+    coland_member_tag_preimage,
+    content::{plan_file_change_pages, seg_glob_match},
+    path_rule_prefix,
 };
 use wvn_sim::{OracleClient, OracleReply};
 
@@ -78,6 +84,56 @@ fn coland_preimages_from_enqueue(raw_entry: &[u8], raw_tags: &[V]) -> Option<V> 
     let member_pre = coland_member_tag_preimage(&spec.member_nonce, repo, branch, change).ok()?;
     let group_pre = coland_group_commit_preimage(&spec.group_id, &tags).ok()?;
     Some(V::Array(vec![V::Bytes(member_pre), V::Bytes(group_pre)]))
+}
+
+// The oracle takes run lengths, including the million-row boundary, on the wire.
+fn change_schedule(runs: &[V]) -> V {
+    let mut sizes = Vec::with_capacity(runs.len());
+    for run in runs {
+        let [V::Uint(rows), V::Uint(width)] = run.as_array().unwrap() else {
+            panic!("bad change run");
+        };
+        // ChangeLimit.rowLimit bounds the abstract row widths accepted by op 342.
+        if *width > 100_000 {
+            return V::Null;
+        }
+        sizes.push((usize::try_from(*rows).unwrap(), *width as usize));
+    }
+    let widths = sizes
+        .into_iter()
+        .flat_map(|(n, w)| std::iter::repeat_n(w, n));
+    plan_file_change_pages(widths).map_or(V::Null, |pages| {
+        V::Array(
+            pages
+                .into_iter()
+                .map(|(n, bytes)| V::Array(vec![V::Uint(n as u64), V::Uint(bytes as u64)]))
+                .collect(),
+        )
+    })
+}
+
+fn inventory_schedule(pages: &[V]) -> bool {
+    let mut counts = Vec::with_capacity(pages.len());
+    let mut columns = [Vec::new(), Vec::new(), Vec::new()];
+    for page in pages {
+        let fields = page.as_array().unwrap();
+        assert_eq!(fields.len(), 3);
+        let mut rows = [0; 3];
+        for (i, column) in columns.iter_mut().enumerate() {
+            let (prefix, repeat, width) = match fields[i].as_array().unwrap() {
+                [V::Bool(false), V::Array(head), V::Uint(n), V::Uint(w)] => {
+                    (head.as_slice(), *n, *w)
+                }
+                [V::Bool(true), V::Uint(n), V::Uint(w)] => (&[][..], *n, *w),
+                raw => (raw, 0, 0),
+            };
+            rows[i] = prefix.len() + repeat as usize;
+            column.extend(prefix.iter().map(|n| n.as_u64().unwrap() as usize));
+            column.extend(std::iter::repeat_n(width as usize, repeat as usize));
+        }
+        counts.push((rows[0], rows[1], rows[2]));
+    }
+    verify_bundle_meta_page_schedule(&counts, &columns[0], &columns[1], &columns[2]).is_ok()
 }
 
 fn rust_decision(op: u64, fields: &[V]) -> V {
@@ -243,6 +299,7 @@ fn rust_decision(op: u64, fields: &[V]) -> V {
             .unwrap_or(false);
             V::Bool(matched)
         }
+        (342, [V::Array(runs)]) => change_schedule(runs),
         (353, [V::Bytes(raw)]) => V::Array(
             extract_markdown_code_fences(raw)
                 .into_iter()
@@ -265,12 +322,13 @@ fn rust_decision(op: u64, fields: &[V]) -> V {
             }
             V::Bool(
                 is_prose_guard_path(path, false, &drivers)
-                    && extract_markdown_code_fences(left) == extract_markdown_code_fences(right),
+                    && same_markdown_evidence(&mut left.as_slice(), &mut right.as_slice()).unwrap(),
             )
         }
         (354, [V::Bytes(base), V::Bytes(left), V::Bytes(right)]) => {
             clean_auto_restack_3way(base, left, right).map_or(V::Null, V::Bytes)
         }
+        (362, [V::Array(pages)]) => V::Bool(inventory_schedule(pages)),
         (
             374,
             [
@@ -342,8 +400,10 @@ fn rust_matches_native_oracle() {
             (215, 4),
             (218, 722),
             (229, 112),
+            (342, 19),
             (353, 847),
             (354, 3651),
+            (362, 32),
             (374, 5006),
             (391, 328),
         ])

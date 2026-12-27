@@ -53,7 +53,8 @@ impl Drop for SpoolDirGuard {
 }
 
 /// Stream and cryptographically verify an entire `WVNBNDL1` `PortableBundle` from any
-/// `std::io::Read` source in bounded memory (`PS-WIRE-REL-01`, `PS-CORE-05`):
+/// `std::io::Read` source (`PS-WIRE-REL-01`, `PS-CORE-05`). Frame and pack
+/// payloads are spooled to disk. Indexes and replay state grow with history.
 ///
 /// 1. Streams `BundleMetaPage`s one by one without buffering raw CBOR pages or re-encoding the
 ///    inventory, checking page digests, ascending keys, zero disclosure, totals, and canonical
@@ -111,6 +112,7 @@ pub fn verify_portable_bundle_reader<R: Read>(
         }
     }
     verify_bundle_meta_page_schedule(&page_row_counts, &p_lens, &r_lens, &t_lens)?;
+    drop((page_row_counts, p_lens, r_lens, t_lens));
 
     let spool = SpoolDirGuard::create()?;
     let frames_spool_path = spool.0.join("frames.spool");
@@ -241,9 +243,17 @@ pub fn verify_portable_bundle_reader<R: Read>(
         &expected_rrefs,
         &pass1.retired_at_ordinal,
         redacted_at,
-        pass1.live_redacted_by_repo.clone(),
+        std::mem::take(&mut pass1.live_redacted_by_repo),
         codec,
     )?;
+
+    drop((
+        pass1,
+        expected_packs,
+        expected_rrefs,
+        expected_reds,
+        spooled_packs,
+    ));
 
     // 7. Pass 2: full content-aware semantic replay over spooled frames against HistoricalPackStore.
     let mut pass2 = JournalReplayState::new(Some(genesis_anchor.clone()));
@@ -263,7 +273,7 @@ pub fn verify_portable_bundle_reader<R: Read>(
         pass2.apply_bundle_frame_with_seeds_and_store(
             &frame_buf,
             filter_repo.as_deref(),
-            Some(&pass1.repo_seeds),
+            Some(&pre_scanned_seeds),
             verifier,
             Some(&pack_store),
         )?;

@@ -14,18 +14,18 @@ mod undo;
 use std::collections::{BTreeMap, BTreeSet};
 
 use wvn_cas::{CatalogedPackMeta, RedactedDigestEntry, RetiredPackRef};
-use wvn_core::bounds::{PositiveSqlInt, WRITER_READ_LEASE_MS};
+use wvn_core::bounds::{BoundedSqlInt, PositiveSqlInt, WRITER_READ_LEASE_MS};
 use wvn_core::cbor::{CborValue, decode as cbor_decode};
 use wvn_core::crypto::{Digest, HashAlg, PqcVerifier, Signature, VerifyingKey, domains};
 use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{FixedUlid, RoleId, validate_segment_id};
 
 use crate::auth::{IdentityState, MAX_CMD_CBOR_BYTES, ROLE_PERMS_QUEUE};
-use crate::content::{FlatEntry, MemberStore, PackCut};
+use crate::content::{FlatFiles, MemberStore, PackCut};
 use crate::footprint::{FootprintKey, assert_frame_disjoint};
 use crate::frame::{
-    BundleSlot, ClockChainState, FrameClockClass, FrameHeader, SignedJournalFrame,
-    frame_digest_from_header_bytes, parse_log_entry_envelope, verify_projected_bundle_frame,
+    BundleSlot, ClockChainState, FrameClockClass, FrameEnvelope, FrameHeader, SignedJournalFrame,
+    frame_digest_from_header_bytes, parse_log_entry_envelope, verify_projected_slots,
 };
 use crate::train::{
     CredentialStatus, MergeTrainState, RepoCommitLanding, retract_is_full_rollback,
@@ -60,6 +60,7 @@ pub struct ScopeQualRecord {
 pub(super) struct FramePackOverlay {
     pub added_by_repo: BTreeMap<String, BTreeSet<String>>,
     pub retired_by_repo: BTreeMap<String, BTreeSet<String>>,
+    pub multiple_rewrites: BTreeSet<String>,
 }
 
 /// Ring 0 Revision metadata indexed during journal replay.
@@ -71,7 +72,7 @@ pub struct ReplayRevision {
     pub base_tree: Option<Digest>,
     pub parent_revisions: Vec<Digest>,
     pub tree_id: Digest,
-    pub flat_files: BTreeMap<String, FlatEntry>,
+    pub flat_files: FlatFiles,
     pub intent_id: Digest,
     pub description_blob: Option<Digest>,
     pub origin: u8,
@@ -156,6 +157,36 @@ pub type ApprovalEnvelopeKey = (String, String, String, Vec<u8>);
 /// `(repo_id, check_id, check_spec_digest, platform, assurance)` scope qualification key.
 pub type ScopeQualKey = (String, String, Digest, String, u8);
 
+/// Location of a committed entry. Slot numbers include withheld bundle slots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct JournalPosition {
+    pub ordinal: u64,
+    pub slot: u16,
+}
+
+/// A matching retry can recover the original result from this entry. Sequence
+/// requests omit the allocated number from their request hash, so save it too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayRequest {
+    pub req_hash: Digest,
+    pub position: JournalPosition,
+    pub issued_sequence: Option<u64>,
+}
+
+/// Checkpoint metadata recorded by the journal. The checkpoint file still
+/// needs to be verified against these commitments before use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayCheckpoint {
+    pub position: JournalPosition,
+    pub tip_frame_digest: Digest,
+    pub compressed_digest: Digest,
+    pub uncompressed_digest: Digest,
+    pub created_at_ms: u64,
+}
+
+/// Index key for a module's event stream (scope, namespace, event key).
+pub type ModuleEventKey = (Option<String>, String, String);
+
 /// Complete Sans-IO Ring 0 transactional journal replay state supporting atomic two-pass
 /// `apply_frame` across all 22 log entry tags (`0..=21`) and full or filtered `WVNBNDL1` streams.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -170,7 +201,13 @@ pub struct JournalReplayState {
     pub repo_hash_algs: BTreeMap<String, HashAlg>,
     pub repo_seeds: BTreeMap<String, [u8; 32]>,
     pub frame_digests: Vec<Digest>,
-    pub idem_table: BTreeMap<(Option<String>, String, String), Digest>,
+    pub idem_table: BTreeMap<(Option<String>, String, String), ReplayRequest>,
+    /// Count of frames with at least one disclosed pack catalog mutation.
+    pub storage_epoch: BoundedSqlInt,
+    /// Latest publication per covered log length.
+    pub checkpoints_catalog: BTreeMap<u64, ReplayCheckpoint>,
+    /// Positions preserve event order without copying opaque payloads into RAM.
+    pub module_events: BTreeMap<ModuleEventKey, Vec<JournalPosition>>,
     pub active_packs: BTreeMap<String, BTreeMap<String, CatalogedPackMeta>>,
     pub seen_pack_ulids: BTreeSet<String>,
     pub retired_refs: Vec<RetiredPackRef>,
@@ -284,16 +321,18 @@ impl JournalReplayState {
         members: Option<&dyn MemberStore>,
     ) -> Result<Digest> {
         let frame = SignedJournalFrame::decode_on_disk(raw_cbor)?;
-        let mut seeds = self.repo_seeds.clone();
-        collect_frame_create_repo_seeds(&frame.entries, &mut seeds)?;
-        frame.verify_entries_root(&seeds)?;
-        frame.verify_projection_size_budget(&seeds)?;
+        let mut seeds = BTreeMap::new();
+        collect_frame_seeds(&frame.entries, &mut seeds, |repo| {
+            self.repo_seeds.get(repo).copied()
+        })?;
+        frame.verify_root_and_budget(&seeds)?;
         self.apply_verified_frame(
             &frame.header_cbor,
             &frame.header,
             &frame.writer_key_id,
             &frame.writer_sig,
             &frame.entries,
+            None,
             0,
             None,
             verifier,
@@ -334,39 +373,42 @@ impl JournalReplayState {
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
     ) -> Result<Digest> {
-        let mut seeds = pre_scanned_seeds.cloned().unwrap_or_default();
-        for (repo, seed) in &self.repo_seeds {
-            seeds.insert(repo.clone(), *seed);
-        }
-        let outer = cbor_decode(raw_cbor)?;
-        let outer_arr = cbor_arr_exact(&outer, 4, "projected bundle frame")?;
-        let header_cbor = outer_arr[0].as_bytes()?;
-        let raw_slots = outer_arr[3].as_array()?;
-        let mut disclosed_pre = Vec::new();
-        for sl in raw_slots {
-            let sa = cbor_arr_exact(sl, 2, "projected bundle slot")?;
-            if sa[0].as_u64()? == 0 {
-                disclosed_pre.push(sa[1].clone());
+        let (frame, raw_slots) = FrameEnvelope::decode(raw_cbor)?;
+        // Existing seeds take precedence over a pre-scan. A withheld-only
+        // frame still needs the target seed for the non-omission check.
+        let lookup = |repo: &str| {
+            self.repo_seeds
+                .get(repo)
+                .or_else(|| pre_scanned_seeds.and_then(|m| m.get(repo)))
+                .copied()
+        };
+        let mut seeds = BTreeMap::new();
+        if let Some(repo) = filter_repo {
+            if let Some(seed) = lookup(repo) {
+                seeds.insert(repo.to_owned(), seed);
             }
         }
-        collect_frame_create_repo_seeds(&disclosed_pre, &mut seeds)?;
-
-        let (header, writer_key_id, writer_sig, slots) =
-            verify_projected_bundle_frame(raw_cbor, filter_repo, &seeds)?;
+        collect_frame_seeds(disclosed_entries(&raw_slots)?, &mut seeds, lookup)?;
+        let slots = verify_projected_slots(&frame, raw_slots, filter_repo, &seeds)?;
         let mut disclosed = Vec::new();
         let mut withheld_count = 0usize;
-        for slot in slots {
+        let mut positions = Vec::with_capacity(slots.len());
+        for (index, slot) in slots.into_iter().enumerate() {
             match slot {
-                BundleSlot::Disclosed(e) => disclosed.push(e),
+                BundleSlot::Disclosed(e) => {
+                    positions.push(index as u16);
+                    disclosed.push(e);
+                }
                 BundleSlot::Withheld { .. } => withheld_count += 1,
             }
         }
         self.apply_verified_frame(
-            header_cbor,
-            &header,
-            &writer_key_id,
-            &writer_sig,
+            &frame.header_cbor,
+            &frame.header,
+            &frame.writer_key_id,
+            &frame.writer_sig,
             &disclosed,
+            Some(&positions),
             withheld_count,
             filter_repo,
             verifier,
@@ -382,6 +424,7 @@ impl JournalReplayState {
         writer_key_id: &Digest,
         writer_sig: &Signature,
         disclosed_entries: &[CborValue],
+        positions: Option<&[u16]>,
         withheld_count: usize,
         filter_repo: Option<&str>,
         verifier: &dyn PqcVerifier,
@@ -521,6 +564,7 @@ impl JournalReplayState {
             next_clock,
             claim_new_epoch,
             disclosed_entries,
+            positions,
             ord,
             h_ep,
             h_clock,
@@ -692,6 +736,7 @@ impl JournalReplayState {
         next_clock: ClockChainState,
         claim_new_epoch: Option<(u64, String)>,
         disclosed_entries: &[CborValue],
+        positions: Option<&[u16]>,
         ord: u64,
         h_ep: u64,
         h_clock: u64,
@@ -738,9 +783,19 @@ impl JournalReplayState {
                 }
             }
         }
+        let retired_start = self.retired_refs.len();
         let mut frame_packs = FramePackOverlay::default();
+        // Keep the revision index frozen for all readers, including parent, base
+        // and CopyInfo lookups. A failed frame simply drops its pending revisions.
+        let mut pending_revisions = BTreeMap::new();
+        let mut checkpoints = Vec::new();
+        let mut events = Vec::new();
 
-        for entry in disclosed_entries {
+        for (index, entry) in disclosed_entries.iter().enumerate() {
+            undo.position = JournalPosition {
+                ordinal: ord,
+                slot: positions.map_or(index as u16, |slots| slots[index]),
+            };
             let (scope_repo, tag, body_val) = parse_log_entry_envelope(entry)?;
             match tag {
                 0 => {
@@ -764,22 +819,32 @@ impl JournalReplayState {
                 8 => {
                     self.apply_revoke_identity(undo, scope_repo, body_val, h_ep, h_clock, verifier)?
                 }
-                9 => self.apply_publish_checkpoint(
+                9 => checkpoints.push(self.apply_publish_checkpoint(
                     undo, scope_repo, body_val, ord, h_ep, h_clock, verifier,
-                )?,
-                10 => self.apply_publish_revision(
-                    undo,
-                    scope_repo,
-                    body_val,
-                    ord,
-                    h_ep,
-                    h_clock,
-                    h_node,
-                    filter_repo,
-                    &mut frame_packs,
-                    verifier,
-                    members,
-                )?,
+                )?),
+                10 => {
+                    if let Some(revision) = self.apply_publish_revision(
+                        undo,
+                        scope_repo,
+                        body_val,
+                        ord,
+                        h_ep,
+                        h_clock,
+                        h_node,
+                        filter_repo,
+                        &mut frame_packs,
+                        verifier,
+                        members,
+                    )? {
+                        let repo = scope_repo.expect("validated PublishRevision scope");
+                        let key = (repo.to_owned(), revision.revision_id.clone());
+                        if pending_revisions.insert(key, revision).is_some() {
+                            return Err(CoreError::InvalidFrame(
+                                "duplicate PublishRevision revision_id within frame".into(),
+                            ));
+                        }
+                    }
+                }
                 11 => self.apply_change_lifecycle(
                     undo,
                     scope_repo,
@@ -890,24 +955,55 @@ impl JournalReplayState {
                     verifier,
                     members,
                 )?,
-                21 => self.apply_module_event(
-                    undo,
-                    scope_repo,
-                    body_val,
-                    ord,
-                    h_ep,
-                    h_clock,
-                    h_node,
-                    filter_repo,
-                    &mut frame_packs,
-                    verifier,
-                    members,
-                )?,
+                21 => {
+                    let key = self.apply_module_event(
+                        undo,
+                        scope_repo,
+                        body_val,
+                        ord,
+                        h_ep,
+                        h_clock,
+                        h_node,
+                        filter_repo,
+                        &mut frame_packs,
+                        verifier,
+                        members,
+                    )?;
+                    events.push((key, undo.position));
+                }
                 _ => {
                     return Err(CoreError::InvalidFrame(format!(
                         "unknown LogEntry tag {tag}"
                     )));
                 }
+            }
+        }
+
+        // Two rewrites can each rely on a copy retired by the other. Check
+        // their combined result only once every addition is visible, in
+        // addition to checking each entry's isolated cut above.
+        if let Some(store) = members {
+            let empty = BTreeSet::new();
+            for rr in &self.retired_refs[retired_start..] {
+                let repo = rr.repo_id.as_str();
+                if !frame_packs.multiple_rewrites.contains(repo) {
+                    continue;
+                }
+                let retired = store
+                    .pack_member_set(repo, &rr.physical_key)?
+                    .ok_or_else(|| {
+                        CoreError::InvalidPack("missing RetiredWidx member set".into())
+                    })?;
+                redaction::verify_pack_rewrite_closure(
+                    store,
+                    repo,
+                    ord,
+                    std::slice::from_ref(rr),
+                    &retired,
+                    self.live_redacted_by_repo.get(repo).unwrap_or(&empty),
+                    &PackCut::from_active_map(self.active_packs.get(repo)),
+                    "ConsolidatePacks",
+                )?;
             }
         }
 
@@ -1044,6 +1140,24 @@ impl JournalReplayState {
                 }
             }
         }
+        // CatalogEpoch.advance counts a mixed frame once. Keep all fallible
+        // checks before publishing any staged effects.
+        if !frame_packs.added_by_repo.is_empty() || !frame_packs.retired_by_repo.is_empty() {
+            // Validate the final inventory once, including all sibling changes.
+            // A capacity error still rolls back this entire frame.
+            wvn_cas::verify_inventory_capacity(
+                &self.active_packs,
+                &self.redacted_log,
+                &self.retired_refs,
+                filter_repo,
+            )?;
+            self.storage_epoch = self.storage_epoch.checked_succ()?;
+        }
+        self.revisions.extend(pending_revisions);
+        self.checkpoints_catalog.extend(checkpoints);
+        for (key, position) in events {
+            self.module_events.entry(key).or_default().push(position);
+        }
         Ok(())
     }
 
@@ -1110,25 +1224,35 @@ pub fn scan_bundle_frame_repo_seeds(
     raw_cbor: &[u8],
     seeds: &mut BTreeMap<String, [u8; 32]>,
 ) -> Result<()> {
-    let outer = cbor_decode(raw_cbor)?;
-    let outer_arr = cbor_arr_exact(&outer, 4, "projected bundle frame")?;
-    let raw_slots = outer_arr[3].as_array()?;
-    let mut disclosed_pre = Vec::new();
+    let (_, raw_slots) = FrameEnvelope::decode(raw_cbor)?;
+    collect_frame_seeds(disclosed_entries(&raw_slots)?, seeds, |_| None)
+}
+
+fn disclosed_entries(raw_slots: &[CborValue]) -> Result<Vec<&CborValue>> {
+    let mut entries = Vec::with_capacity(raw_slots.len());
     for sl in raw_slots {
         let sa = cbor_arr_exact(sl, 2, "projected bundle slot")?;
         if sa[0].as_u64()? == 0 {
-            disclosed_pre.push(sa[1].clone());
+            entries.push(&sa[1]);
         }
     }
-    collect_frame_create_repo_seeds(&disclosed_pre, seeds)
+    Ok(entries)
 }
 
-pub(super) fn collect_frame_create_repo_seeds(
-    entries: &[CborValue],
+/// Materialize only the seeds used by these entries. During the initial
+/// bundle scan there are no known scopes, so collect only creation commands.
+fn collect_frame_seeds<'a>(
+    entries: impl IntoIterator<Item = &'a CborValue>,
     seeds: &mut BTreeMap<String, [u8; 32]>,
+    lookup: impl Fn(&str) -> Option<[u8; 32]>,
 ) -> Result<()> {
     for entry in entries {
-        let (_scope, tag, body_val) = parse_log_entry_envelope(entry)?;
+        let (scope, tag, body_val) = parse_log_entry_envelope(entry)?;
+        if let Some(repo) = scope {
+            if let Some(seed) = lookup(repo) {
+                seeds.insert(repo.to_owned(), seed);
+            }
+        }
         if tag == 2 {
             let body = cbor_arr_exact(body_val, 1, "CreateRepository entry")?;
             let signed_cmd =
@@ -1176,7 +1300,7 @@ pub(super) fn classify_frame_clock(
     let mut is_autonomous_only = withheld_count == 0;
     let mut has_live_global_admin_cmd = false;
     for entry in disclosed {
-        let (_, tag, body_val) = parse_log_entry_envelope(entry)?;
+        let (scope, tag, body_val) = parse_log_entry_envelope(entry)?;
         let body = body_val.as_array()?;
         let entry_auto = match tag {
             1 | 13 | 14 => true,
@@ -1194,7 +1318,10 @@ pub(super) fn classify_frame_clock(
                     && cbor_arr_min(&body[6], 1, "CommitLanding CallerAuth")?[0].as_u64()? == 2
             }
             18 => body.len() == 2 && body[0].as_u64()? == 1,
-            21 => body.len() == 8 && body[7].is_null(),
+            21 => matches!(
+                admin::module_auth(scope, body)?,
+                admin::ModuleAuth::ConsolidatePacks
+            ),
             _ => false,
         };
         if !entry_auto {

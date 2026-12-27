@@ -2,7 +2,7 @@
 //! including full Pass 2 `PS-CORE-05` tree/blob/FileChangeSet/policy/write-lane/autonomous
 //! content verification.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use wvn_cas::MemberKind;
 use wvn_core::cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
@@ -16,10 +16,10 @@ use crate::auth::{
     verify_caller_auth,
 };
 use crate::content::{
-    FlatEntry, MemberStore, PackCut, apply_file_changes, decode_file_change_set,
+    BlobRead, FlatEntry, FlatFiles, MemberStore, PackCut, apply_file_change_set,
     resolve_flat_file_bytes, resolve_member_checked, resolve_whole_or_chunked_blob, seg_glob_match,
-    validate_intent_prose, validate_provenance_record, validate_salted_bytes_blob,
-    validate_salted_text_blob, verify_tree_closure,
+    validate_intent_prose, validate_provenance_record, validate_salted_text_blob,
+    verify_tree_closure_with_files,
 };
 use crate::evidence::{CheckEvalCtx, check_satisfied_11};
 use crate::policy::{cbor_text_map, effective_policy_from_tree};
@@ -43,7 +43,7 @@ impl JournalReplayState {
         frame_packs: &mut FramePackOverlay,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
-    ) -> Result<()> {
+    ) -> Result<Option<ReplayRevision>> {
         let repo = scope_repo
             .ok_or_else(|| CoreError::InvalidFrame("PublishRevision requires scope_repo".into()))?;
         let repo_alg = *self
@@ -65,6 +65,16 @@ impl JournalReplayState {
         if rev_id.alg() != repo_alg || tree_id.alg() != repo_alg || intent_id.alg() != repo_alg {
             return Err(CoreError::InvalidFrame(
                 "PublishRevision digest HashAlg disagrees with repository".into(),
+            ));
+        }
+        // A fresh request key cannot republish a known revision. Preserve its
+        // original publication ordinal and the current queue on both passes.
+        if self
+            .revisions
+            .contains_key(&(repo.to_owned(), rev_id.clone()))
+        {
+            return Err(CoreError::InvalidFrame(
+                "PublishRevision revision_id already published".into(),
             ));
         }
         let mut exp_heads = Vec::new();
@@ -159,36 +169,38 @@ impl JournalReplayState {
                 verifier,
             )?;
             self.record_presented_tokens(undo, &auth);
-            return Ok(());
+            return Ok(None);
         }
 
         // Full content-aware Pass 2 verification when `MemberStore` is provided.
         if let Some(store) = members {
-            return self.apply_publish_revision_full(
-                undo,
-                repo,
-                repo_alg,
-                &repo_seed,
-                chg,
-                rev_id,
-                tree_id,
-                intent_id,
-                &exp_heads,
-                new_heads,
-                new_st,
-                actor,
-                sponsor,
-                idem_k,
-                &rhash,
-                &body[12],
-                ord,
-                h_clock,
-                h_node,
-                frame_packs,
-                &own_added,
-                verifier,
-                store,
-            );
+            return self
+                .apply_publish_revision_full(
+                    undo,
+                    repo,
+                    repo_alg,
+                    &repo_seed,
+                    chg,
+                    rev_id,
+                    tree_id,
+                    intent_id,
+                    &exp_heads,
+                    new_heads,
+                    new_st,
+                    actor,
+                    sponsor,
+                    idem_k,
+                    &rhash,
+                    &body[12],
+                    ord,
+                    h_clock,
+                    h_node,
+                    frame_packs,
+                    &own_added,
+                    verifier,
+                    store,
+                )
+                .map(Some);
         }
 
         // Pass 1 structural-only path (no `MemberStore`).
@@ -224,31 +236,25 @@ impl JournalReplayState {
                 .retain(|(r, _, c), _| !(r == repo && c == chg));
             self.record_change_author(undo, repo, chg, actor, sponsor, "", &auth);
         }
-        let rkey = (repo.to_owned(), rev_id.clone());
-        let prev_rev = self.revisions.insert(
-            rkey.clone(),
-            ReplayRevision {
-                change_id: chg.to_owned(),
-                revision_id: rev_id,
-                base_revision: None,
-                base_tree: None,
-                parent_revisions: Vec::new(),
-                tree_id,
-                flat_files: BTreeMap::new(),
-                intent_id,
-                description_blob: None,
-                origin: 1,
-                has_conflicts: false,
-                total_dirs: 1,
-                actor_id: actor.to_owned(),
-                sponsor_id: sponsor.to_owned(),
-                thread_id: String::new(),
-                created_at_ms: h_clock,
-                published_ordinal: ord,
-            },
-        );
-        undo.push(UndoOp::Revision(rkey, prev_rev));
-        Ok(())
+        Ok(Some(ReplayRevision {
+            change_id: chg.to_owned(),
+            revision_id: rev_id,
+            base_revision: None,
+            base_tree: None,
+            parent_revisions: Vec::new(),
+            tree_id,
+            flat_files: FlatFiles::default(),
+            intent_id,
+            description_blob: None,
+            origin: 1,
+            has_conflicts: false,
+            total_dirs: 1,
+            actor_id: actor.to_owned(),
+            sponsor_id: sponsor.to_owned(),
+            thread_id: String::new(),
+            created_at_ms: h_clock,
+            published_ordinal: ord,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -277,7 +283,7 @@ impl JournalReplayState {
         own_added: &[String],
         verifier: &dyn PqcVerifier,
         store: &dyn MemberStore,
-    ) -> Result<()> {
+    ) -> Result<ReplayRevision> {
         let existing_chg = self.train.changes.get(&(repo.to_owned(), chg.to_owned()));
         let cur_heads = existing_chg.map_or(&[][..], |c| c.heads.as_slice());
         if exp_heads != cur_heads {
@@ -321,10 +327,16 @@ impl JournalReplayState {
         } else {
             Some(Digest::from_cbor(&rev_hdr[3])?)
         };
-        let mut r_parents = Vec::new();
-        for pr in rev_hdr[4].as_array()? {
-            r_parents.push(Digest::from_cbor(pr)?);
+        let parents = rev_hdr[4].as_array()?;
+        if parents.len() > 64 {
+            return Err(CoreError::InvalidPack(
+                "RevisionHeader.parent_revisions exceeds 64".into(),
+            ));
         }
+        let r_parents = parents
+            .iter()
+            .map(Digest::from_cbor)
+            .collect::<Result<Vec<_>>>()?;
         let r_fcset = &rev_hdr[5];
         let r_tree = Digest::from_cbor(&rev_hdr[6])?;
         let r_intent = Digest::from_cbor(&rev_hdr[7])?;
@@ -466,8 +478,6 @@ impl JournalReplayState {
         let live_red = self.live_redacted_by_repo.get(repo);
 
         // Decode FileChangeSet (inline or paged kind = 15) and verify full Tree closure + delta.
-        let fc_pairs =
-            decode_file_change_set(store, live_red, repo, repo_alg, r_fcset, ord, vis_pks)?;
         let (base_tree_id, base_flat) = if let Some(ref b_rev) = r_base {
             let brec = self
                 .revisions
@@ -477,19 +487,16 @@ impl JournalReplayState {
                 })?;
             (Some(brec.tree_id.clone()), brec.flat_files.clone())
         } else {
-            (None, BTreeMap::new())
+            (None, FlatFiles::default())
         };
 
-        let closure = verify_tree_closure(
-            store, live_red, repo, repo_alg, &tree_id, ord, vis_pks, true, false,
-        )?;
-        let (expected_flat, touched_paths) = apply_file_changes(
+        let (expected_flat, touched_paths) = apply_file_change_set(
             store,
             live_red,
             repo,
             repo_alg,
             &base_flat,
-            &fc_pairs,
+            r_fcset,
             ord,
             vis_pks,
             |from_rev: &Digest, from_path: &str| {
@@ -498,12 +505,18 @@ impl JournalReplayState {
                     .is_some_and(|r| r.flat_files.contains_key(from_path))
             },
         )?;
-        if expected_flat != closure.flat_files {
-            return Err(CoreError::InvalidPack(
-                "ApplyFileChanges(base_tree, file_changes) disagrees with RevisionHeader.tree_id"
-                    .into(),
-            ));
-        }
+        let closure = verify_tree_closure_with_files(
+            store,
+            live_red,
+            repo,
+            repo_alg,
+            &tree_id,
+            ord,
+            vis_pks,
+            true,
+            false,
+            Some(expected_flat),
+        )?;
 
         // Validate `.wvn/policy.cbor` (and `.wvn/policy.toml` unless Wip checkpoint) at publication.
         let _ = effective_policy_from_tree(
@@ -638,13 +651,17 @@ impl JournalReplayState {
         }
         if !int_arr[3].is_null() {
             let trace_dig = Digest::from_cbor(&int_arr[3])?;
-            let (_, _, tr_opt) = resolve_whole_or_chunked_blob(
-                store, live_red, repo, repo_alg, &trace_dig, ord, vis_pks, true, true,
+            resolve_whole_or_chunked_blob(
+                store,
+                live_red,
+                repo,
+                repo_alg,
+                &trace_dig,
+                ord,
+                vis_pks,
+                true,
+                BlobRead::SaltedTrace,
             )?;
-            if let Some(tr_raw) = tr_opt {
-                let tr_val = cbor_decode(&tr_raw)?;
-                validate_salted_bytes_blob(&tr_val)?;
-            }
         }
 
         // Commit state updates with UndoLog coverage.
@@ -656,31 +673,25 @@ impl JournalReplayState {
                 .retain(|(r, _, c), _| !(r == repo && c == chg));
             self.record_change_author(undo, repo, chg, actor, sponsor, r_thread, &auth);
         }
-        let rkey = (repo.to_owned(), rev_id.clone());
-        let prev_rev = self.revisions.insert(
-            rkey.clone(),
-            ReplayRevision {
-                change_id: chg.to_owned(),
-                revision_id: rev_id,
-                base_revision: r_base,
-                base_tree: base_tree_id,
-                parent_revisions: r_parents,
-                tree_id,
-                flat_files: closure.flat_files,
-                intent_id,
-                description_blob: r_desc_blob,
-                origin: r_orig,
-                has_conflicts: closure.has_conflicts,
-                total_dirs: closure.total_dirs,
-                actor_id: actor.to_owned(),
-                sponsor_id: sponsor.to_owned(),
-                thread_id: r_thread.to_owned(),
-                created_at_ms: r_cat,
-                published_ordinal: ord,
-            },
-        );
-        undo.push(UndoOp::Revision(rkey, prev_rev));
-        Ok(())
+        Ok(ReplayRevision {
+            change_id: chg.to_owned(),
+            revision_id: rev_id,
+            base_revision: r_base,
+            base_tree: base_tree_id,
+            parent_revisions: r_parents,
+            tree_id,
+            flat_files: closure.flat_files,
+            intent_id,
+            description_blob: r_desc_blob,
+            origin: r_orig,
+            has_conflicts: closure.has_conflicts,
+            total_dirs: closure.total_dirs,
+            actor_id: actor.to_owned(),
+            sponsor_id: sponsor.to_owned(),
+            thread_id: r_thread.to_owned(),
+            created_at_ms: r_cat,
+            published_ordinal: ord,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -694,8 +705,8 @@ impl JournalReplayState {
         exp_heads: &[Digest],
         r_parents: &[Digest],
         touched_paths: &BTreeSet<String>,
-        base_flat: &BTreeMap<String, FlatEntry>,
-        flat_files: &BTreeMap<String, FlatEntry>,
+        base_flat: &FlatFiles,
+        flat_files: &FlatFiles,
         ord: u64,
         vis_pks: &PackCut<'_>,
     ) -> Result<()> {
@@ -720,10 +731,7 @@ impl JournalReplayState {
         all_paths.extend(base_flat.keys().map(String::as_str));
         all_paths.extend(flat_files.keys().map(String::as_str));
 
-        type ParentView<'a> = (
-            Option<&'a BTreeMap<String, FlatEntry>>,
-            &'a BTreeMap<String, FlatEntry>,
-        );
+        type ParentView<'a> = (Option<&'a FlatFiles>, &'a FlatFiles);
         let mut pr_infos: Vec<ParentView<'_>> = Vec::new();
         for pr in r_parents {
             if !replaced_heads.contains(pr) {
@@ -809,7 +817,7 @@ impl JournalReplayState {
         r_intent: &Digest,
         r_desc_blob: &Option<Digest>,
         r_prov_val: &CborValue,
-        flat_files: &BTreeMap<String, FlatEntry>,
+        flat_files: &FlatFiles,
         has_conflicts: bool,
         ord: u64,
         h_clock: u64,
@@ -873,7 +881,7 @@ impl JournalReplayState {
                 .base_revision
                 .as_ref()
                 .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
-            let empty_flat: BTreeMap<String, FlatEntry> = BTreeMap::new();
+            let empty_flat = FlatFiles::default();
             let ab_flat = ab_rec.map_or(&empty_flat, |r| &r.flat_files);
 
             let mut all_p: BTreeSet<&str> = ab_flat.keys().map(String::as_str).collect();

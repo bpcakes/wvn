@@ -963,6 +963,40 @@ fn bundle_frames_reject_co_framed_singletons() {
 }
 
 #[test]
+fn full_bundle_checks_projection_size_even_when_every_slot_is_disclosed() {
+    use CborValue::{Array, Bytes, Text, Uint};
+    use wvn_core::bounds::MAX_JOURNAL_FRAME_BYTES;
+    // Test the framing layer independently of the semantics of the opaque body.
+    let frame = |size| {
+        let large = Array(vec![
+            Text("acme".into()),
+            Uint(11),
+            Array(vec![Bytes(vec![0; size])]),
+        ]);
+        let small = entry(Some("web"), 11);
+        let leaves = [
+            compute_disclosed_entry_commitments(B3, ORDINAL, 0, &large, &seeds())
+                .unwrap()
+                .2,
+            compute_disclosed_entry_commitments(B3, ORDINAL, 1, &small, &seeds())
+                .unwrap()
+                .2,
+        ];
+        projected_frame(
+            vec![Array(vec![Uint(0), large]), disclosed(&small)],
+            &leaves,
+        )
+    };
+    // Both sizes use a five-byte CBOR length header. The full view just fits.
+    // Filtering for acme expands the tiny web entry into a digest pair.
+    let overhead = frame(65_536).len() - 65_536;
+    let full = frame(MAX_JOURNAL_FRAME_BYTES - overhead);
+    assert_eq!(full.len(), MAX_JOURNAL_FRAME_BYTES);
+    let err = verify_projected_bundle_frame(&full, None, &seeds()).unwrap_err();
+    assert_eq!(err.code(), Some("ERR_JOURNAL_FRAME_TOO_LARGE"));
+}
+
+#[test]
 fn withheld_slots_need_the_filter_seed_and_the_frame_hash_algorithm() {
     let (tag, body, leaf) =
         compute_disclosed_entry_commitments(B3, ORDINAL, 0, &entry(Some("web"), 11), &seeds())
@@ -1726,8 +1760,9 @@ fn truncated_malformed_cbor_entries_never_panic_across_all_tags() {
 
     // 1. Truncated CreateRepository command in `scan_bundle_frame_repo_seeds` must return Err, not panic.
     let trunc_cmd = cbor_encode(&CborValue::Array(vec![CborValue::Uint(1)])).unwrap();
+    let valid_header = wvn_core::cbor_decode(&f1).unwrap().as_array().unwrap()[0].clone();
     let bad_bundle_frame = cbor_encode(&CborValue::Array(vec![
-        CborValue::Bytes(vec![]),
+        valid_header,
         n_kid.to_cbor(),
         dummy_sig.to_cbor(),
         CborValue::Array(vec![CborValue::Array(vec![
@@ -1745,7 +1780,12 @@ fn truncated_malformed_cbor_entries_never_panic_across_all_tags() {
     ]))
     .unwrap();
     let mut scan_seeds = BTreeMap::new();
-    assert!(scan_bundle_frame_repo_seeds(&bad_bundle_frame, &mut scan_seeds).is_err());
+    let err = scan_bundle_frame_repo_seeds(&bad_bundle_frame, &mut scan_seeds).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("CreateRepository RootOperatorCommand"),
+        "{err}"
+    );
 
     // 2. Adversarial truncated/empty bodies across EVERY tag 2..=21 in `apply_on_disk_frame`!
     let mut bad_entries: Vec<CborValue> = Vec::new();

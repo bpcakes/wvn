@@ -1,14 +1,15 @@
 //! `PS-WIRE-JF-01` `SignedJournalFrame`, `FrameHeader`, `ScopeTag`/`BodyDigest` Merkle trees,
 //! single-repository filtered bundle verification, and `PS-CORE-03` anti-poisoning clock bounds.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
+use wvn_cas::cbor_uint_hdr_len;
 use wvn_core::bounds::{
     BoundedSqlInt, MAX_AUTONOMOUS_CLOCK_STEP_MS, MAX_CONSECUTIVE_CLOCK_JUMP_MS,
     MAX_JOURNAL_CLOCK_MS, MAX_JOURNAL_FRAME_BYTES, MAX_JOURNAL_ORDINAL, MAX_LOG_FRAME_ENTRIES,
     MAX_SINGLE_FRAME_CLOCK_JUMP_MS, PositiveSqlInt, WRITER_READ_LEASE_MS,
 };
-use wvn_core::cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
+use wvn_core::cbor::{CborValue, decode as cbor_decode, encode as cbor_encode, encode_nested};
 use wvn_core::crypto::{
     Digest, HashAlg, PqcVerifier, Signature, VerifyingKey, domain_digest, domain_digest_parts,
     domains,
@@ -315,6 +316,71 @@ pub fn is_singleton_entry(tag: u8, body: &CborValue) -> Result<bool> {
     }
 }
 
+/// PS-WIRE-JF-01. In the full projection every entry has a two-byte
+/// [0, entry] wrapper, so it also bounds the bare frame. The all-foreign
+/// projection replaces all scoped entries with stubs. A repository filter
+/// then replaces only that repository's stubs with its disclosed entries.
+struct ProjectionBudget {
+    full: usize,
+    other: usize,
+    stub: usize,
+    // Sum of disclosed and withheld widths for each scope.
+    by_repo: BTreeMap<String, (usize, usize)>,
+}
+
+impl ProjectionBudget {
+    fn new(fixed: usize, alg: HashAlg) -> Self {
+        Self {
+            full: fixed,
+            other: fixed,
+            // [1, [[alg, bstr], [alg, bstr]]] for 32, 48 or 64 byte digests.
+            stub: 11 + 2 * alg.width(),
+            by_repo: BTreeMap::new(),
+        }
+    }
+
+    fn for_frame(header: &FrameHeader, raw: &[u8], key: &Digest, sig: &Signature) -> Result<Self> {
+        let fixed = 1
+            + cbor_uint_hdr_len(raw.len())
+            + raw.len()
+            + cbor_encode(&key.to_cbor())?.len()
+            + cbor_encode(&sig.to_cbor())?.len()
+            + cbor_uint_hdr_len(usize::from(header.entry_count));
+        Ok(Self::new(fixed, header.frame_alg()))
+    }
+
+    fn record(&mut self, repo: Option<&str>, width: usize) -> Result<()> {
+        let disclosed = width + 2;
+        self.full += disclosed;
+        if let Some(repo) = repo {
+            self.other += self.stub;
+            let (open, hidden) = self.by_repo.entry(repo.to_owned()).or_default();
+            *open += disclosed;
+            *hidden += self.stub;
+        } else {
+            self.other += disclosed;
+        }
+        Self::check(self.full.max(self.other))
+    }
+
+    fn finish(self) -> Result<()> {
+        for (disclosed, withheld) in self.by_repo.into_values() {
+            Self::check(self.other - withheld + disclosed)?;
+        }
+        Ok(())
+    }
+
+    fn check(size: usize) -> Result<()> {
+        if size > MAX_JOURNAL_FRAME_BYTES {
+            return Err(CoreError::protocol(
+                "ERR_JOURNAL_FRAME_TOO_LARGE",
+                format!("projected bundle frame {size} B > 16 MiB"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Compute `EntryLeaf` and `(scope_tag, body_digest)` for one disclosed `LogEntry`.
 pub fn compute_disclosed_entry_commitments(
     alg: HashAlg,
@@ -323,12 +389,26 @@ pub fn compute_disclosed_entry_commitments(
     entry: &CborValue,
     repo_seeds: &BTreeMap<String, [u8; 32]>,
 ) -> Result<(Digest, Digest, Digest)> {
-    let (scope_repo, tag, body) = parse_log_entry_envelope(entry)?;
-    let entry_cbor = cbor_encode(entry)?;
+    disclosed_commitments(alg, ordinal, slot_idx, entry, repo_seeds, None)
+}
 
-    // Special case: tag 2 (CreateRepository) carries its own `repo_scope_seed` inside the signed command;
-    // callers register it in `repo_seeds` (or we inspect it before computing the commitment).
-    let _ = (tag, body);
+fn disclosed_commitments(
+    alg: HashAlg,
+    ordinal: u64,
+    slot_idx: u16,
+    entry: &CborValue,
+    repo_seeds: &BTreeMap<String, [u8; 32]>,
+    budget: Option<&mut ProjectionBudget>,
+) -> Result<(Digest, Digest, Digest)> {
+    let (scope_repo, _, _) = parse_log_entry_envelope(entry)?;
+    let entry_cbor = if let Some(budget) = budget {
+        // The frame, slot list, and disclosure wrapper are all containers.
+        let bytes = encode_nested(entry, 3)?;
+        budget.record(scope_repo, bytes.len())?;
+        bytes
+    } else {
+        cbor_encode(entry)?
+    };
     let (stag, bdig) = match scope_repo {
         None => (
             scope_tag_global(alg, ordinal, slot_idx),
@@ -358,35 +438,66 @@ pub struct SignedJournalFrame {
     pub entries: Vec<CborValue>,
 }
 
-impl SignedJournalFrame {
-    /// Decode and structurally validate an on-disk `SignedJournalFrame`.
-    pub fn decode_on_disk(raw: &[u8]) -> Result<Self> {
+/// Common signed header and opaque item list. A store carries LogEntry
+/// values here and a projected bundle carries BundleFrameSlot values.
+pub(crate) struct FrameEnvelope {
+    pub header_cbor: Vec<u8>,
+    pub header: FrameHeader,
+    pub writer_key_id: Digest,
+    pub writer_sig: Signature,
+}
+
+fn take_fields<const N: usize>(value: CborValue, label: &str) -> Result<[CborValue; N]> {
+    let CborValue::Array(fields) = value else {
+        return Err(CoreError::InvalidFrame(format!("{label} must be an array")));
+    };
+    fields
+        .try_into()
+        .map_err(|_| CoreError::InvalidFrame(format!("{label} expects {N} elements")))
+}
+
+impl FrameEnvelope {
+    pub fn decode(raw: &[u8]) -> Result<(Self, Vec<CborValue>)> {
         if raw.len() > MAX_JOURNAL_FRAME_BYTES {
             return Err(CoreError::protocol(
                 "ERR_JOURNAL_FRAME_TOO_LARGE",
-                format!("on-disk frame {} B > {MAX_JOURNAL_FRAME_BYTES}", raw.len()),
+                format!("frame {} B > {MAX_JOURNAL_FRAME_BYTES}", raw.len()),
             ));
         }
-        let val = cbor_decode(raw)?;
-        let arr = val.as_array()?;
-        if arr.len() != 4 {
-            return Err(CoreError::InvalidFrame(format!(
-                "SignedJournalFrame expects 4 elements, got {}",
-                arr.len()
-            )));
-        }
-        let header_cbor = arr[0].as_bytes()?.to_vec();
+        let [header, key, sig, items] = take_fields(cbor_decode(raw)?, "journal frame")?;
+        let (CborValue::Bytes(header_cbor), CborValue::Array(items)) = (header, items) else {
+            return Err(CoreError::InvalidFrame(
+                "invalid frame header or item list".into(),
+            ));
+        };
         let header = FrameHeader::decode_canonical(&header_cbor)?;
-        let writer_key_id = Digest::from_cbor(&arr[1])?;
-        let writer_sig = Signature::from_cbor(&arr[2])?;
-        let entries = arr[3].as_array()?.to_vec();
-        if entries.len() != usize::from(header.entry_count) {
-            return Err(CoreError::InvalidFrame(format!(
-                "entries len {} != header.entry_count {}",
-                entries.len(),
-                header.entry_count
-            )));
+        if items.len() != usize::from(header.entry_count) {
+            return Err(CoreError::InvalidFrame("frame entry count mismatch".into()));
         }
+        Ok((
+            Self {
+                header_cbor,
+                header,
+                writer_key_id: Digest::from_cbor(&key)?,
+                writer_sig: Signature::from_cbor(&sig)?,
+            },
+            items,
+        ))
+    }
+}
+
+impl SignedJournalFrame {
+    /// Decode and structurally validate an on-disk `SignedJournalFrame`.
+    pub fn decode_on_disk(raw: &[u8]) -> Result<Self> {
+        let (
+            FrameEnvelope {
+                header_cbor,
+                header,
+                writer_key_id,
+                writer_sig,
+            },
+            entries,
+        ) = FrameEnvelope::decode(raw)?;
         for entry in &entries {
             let (_scope, tag, body) = parse_log_entry_envelope(entry)?;
             if is_singleton_entry(tag, body)? && entries.len() != 1 {
@@ -412,12 +523,35 @@ impl SignedJournalFrame {
 
     /// Recompute `entries_root` over all disclosed entries and compare with `header.entries_root`.
     pub fn verify_entries_root(&self, repo_seeds: &BTreeMap<String, [u8; 32]>) -> Result<()> {
+        self.verify_root(repo_seeds, None)
+    }
+
+    pub(crate) fn verify_root_and_budget(
+        &self,
+        repo_seeds: &BTreeMap<String, [u8; 32]>,
+    ) -> Result<()> {
+        let mut budget = self.projection_budget()?;
+        self.verify_root(repo_seeds, Some(&mut budget))?;
+        budget.finish()
+    }
+
+    fn verify_root(
+        &self,
+        repo_seeds: &BTreeMap<String, [u8; 32]>,
+        mut budget: Option<&mut ProjectionBudget>,
+    ) -> Result<()> {
         let alg = self.header.frame_alg();
         let ord = self.header.ordinal.get();
         let mut leaves = Vec::with_capacity(self.entries.len());
         for (i, entry) in self.entries.iter().enumerate() {
-            let (_st, _bd, leaf) =
-                compute_disclosed_entry_commitments(alg, ord, i as u16, entry, repo_seeds)?;
+            let (_st, _bd, leaf) = disclosed_commitments(
+                alg,
+                ord,
+                i as u16,
+                entry,
+                repo_seeds,
+                budget.as_deref_mut(),
+            )?;
             leaves.push(leaf);
         }
         let root = compute_entries_root(alg, &leaves)?;
@@ -451,81 +585,37 @@ impl SignedJournalFrame {
         verifier.verify(vk, domains::JFRAME_SIG, &self.header_cbor, &self.writer_sig)
     }
 
-    /// Enforce `ProjectionBudget.allFit`: bare frame + `Filter::Full` + `Filter::Other` + every `Filter::Repo(r)` `<= 16 MiB`.
+    fn projection_budget(&self) -> Result<ProjectionBudget> {
+        if self.entries.len() != usize::from(self.header.entry_count) {
+            return Err(CoreError::InvalidFrame("frame entry count mismatch".into()));
+        }
+        ProjectionBudget::for_frame(
+            &self.header,
+            &self.header_cbor,
+            &self.writer_key_id,
+            &self.writer_sig,
+        )
+    }
+
+    /// Enforce `ProjectionBudget.allFit` for the bare, full, all-foreign and
+    /// individual repository projections without constructing those frames.
     pub fn verify_projection_size_budget(
         &self,
         repo_seeds: &BTreeMap<String, [u8; 32]>,
     ) -> Result<()> {
-        let alg = self.header.frame_alg();
-        let ord = self.header.ordinal.get();
-        let bare = cbor_encode(&CborValue::Array(vec![
-            CborValue::Bytes(self.header_cbor.clone()),
-            self.writer_key_id.to_cbor(),
-            self.writer_sig.to_cbor(),
-            CborValue::Array(self.entries.clone()),
-        ]))?;
-        if bare.len() > MAX_JOURNAL_FRAME_BYTES {
-            return Err(CoreError::protocol(
-                "ERR_JOURNAL_FRAME_TOO_LARGE",
-                "bare frame exceeds 16 MiB",
-            ));
-        }
-
-        let mut frame_repos: BTreeSet<String> = BTreeSet::new();
-        let mut stubs: Vec<(Option<String>, CborValue)> = Vec::with_capacity(self.entries.len());
-        for (i, entry) in self.entries.iter().enumerate() {
-            let (scope_repo, _tag, _body) = parse_log_entry_envelope(entry)?;
-            if let Some(r) = scope_repo {
-                frame_repos.insert(r.to_owned());
-            }
-            let (stag, bdig, _leaf) =
-                compute_disclosed_entry_commitments(alg, ord, i as u16, entry, repo_seeds)?;
-            let stub = CborValue::Array(vec![
-                CborValue::Uint(1),
-                CborValue::Array(vec![stag.to_cbor(), bdig.to_cbor()]),
-            ]);
-            stubs.push((scope_repo.map(str::to_owned), stub));
-        }
-
-        let check_filter = |mode: Option<Option<&str>>| -> Result<()> {
-            // mode = None => Filter::Full
-            // mode = Some(None) => Filter::Other (withholds all non-null scope_repo entries)
-            // mode = Some(Some(r)) => Filter::Repo(r)
-            let mut slots = Vec::with_capacity(self.entries.len());
-            for (i, entry) in self.entries.iter().enumerate() {
-                let disclose = match (&stubs[i].0, mode) {
-                    (_, None) => true,
-                    (None, _) => true,
-                    (Some(_), Some(None)) => false,
-                    (Some(sr), Some(Some(target))) => sr == target,
-                };
-                if disclose {
-                    slots.push(CborValue::Array(vec![CborValue::Uint(0), entry.clone()]));
-                } else {
-                    slots.push(stubs[i].1.clone());
+        let mut budget = self.projection_budget()?;
+        for entry in &self.entries {
+            let (scope, _, _) = parse_log_entry_envelope(entry)?;
+            if let Some(repo) = scope {
+                if !repo_seeds.contains_key(repo) {
+                    return Err(CoreError::InvalidFrame(format!(
+                        "missing repo_scope_seed for repo {repo:?}"
+                    )));
                 }
             }
-            let encoded = cbor_encode(&CborValue::Array(vec![
-                CborValue::Bytes(self.header_cbor.clone()),
-                self.writer_key_id.to_cbor(),
-                self.writer_sig.to_cbor(),
-                CborValue::Array(slots),
-            ]))?;
-            if encoded.len() > MAX_JOURNAL_FRAME_BYTES {
-                return Err(CoreError::protocol(
-                    "ERR_JOURNAL_FRAME_TOO_LARGE",
-                    format!("projected bundle frame {} B > 16 MiB", encoded.len()),
-                ));
-            }
-            Ok(())
-        };
-
-        check_filter(None)?; // Filter::Full
-        check_filter(Some(None))?; // Filter::Other
-        for r in &frame_repos {
-            check_filter(Some(Some(r.as_str())))?;
+            budget.record(scope, encode_nested(entry, 3)?.len())?;
         }
-        Ok(())
+        budget.finish()
     }
 }
 
@@ -550,50 +640,44 @@ pub fn verify_projected_bundle_frame(
     filter_repo: Option<&str>,
     repo_seeds: &BTreeMap<String, [u8; 32]>,
 ) -> Result<(FrameHeader, Digest, Signature, Vec<BundleSlot>)> {
-    if raw.len() > MAX_JOURNAL_FRAME_BYTES {
-        return Err(CoreError::protocol(
-            "ERR_JOURNAL_FRAME_TOO_LARGE",
-            "projected bundle frame exceeds 16 MiB",
-        ));
-    }
-    let val = cbor_decode(raw)?;
-    let arr = val.as_array()?;
-    if arr.len() != 4 {
-        return Err(CoreError::InvalidFrame(
-            "projected bundle frame expects 4 elements".into(),
-        ));
-    }
-    let header_cbor = arr[0].as_bytes()?;
-    let header = FrameHeader::decode_canonical(header_cbor)?;
-    let writer_key_id = Digest::from_cbor(&arr[1])?;
-    let writer_sig = Signature::from_cbor(&arr[2])?;
-    let raw_slots = arr[3].as_array()?;
-    if raw_slots.len() != usize::from(header.entry_count) {
-        return Err(CoreError::InvalidFrame(
-            "bundle slot count mismatch with FrameHeader.entry_count".into(),
-        ));
-    }
+    let (frame, raw_slots) = FrameEnvelope::decode(raw)?;
+    let slots = verify_projected_slots(&frame, raw_slots, filter_repo, repo_seeds)?;
+    Ok((frame.header, frame.writer_key_id, frame.writer_sig, slots))
+}
 
+pub(crate) fn verify_projected_slots(
+    frame: &FrameEnvelope,
+    raw_slots: Vec<CborValue>,
+    filter_repo: Option<&str>,
+    repo_seeds: &BTreeMap<String, [u8; 32]>,
+) -> Result<Vec<BundleSlot>> {
+    let header = &frame.header;
     let alg = header.frame_alg();
     let ord = header.ordinal.get();
     let mut leaves = Vec::with_capacity(raw_slots.len());
     let mut slots = Vec::with_capacity(raw_slots.len());
+    // Only the full view can reconstruct every other projection.
+    let mut budget = if filter_repo.is_none() {
+        Some(ProjectionBudget::for_frame(
+            header,
+            &frame.header_cbor,
+            &frame.writer_key_id,
+            &frame.writer_sig,
+        )?)
+    } else {
+        None
+    };
 
-    for (i, slot_val) in raw_slots.iter().enumerate() {
-        let sa = slot_val.as_array()?;
-        if sa.len() != 2 {
-            return Err(CoreError::InvalidFrame(
-                "BundleFrameSlot expects 2 elements".into(),
-            ));
-        }
+    let count = raw_slots.len();
+    for (i, slot_val) in raw_slots.into_iter().enumerate() {
+        let [kind, value] = take_fields(slot_val, "BundleFrameSlot")?;
         let slot_idx = i as u16;
-        match sa[0].as_u64()? {
+        match kind.as_u64()? {
             0 => {
-                let (scope_repo, tag, body) = parse_log_entry_envelope(&sa[1])?;
-                if is_singleton_entry(tag, body)? && raw_slots.len() != 1 {
+                let (scope_repo, tag, body) = parse_log_entry_envelope(&value)?;
+                if is_singleton_entry(tag, body)? && count != 1 {
                     return Err(CoreError::InvalidFrame(format!(
-                        "singleton tag {tag} cannot share frame with {} entries",
-                        raw_slots.len()
+                        "singleton tag {tag} cannot share frame with {count} entries"
                     )));
                 }
                 if let (Some(target), Some(sr)) = (filter_repo, scope_repo) {
@@ -604,9 +688,9 @@ pub fn verify_projected_bundle_frame(
                     }
                 }
                 let (_st, _bd, leaf) =
-                    compute_disclosed_entry_commitments(alg, ord, slot_idx, &sa[1], repo_seeds)?;
+                    disclosed_commitments(alg, ord, slot_idx, &value, repo_seeds, budget.as_mut())?;
                 leaves.push(leaf);
-                slots.push(BundleSlot::Disclosed(sa[1].clone()));
+                slots.push(BundleSlot::Disclosed(value));
             }
             1 => {
                 let Some(target) = filter_repo else {
@@ -614,7 +698,7 @@ pub fn verify_projected_bundle_frame(
                         "full bundle cannot contain withheld slots".into(),
                     ));
                 };
-                let pair = sa[1].as_array()?;
+                let pair = value.as_array()?;
                 if pair.len() != 2 {
                     return Err(CoreError::InvalidFrame(
                         "withheld stub expects [ScopeTag, BodyDigest]".into(),
@@ -666,7 +750,10 @@ pub fn verify_projected_bundle_frame(
             "bundle frame entries_root mismatch".into(),
         ));
     }
-    Ok((header, writer_key_id, writer_sig, slots))
+    if let Some(budget) = budget {
+        budget.finish()?;
+    }
+    Ok(slots)
 }
 
 /// Classification of a frame for `PS-CORE-03` anti-poisoning clock jump bounds.
@@ -789,5 +876,58 @@ impl ClockChainState {
         self.prev_jump_ms = delta;
         self.prev_withheld_count = withheld_count;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wvn_core::bounds::MAX_CBOR_DEPTH;
+    use wvn_core::crypto::digest_bytes;
+
+    #[test]
+    fn a_single_repo_projection_can_be_larger_than_full_and_other() {
+        use CborValue::{Array, Uint};
+        for alg in [HashAlg::Blake3_256, HashAlg::Sha384, HashAlg::Sha512] {
+            let d = digest_bytes(alg, b"stub").to_cbor();
+            let withheld = Array(vec![Uint(1), Array(vec![d.clone(), d])]);
+            let stub = cbor_encode(&withheld).unwrap().len();
+            for over in 0..=1 {
+                let mut budget = ProjectionBudget::new(140, alg);
+                assert_eq!(budget.stub, stub);
+                // For acme the global entry and both acme entries stay open,
+                // while the small web entry expands to one full stub.
+                budget.record(None, 50).unwrap();
+                budget.record(Some("acme"), 20).unwrap();
+                budget.record(Some("web"), 40).unwrap();
+                budget
+                    .record(
+                        Some("acme"),
+                        MAX_JOURNAL_FRAME_BYTES - 140 - 52 - 22 - stub - 2 + over,
+                    )
+                    .unwrap();
+                assert_eq!(budget.finish().is_ok(), over == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn disclosing_an_entry_also_charges_the_wrapper_depth() {
+        use CborValue::{Array, Null, Uint};
+        let body = (0..MAX_CBOR_DEPTH - 4).fold(Null, |v, _| Array(vec![v]));
+        let entry = Array(vec![Null, Uint(21), body]);
+        assert!(encode_nested(&entry, 2).is_ok());
+        let mut budget = ProjectionBudget::new(140, HashAlg::Blake3_256);
+        assert!(
+            disclosed_commitments(
+                HashAlg::Blake3_256,
+                1,
+                0,
+                &entry,
+                &BTreeMap::new(),
+                Some(&mut budget)
+            )
+            .is_err()
+        );
     }
 }

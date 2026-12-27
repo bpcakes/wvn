@@ -13,9 +13,10 @@ use wvn_core::unicode17::validate_repo_path;
 
 use crate::auth::{OperationKind, operation_permission, verify_caller_auth};
 use crate::content::{
-    MemberStore, PackMemberSet, resolve_member_checked, resolve_whole_or_chunked_blob,
-    validate_artifact_descriptor, validate_check_spec_obj, validate_env_fp_obj,
-    validate_salted_env_map, validate_salted_text_blob, verify_blob_closure, verify_tree_closure,
+    MemberStore, PackMemberSet, canonical_scope_manifest, resolve_member_checked,
+    resolve_whole_or_chunked_blob, validate_artifact_descriptor, validate_check_spec_obj,
+    validate_env_fp_obj, validate_salted_env_map, validate_salted_text_blob, verify_blob_closure,
+    verify_tree_closure,
 };
 use crate::footprint::FootprintKey;
 
@@ -491,61 +492,46 @@ impl JournalReplayState {
             false,
         )?
         .ok_or_else(|| CoreError::InvalidPack("missing ScopeManifest member".into()))?;
-        let sman_val = cbor_decode(&sman_raw)?;
-        let sman = sman_val.as_array()?;
-        if sman.len() != 5 || sman[0].as_u64()? != 1 {
-            return Err(CoreError::InvalidPack("malformed ScopeManifest".into()));
-        }
-        let sman_whole = sman[1].as_bool()?;
-        let sman_pages = sman[2].as_array()?;
-        let sman_entries = BoundedSqlInt::new(sman[3].as_u64()?)?.get();
-        let sman_dirs = BoundedSqlInt::new(sman[4].as_u64()?)?.get();
-        if !(1..=64).contains(&sman_pages.len()) {
-            return Err(CoreError::InvalidPack(
-                "ScopeManifest pages count out of 1..=64".into(),
-            ));
-        }
-        let mut parsed_pages = Vec::with_capacity(sman_pages.len());
-        for pd in sman_pages {
-            parsed_pages.push(Digest::from_cbor(pd)?);
-        }
-
         let cand_closure = verify_tree_closure(
             store, live_red, repo, repo_alg, &li_cand, ord, vis_pks, true, false,
         )?;
-        if sman_whole {
-            if parsed_pages.len() != 1
-                || parsed_pages[0] != li_cand
-                || sman_entries != cand_closure.flat_files.len() as u64
-                || sman_dirs != cand_closure.total_dirs
-            {
-                return Err(CoreError::InvalidPack(
-                    "whole-tree ScopeManifest must bind [candidate_tree, total_entries, total_dirs]"
-                        .into(),
-                ));
-            }
-        } else {
-            for (pidx, pdig) in parsed_pages.iter().enumerate() {
-                let pg_raw = resolve_member_checked(
+        // Rebuild from the candidate and ordered rules. Comparing canonical
+        // bytes covers page boundaries, listings, entries, counts and indices
+        // even for settlements whose evidence is never consumed.
+        let expected = canonical_scope_manifest(
+            repo_alg,
+            &li_cand,
+            &cand_closure.flat_files,
+            cand_closure.total_dirs,
+            li_eff_strict && cspec[3].as_bool()?,
+            cspec[8].as_array()?,
+            |digest, page| {
+                let actual = resolve_member_checked(
                     store,
                     live_red,
                     repo,
                     repo_alg,
-                    pdig,
+                    digest,
                     MemberKind::ScopeManifestPage,
                     ord,
                     vis_pks,
                     false,
                     false,
-                )?
-                .ok_or_else(|| CoreError::InvalidPack("missing ScopeManifestPage member".into()))?;
-                let pg_val = cbor_decode(&pg_raw)?;
-                let pg = pg_val.as_array()?;
-                if pg.len() != 4 || pg[0].as_u64()? != 1 || pg[1].as_u64()? != pidx as u64 {
-                    return Err(CoreError::InvalidPack("malformed ScopeManifestPage".into()));
+                )?;
+                if actual.as_deref() != Some(page) {
+                    return Err(CoreError::InvalidPack(
+                        "missing or non-canonical ScopeManifestPage".into(),
+                    ));
                 }
-            }
+                Ok(())
+            },
+        )?;
+        if expected != sman_raw || domain_digest(repo_alg, domains::SCOPE, &expected) != li_sdig {
+            return Err(CoreError::InvalidPack(
+                "ScopeManifest disagrees with candidate tree and lease scope".into(),
+            ));
         }
+        drop(cand_closure);
 
         // 4. Enforce prior-frame DispatchStatefulJob correspondence (`PS-MUT-CHK-01`).
         let requires_dispatch = (origin.job_kind != 0)

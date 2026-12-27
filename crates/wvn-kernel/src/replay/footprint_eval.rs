@@ -18,6 +18,7 @@ use crate::footprint::{
 };
 use crate::frame::parse_log_entry_envelope;
 
+use super::admin::{ModuleAuth, module_auth};
 use super::settlement::parse_job_origin_key;
 use super::{JournalReplayState, cbor_arr_exact, cbor_arr_min};
 
@@ -218,6 +219,11 @@ pub(super) fn derive_entry_footprint(
     }
 
     fp.read(FootprintKey::GlobalAdminSet);
+    // FrameSelectors.core: every scoped operation except creation depends
+    // on the repository already existing at the start of the frame.
+    if let Some(repo) = scope_repo.filter(|_| tag != 2) {
+        fp.read(FootprintKey::RepoRoster(repo.to_owned()));
+    }
 
     if (2..=8).contains(&tag) {
         if body.len() != 1 {
@@ -324,9 +330,6 @@ pub(super) fn derive_entry_footprint(
                         let pid = gb[2].as_text()?.to_owned();
                         let role = u8::try_from(gb[3].as_u64()?)
                             .map_err(|_| CoreError::InvalidFrame("RoleId invalid".into()))?;
-                        if let Some(ref r) = target_repo {
-                            fp.read(FootprintKey::RepoRoster(r.clone()));
-                        }
                         fp.read(FootprintKey::Principal(pid.clone()));
                         fp.write(FootprintKey::Role(target_repo.clone(), pid, role));
                         if target_repo.is_none() && role == 0 {
@@ -337,7 +340,6 @@ pub(super) fn derive_entry_footprint(
                         let gb = cbor_arr_exact(&cbody[1], 3, "SetAccessGrant::SetRunnerRepo")?;
                         let rrepo = gb[1].as_text()?.to_owned();
                         let run_id = gb[2].as_text()?.to_owned();
-                        fp.read(FootprintKey::RepoRoster(rrepo.clone()));
                         fp.read(FootprintKey::Runner(run_id.clone()));
                         fp.write(FootprintKey::RunnerRepo(rrepo, run_id));
                     }
@@ -345,7 +347,6 @@ pub(super) fn derive_entry_footprint(
                         let gb = cbor_arr_exact(&cbody[1], 2, "SetAccessGrant::SetPrimaryBranch")?;
                         let rrepo = gb[0].as_text()?.to_owned();
                         let pbr = gb[1].as_text()?.to_owned();
-                        fp.read(FootprintKey::RepoRoster(rrepo.clone()));
                         fp.read(FootprintKey::RepoBranchTip(rrepo.clone(), Some(pbr)));
                         fp.write(FootprintKey::RepoBranchTip(rrepo, None));
                     }
@@ -409,7 +410,6 @@ pub(super) fn derive_entry_footprint(
             let actor = body[8].as_text()?;
             let sponsor = body[9].as_text()?;
             let idem = body[10].as_text()?;
-            fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             fp.read(FootprintKey::RepoQueueSeq(repo.to_owned()));
             for k in caller_auth_reads(state, &body[12], actor, sponsor, repo, ROLE_PERMS_SUBMIT)? {
@@ -444,7 +444,6 @@ pub(super) fn derive_entry_footprint(
             } else {
                 ROLE_PERMS_SUBMIT
             };
-            fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             if act == 1 || act == 2 {
                 fp.read(FootprintKey::RepoQueueSeq(repo.to_owned()));
@@ -474,7 +473,6 @@ pub(super) fn derive_entry_footprint(
             let actor = app_arr[7].as_text()?;
             let sponsor = app_arr[8].as_text()?;
             let idem = body[1].as_text()?;
-            fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::RepoChange(repo.to_owned(), chg.to_owned()));
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             fp.read(FootprintKey::KeyOwner(0, sponsor.to_owned()));
@@ -507,7 +505,6 @@ pub(super) fn derive_entry_footprint(
             })?;
             let body = cbor_arr_min(body_val, 2, "DispatchStatefulJob")?;
             let origin = parse_job_origin_key(&body[0])?;
-            fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Runner(origin.runner_id.clone()));
             fp.read(FootprintKey::KeyOwner(2, origin.runner_id.clone()));
             fp.read(FootprintKey::RunnerRepo(
@@ -539,7 +536,6 @@ pub(super) fn derive_entry_footprint(
             let sid = Digest::from_cbor(&body[0])?;
             let origin = parse_job_origin_key(&body[1])?;
             let tkind = body[2].as_u64()?;
-            fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Runner(origin.runner_id.clone()));
             fp.read(FootprintKey::KeyOwner(2, origin.runner_id.clone()));
             fp.read(FootprintKey::RunnerRepo(
@@ -592,7 +588,6 @@ pub(super) fn derive_entry_footprint(
             let actor = body[12].as_text()?;
             let sponsor = body[13].as_text()?;
             let idem = body[14].as_text()?;
-            fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             add_active_qual_reads(state, &mut fp, repo);
             add_evidence_reads(state, &mut fp, repo, &sr, false);
@@ -633,7 +628,6 @@ pub(super) fn derive_entry_footprint(
             let actor = body[1].as_text()?;
             let sponsor = body[2].as_text()?;
             let idem = body[3].as_text()?;
-            fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             for k in caller_auth_reads(state, &body[5], actor, sponsor, repo, ROLE_PERMS_QUEUE)? {
                 fp.read(k);
@@ -710,7 +704,6 @@ pub(super) fn derive_entry_footprint(
             let actor = body[2].as_text()?;
             let sponsor = body[3].as_text()?;
             let idem = body[4].as_text()?;
-            fp.read(FootprintKey::RepoRoster(repo.to_owned()));
             fp.read(FootprintKey::Principal(sponsor.to_owned()));
             fp.read(FootprintKey::RepoTaint(repo.to_owned(), None));
             fp.read(FootprintKey::RepoQueueSeq(repo.to_owned()));
@@ -856,7 +849,6 @@ pub(super) fn derive_entry_footprint(
                 let actor = sub[2].as_text()?;
                 let sponsor = sub[3].as_text()?;
                 let idem = sub[4].as_text()?;
-                fp.read(FootprintKey::RepoRoster(repo.to_owned()));
                 fp.read(FootprintKey::Principal(sponsor.to_owned()));
                 add_evidence_reads(state, &mut fp, repo, &build_rid, false);
                 add_active_qual_reads(state, &mut fp, repo);
@@ -890,7 +882,6 @@ pub(super) fn derive_entry_footprint(
                 let sub = cbor_arr_exact(&body[1], 3, "PromoteOrFailRelease")?;
                 let rel_id = sub[0].as_text()?;
                 let new_status = sub[1].as_u64()?;
-                fp.read(FootprintKey::RepoRoster(repo.to_owned()));
                 fp.read(FootprintKey::RepoTaint(repo.to_owned(), None));
                 add_active_qual_reads(state, &mut fp, repo);
                 for ev in sub[2].as_array()? {
@@ -972,14 +963,12 @@ pub(super) fn derive_entry_footprint(
             }
         }
         21 => {
-            let body = cbor_arr_exact(body_val, 8, "ModuleEvent")?;
+            let auth = module_auth(scope_repo, body)?;
             let ns = body[0].as_text()?;
             let ek = body[2].as_text()?;
             let idem = body[6].as_text()?;
             let mut actor_idem = frame_node.to_owned();
-            if !body[7].is_null() {
-                let auth7 = cbor_arr_min(&body[7], 1, "ModuleEvent.auth")?;
-                let tchain = auth7[0].as_array()?;
+            if let ModuleAuth::Delegated { chain: tchain, .. } = auth {
                 if tchain.is_empty() {
                     return Err(CoreError::InvalidFrame(
                         "ModuleEvent token chain must be non-empty".into(),

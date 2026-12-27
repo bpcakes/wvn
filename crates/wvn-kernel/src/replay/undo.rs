@@ -13,8 +13,8 @@ use crate::frame::ClockChainState;
 use crate::train::{ChangeRecord, QueueEntry};
 
 use super::{
-    ChangeAuthorSet, JournalReplayState, ReplayDispatchedJob, ReplayReceipt, ReplayRelease,
-    ReplayRevision, ReplaySettlement, ScopeQualKey, ScopeQualRecord,
+    ChangeAuthorSet, JournalPosition, JournalReplayState, ReplayDispatchedJob, ReplayReceipt,
+    ReplayRelease, ReplaySettlement, ScopeQualKey, ScopeQualRecord,
 };
 
 #[derive(Debug)]
@@ -29,7 +29,7 @@ pub(crate) enum UndoOp {
     Repo(String, bool),
     RepoHashAlg(String, Option<HashAlg>),
     RepoSeed(String, Option<[u8; 32]>),
-    Idem((Option<String>, String, String), Option<Digest>),
+    Idem((Option<String>, String, String)),
     ActivePackRepoCreated(String),
     ActivePack(String, String, Option<CatalogedPackMeta>),
     SeenPackUlid(String, bool),
@@ -42,7 +42,6 @@ pub(crate) enum UndoOp {
     BranchTip((String, String), Option<Digest>),
     BranchPolicy((String, String), Option<Digest>),
     PrimaryBranch(String, Option<String>),
-    Revision((String, Digest), Option<ReplayRevision>),
     DispatchedJob((String, u8, String, u64), Option<ReplayDispatchedJob>),
     ExternalOpAttemptsPop(String, Vec<u8>),
     SettledAttempt((String, u8, String, u64), bool),
@@ -75,6 +74,8 @@ pub(crate) enum UndoOp {
 /// Records exact inverse operations for every state mutation within one frame.
 #[derive(Debug, Default)]
 pub(crate) struct UndoLog {
+    /// Current entry within the frame transaction, including withheld slots.
+    pub(super) position: JournalPosition,
     ops: Vec<UndoOp>,
     identity_snapshotted: bool,
 }
@@ -202,7 +203,9 @@ impl UndoLog {
                 UndoOp::Repo(r, existed) => restore_set(&mut state.repos, r, existed),
                 UndoOp::RepoHashAlg(r, prev) => restore_map(&mut state.repo_hash_algs, r, prev),
                 UndoOp::RepoSeed(r, prev) => restore_map(&mut state.repo_seeds, r, prev),
-                UndoOp::Idem(k, prev) => restore_map(&mut state.idem_table, k, prev),
+                UndoOp::Idem(k) => {
+                    state.idem_table.remove(&k);
+                }
                 UndoOp::ActivePackRepoCreated(r) => {
                     state.active_packs.remove(&r);
                 }
@@ -244,7 +247,6 @@ impl UndoLog {
                 UndoOp::PrimaryBranch(r, prev) => {
                     restore_map(&mut state.repo_primary_branch, r, prev);
                 }
-                UndoOp::Revision(k, prev) => restore_map(&mut state.revisions, k, prev),
                 UndoOp::DispatchedJob(k, prev) => restore_map(&mut state.dispatched_jobs, k, prev),
                 UndoOp::ExternalOpAttemptsPop(r, ext) => {
                     if let Some(v) = state

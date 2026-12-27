@@ -5,9 +5,11 @@
 //! and `docs/vectors/verify_ring0_vectors.py`.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::rc::Rc;
 
 use crate::bounds::{MAX_MYERS_WORK_UNITS, MAX_PATIENCE_WORK_UNITS, WHOLE_BLOB_MAX_BYTES};
+use crate::error::{CoreError, Result};
 use crate::unicode17::simple_casefold_u17;
 
 /// Split bytes into lines that keep their terminator (`TextLines.split`).
@@ -31,17 +33,6 @@ fn split_lines(raw: &[u8], ends: impl Fn(&[u8], Option<u8>) -> bool) -> Vec<&[u8
 /// Merge lines end only at `\n` (`TextLines.lf`).
 fn split_lines_keep_nl(raw: &[u8]) -> Vec<&[u8]> {
     split_lines(raw, |line, _| line.ends_with(b"\n"))
-}
-
-/// Prose lines end at every Unicode line boundary, with CRLF as one terminator (`TextLines.unicode`).
-fn split_lines_unicode(raw: &[u8]) -> Vec<&[u8]> {
-    split_lines(raw, |line, next| match line {
-        [.., b'\n' | 0x0B | 0x0C | 0x1C..=0x1E] => true,
-        [.., b'\r'] => next != Some(b'\n'),
-        // U+0085 NEL, U+2028 LS, U+2029 PS
-        [.., 0xC2, 0x85] | [.., 0xE2, 0x80, 0xA8 | 0xA9] => true,
-        _ => false,
-    })
 }
 
 #[derive(Clone)]
@@ -559,66 +550,203 @@ pub fn is_prose_guard_path(path: &str, executable: bool, driver_paths: &BTreeSet
     })
 }
 
-/// Extract all fenced code blocks (matching exact opening `` ```... `` / `~~~...` length `>= 3`)
-/// and `include_str!` / `include_bytes!` lines (`MarkdownGuard.fenced`).
-#[must_use]
-pub fn extract_markdown_code_fences(md_bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut blocks: Vec<Vec<u8>> = Vec::new();
-    let mut fence_ch: Option<u8> = None;
-    let mut fence_len = 0usize;
-    let mut cur: Vec<u8> = Vec::new();
+/// Random access to an immutable file. Return the nonempty suffix of the
+/// current chunk at this offset, or an empty slice only at end of file.
+pub trait MarkdownSource {
+    fn bytes_at(&mut self, offset: u64) -> Result<&[u8]>;
+}
 
-    for line in split_lines_unicode(md_bytes) {
-        let stripped = trim_leading_space_tab(line);
-        if let Some(fch) = fence_ch {
-            cur.extend_from_slice(line);
-            let body = trim_trailing_ws(stripped);
-            if body.len() >= fence_len && body.iter().all(|&b| b == fch) {
-                blocks.push(core::mem::take(&mut cur));
-                fence_ch = None;
-                fence_len = 0;
+impl MarkdownSource for &[u8] {
+    fn bytes_at(&mut self, offset: u64) -> Result<&[u8]> {
+        usize::try_from(offset)
+            .ok()
+            .and_then(|at| self.get(at..))
+            .ok_or(CoreError::BoundsViolation("Markdown offset past EOF"))
+    }
+}
+
+#[derive(Default)]
+struct MarkdownLine {
+    marker: Option<u8>,
+    run: u64,
+    after_run: bool,
+    has_suffix: bool,
+    include: bool,
+}
+
+impl MarkdownLine {
+    // Consume a line including its terminator. Only CR/LF and horizontal
+    // whitespace may follow a closing marker (MarkdownGuard.fenced).
+    fn read(source: &mut impl MarkdownSource, offset: &mut u64) -> Result<Self> {
+        let mut line = Self::default();
+        // Keep a rolling suffix for includes and Unicode terminators, even
+        // when they straddle chunks. Both include names fit in 16 bytes.
+        let mut suffix = 0u128;
+        loop {
+            let bytes = source.bytes_at(*offset)?;
+            if bytes.is_empty() {
+                return Ok(line);
             }
-        } else if stripped.starts_with(b"```") || stripped.starts_with(b"~~~") {
-            let ch = stripped[0];
-            let k = stripped.iter().take_while(|&&b| b == ch).count();
-            fence_ch = Some(ch);
-            fence_len = k;
-            cur.clear();
-            cur.extend_from_slice(line);
-        } else if contains_subslice(line, b"include_str!")
-            || contains_subslice(line, b"include_bytes!")
-        {
-            blocks.push(line.to_vec());
+            for &byte in bytes {
+                *offset += 1;
+                suffix = (suffix << 8) | u128::from(byte);
+                if byte == b'!' {
+                    let tail = suffix.to_be_bytes();
+                    line.include |=
+                        tail.ends_with(b"include_str!") || tail.ends_with(b"include_bytes!");
+                }
+                if byte == b'\r' {
+                    if source.bytes_at(*offset)?.first() == Some(&b'\n') {
+                        *offset += 1;
+                    }
+                    return Ok(line);
+                }
+                if byte == b'\n' {
+                    return Ok(line);
+                }
+                if matches!(byte, 0x0b | 0x0c | 0x1c..=0x1e)
+                    || suffix & 0xffff == 0xc285
+                    || matches!(suffix & 0xff_ffff, 0xe2_80_a8 | 0xe2_80_a9)
+                {
+                    line.has_suffix = true;
+                    return Ok(line);
+                }
+                let space = matches!(byte, b' ' | b'\t');
+                if line.marker.is_none() && space {
+                    continue;
+                }
+                if !line.after_run && *line.marker.get_or_insert(byte) == byte {
+                    line.run += 1;
+                } else {
+                    line.after_run = true;
+                    line.has_suffix |= !space;
+                }
+            }
         }
     }
-    if !cur.is_empty() {
-        blocks.push(cur);
+}
+
+/// Return one whole protected block at a time. A long include line or an
+/// unclosed fence can extend to EOF, so retain offsets instead of its bytes.
+fn next_protected_range(
+    source: &mut impl MarkdownSource,
+    mut offset: u64,
+) -> Result<Option<Range<u64>>> {
+    let mut fence = None;
+    loop {
+        let start = offset;
+        let line = MarkdownLine::read(source, &mut offset)?;
+        if start == offset {
+            return Ok(fence.map(|(begin, _, _)| begin..offset));
+        }
+        if let Some((begin, marker, width)) = fence {
+            if line.marker == marker && line.run >= width && !line.has_suffix {
+                return Ok(Some(begin..offset));
+            }
+        } else if matches!(line.marker, Some(b'`' | b'~')) && line.run >= 3 {
+            fence = Some((start, line.marker, line.run));
+        } else if line.include {
+            return Ok(Some(start..offset));
+        }
+    }
+}
+
+/// Compare protected blocks exactly, including their boundaries and line
+/// endings. Only the current chunk of each file needs to be resident.
+pub fn same_markdown_evidence(
+    before: &mut impl MarkdownSource,
+    after: &mut impl MarkdownSource,
+) -> Result<bool> {
+    let (mut a, mut b) = (0, 0);
+    loop {
+        let left = next_protected_range(before, a)?;
+        let right = next_protected_range(after, b)?;
+        let (Some(left), Some(right)) = (&left, &right) else {
+            return Ok(left.is_none() && right.is_none());
+        };
+        if left.end - left.start != right.end - right.start {
+            return Ok(false);
+        }
+        a = left.start;
+        b = right.start;
+        while a < left.end {
+            let x = before.bytes_at(a)?;
+            let y = after.bytes_at(b)?;
+            let n = (left.end - a).min(x.len().min(y.len()) as u64) as usize;
+            if n == 0 {
+                return Err(CoreError::BoundsViolation("truncated Markdown block"));
+            }
+            if x[..n] != y[..n] {
+                return Ok(false);
+            }
+            a += n as u64;
+            b += n as u64;
+        }
+    }
+}
+
+/// Extract all fenced blocks and include lines from a small in-memory document.
+#[must_use]
+pub fn extract_markdown_code_fences(mut md_bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut blocks = Vec::new();
+    let mut offset = 0;
+    while let Some(range) = next_protected_range(&mut md_bytes, offset)
+        .expect("slice offsets originate in the same document")
+    {
+        blocks.push(md_bytes[range.start as usize..range.end as usize].to_vec());
+        offset = range.end;
     }
     blocks
 }
 
-fn trim_leading_space_tab(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b == b' ' || b == b'\t' {
-            s = &s[1..];
-        } else {
-            break;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Segments<'a>(&'a [u8], usize);
+
+    impl MarkdownSource for Segments<'_> {
+        fn bytes_at(&mut self, offset: u64) -> Result<&[u8]> {
+            let start = offset as usize;
+            let end = (start + self.1 - start % self.1).min(self.0.len());
+            Ok(&self.0[start..end])
         }
     }
-    s
-}
 
-fn trim_trailing_ws(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.last() {
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
+    #[test]
+    fn prose_comparison_preserves_block_boundaries_across_chunks() {
+        let protected = concat!(
+            "  ~~~~rust\r\nshort\n~~~\n~~~~x\n~~~~~  \r\n",
+            "include_bytes!(\"file\")\u{85}",
+            "start include_str!(\"file\")\u{2028}",
+            "```\nunterminated",
+        );
+        let original = format!("docs\r{protected}");
+        let revised = format!("new\u{2029}words\n{protected}");
+        let altered = revised.replace("short", "other");
+        assert_eq!(extract_markdown_code_fences(original.as_bytes()).len(), 4);
+        for width in 1..=24 {
+            let mut reader = Segments(original.as_bytes(), width);
+            assert!(
+                same_markdown_evidence(&mut reader, &mut Segments(revised.as_bytes(), 25 - width))
+                    .unwrap()
+            );
+            assert!(
+                !same_markdown_evidence(&mut reader, &mut Segments(altered.as_bytes(), 25 - width))
+                    .unwrap()
+            );
+            assert!(!same_markdown_evidence(&mut reader, &mut Segments(b"", 1)).unwrap());
         }
+        assert!(
+            same_markdown_evidence(&mut Segments(b"text", 1), &mut Segments(b"more\ntext", 2))
+                .unwrap()
+        );
+        assert!(
+            !same_markdown_evidence(
+                &mut Segments(b"include_str!(1)\n", 1),
+                &mut Segments(b"include_str!(2)\n", 2)
+            )
+            .unwrap()
+        );
     }
-    s
-}
-
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
 }

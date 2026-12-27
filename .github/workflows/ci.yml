@@ -26,7 +26,7 @@ jobs:
         run: cargo test --workspace
 
   pqc-interop:
-    name: Real OpenSSL PQC & 16-frame reference interop (macOS)
+    name: Real OpenSSL PQC (macOS)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,10 +46,6 @@ jobs:
         env:
           WVN_REQUIRE_PQC: "1"
         run: cargo test --workspace
-      - name: Verify live 16-frame Python/Rust store and 4 portable bundles
-        env:
-          WVN_REQUIRE_PQC: "1"
-        run: cargo test --release -p wvn-sim --test replay_e2e rust_replays_reference_16_frame_store_and_4_bundles -- --ignored --nocapture
 
   lean-oracle:
     name: Lean 4 wvn-spec-oracle differential verification (macOS)
@@ -81,6 +77,12 @@ jobs:
           ORACLE="$RUNNER_TEMP/wvn-spec-oracle"
           python3 -B formal/check.py --build-oracle "$ORACLE"
           WVN_SPEC_ORACLE="$ORACLE" cargo test --release -p wvn-sim --test native_oracle -- --ignored --nocapture
+
+      - name: Verify 16 signed frames and 4 bundles against Python and compare catalog epochs with Lean
+        env:
+          WVN_REQUIRE_PQC: "1"
+          WVN_SPEC_ORACLE: ${{ runner.temp }}/wvn-spec-oracle
+        run: cargo test --release -p wvn-sim --test replay_e2e rust_replays_reference_16_frame_store_and_4_bundles -- --ignored --nocapture
 
   formal-status:
     name: Formal record & inventory check

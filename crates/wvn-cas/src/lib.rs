@@ -8,7 +8,7 @@ pub use bundle::{
     BUNDLE_MAGIC, BundleMetaPage, BundleStreamReader, CatalogedPackMeta, MAX_BUNDLE_META_CAPACITY,
     MAX_BUNDLE_PACK_KEY_BYTES, ParsedBundleStream, PortableBundleManifest, RedactedDigestEntry,
     RetiredPackRef, SignedPortableBundleManifest, cbor_uint_hdr_len, parse_portable_bundle_stream,
-    partition_bundle_meta_pages, verify_bundle_meta_page_schedule,
+    partition_bundle_meta_pages, verify_bundle_meta_page_schedule, verify_inventory_capacity,
 };
 pub use fastcdc::{ChunkManifest, FastCdcSplitter, MASK_L, MASK_S, fastcdc_cut, gear_table};
 pub use pack::{

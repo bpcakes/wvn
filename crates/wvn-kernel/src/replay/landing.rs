@@ -13,16 +13,17 @@ use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{
     FixedUlid, QueueAdmissionId, validate_scoped_id, validate_segment_id, validate_slash_id,
 };
-use wvn_core::merge::{clean_auto_restack_3way, extract_markdown_code_fences, is_prose_guard_path};
+use wvn_core::merge::{clean_auto_restack_3way, is_prose_guard_path};
 
 use crate::auth::{
     OperationKind, VerifiedCallerAuth, operation_permission, verify_caller_auth,
     verify_signed_admin_cmd,
 };
 use crate::content::{
-    FlatEntry, MemberStore, PackCut, compute_scope_digest_for_tree, compute_upstream_bind_commit,
-    is_tier3_irreversible_path, resolve_flat_file_bytes, resolve_member_checked, seg_glob_match,
-    validate_check_spec_obj, verify_blob_closure, verify_tier2_lockfile_union, verify_tree_closure,
+    FlatEntry, FlatFiles, MemberStore, PackCut, compute_scope_digest_for_tree,
+    compute_upstream_bind_commit, is_tier3_irreversible_path, prose_guard_matches,
+    resolve_flat_file_bytes, resolve_member_checked, seg_glob_match, validate_check_spec_obj,
+    verify_blob_closure, verify_tier2_lockfile_union, verify_tree_closure,
 };
 use crate::evidence::{CheckEvalCtx, check_satisfied_11};
 use crate::policy::{
@@ -454,7 +455,7 @@ impl JournalReplayState {
                     .base_revision
                     .as_ref()
                     .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
-                let empty_f: BTreeMap<String, FlatEntry> = BTreeMap::new();
+                let empty_f = FlatFiles::default();
                 let eb_flat = eb_rec.map_or(&empty_f, |r| &r.flat_files);
                 let live_red = self.live_redacted_by_repo.get(repo);
 
@@ -703,7 +704,7 @@ impl JournalReplayState {
                                 .base_revision
                                 .as_ref()
                                 .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
-                            let empty_f: BTreeMap<String, FlatEntry> = BTreeMap::new();
+                            let empty_f = FlatFiles::default();
                             let ab_flat = ab_rec.map_or(&empty_f, |r| &r.flat_files);
 
                             let mut all_p: BTreeSet<&str> =
@@ -1350,7 +1351,7 @@ impl JournalReplayState {
                     "root branch CommitLanding must have b_policy_digest == null".into(),
                 ));
             }
-            (None, BTreeMap::new(), 1u64)
+            (None, FlatFiles::default(), 1u64)
         };
 
         // 3. Load base PolicyConfig (`b_pol`) and final candidate PolicyConfig (`c_pol`).
@@ -2089,7 +2090,7 @@ impl JournalReplayState {
         branch: &str,
         exp_tip: Option<&Digest>,
         rk_rev: &Digest,
-        rk_flat: &BTreeMap<String, FlatEntry>,
+        rk_flat: &FlatFiles,
         item_count: usize,
         retract_val: &CborValue,
         c_checks_map: &BTreeMap<String, CborValue>,
@@ -2181,7 +2182,7 @@ impl JournalReplayState {
             .base_revision
             .as_ref()
             .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
-        let empty_f: BTreeMap<String, FlatEntry> = BTreeMap::new();
+        let empty_f = FlatFiles::default();
         let pre_bad_flat = pre_bad_rec.map_or(&empty_f, |r| &r.flat_files);
         let bad_flat = &rev_t_rec.flat_files;
         let exp_tip_rec = &self.revisions[&(repo.to_owned(), et.clone())];
@@ -2352,9 +2353,9 @@ impl JournalReplayState {
         approved_rev: &Digest,
         proj_tree: &Digest,
         prev_tree_id: Option<&Digest>,
-        prev_flat: &BTreeMap<String, FlatEntry>,
+        prev_flat: &FlatFiles,
         prev_dirs: u64,
-        cand_flat: &BTreeMap<String, FlatEntry>,
+        cand_flat: &FlatFiles,
         b_br_pol: &CborValue,
         c_br_pol: &CborValue,
         enforce_b_approver: bool,
@@ -2382,7 +2383,7 @@ impl JournalReplayState {
             .base_revision
             .as_ref()
             .and_then(|br| self.revisions.get(&(repo.to_owned(), br.clone())));
-        let empty_f: BTreeMap<String, FlatEntry> = BTreeMap::new();
+        let empty_f = FlatFiles::default();
         let ab_flat = ab_rec.map_or(&empty_f, |r| &r.flat_files);
 
         let mut all_3w: BTreeSet<&str> = ab_flat.keys().map(String::as_str).collect();
@@ -2508,45 +2509,19 @@ impl JournalReplayState {
             let mut ok_cf = false;
 
             // ProseGuard (`ast:markdown_docs_only`).
-            if cf_allow.contains("ast:markdown_docs_only") {
-                let p_ent = proj_cl.flat_files.get(dp);
-                let c_ent = cand_flat.get(dp);
-                if let Some(FlatEntry::File(cf)) = c_ent {
-                    let c_ok =
-                        !cf.executable && !live_red.is_some_and(|s| s.contains(cf.blob_id.bytes()));
-                    let p_ok = match p_ent {
-                        None => true,
-                        Some(FlatEntry::File(pf)) => {
-                            !pf.executable
-                                && !live_red.is_some_and(|s| s.contains(pf.blob_id.bytes()))
-                        }
-                        _ => false,
-                    };
-                    if c_ok && p_ok && is_prose_guard_path(dp, false, driver_paths) {
-                        let pb_md = resolve_flat_file_bytes(
-                            store, live_red, repo, repo_alg, p_ent, ord, vis_pks, true, false, true,
-                        )?;
-                        let cb_md = resolve_flat_file_bytes(
-                            store, live_red, repo, repo_alg, c_ent, ord, vis_pks, true, false, true,
-                        )?;
-                        match (p_ent, pb_md.as_deref(), cb_md.as_deref()) {
-                            (None, _, None) => ok_cf = true,
-                            (None, _, Some(cb)) if extract_markdown_code_fences(cb).is_empty() => {
-                                ok_cf = true;
-                            }
-                            (Some(_), Some(pb), Some(cb))
-                                if extract_markdown_code_fences(pb)
-                                    == extract_markdown_code_fences(cb) =>
-                            {
-                                ok_cf = true;
-                            }
-                            (Some(_), None, _) | (Some(_), _, None) => {
-                                // Redacted strictly after this landing (`ord_r > ord`).
-                                ok_cf = true;
-                            }
-                            _ => {}
-                        }
+            if cf_allow.contains("ast:markdown_docs_only")
+                && is_prose_guard_path(dp, false, driver_paths)
+            {
+                let files = match (proj_cl.flat_files.get(dp), cand_flat.get(dp)) {
+                    (None, Some(FlatEntry::File(candidate))) => Some((None, candidate)),
+                    (Some(FlatEntry::File(projected)), Some(FlatEntry::File(candidate))) => {
+                        Some((Some(projected), candidate))
                     }
+                    _ => None,
+                };
+                if let Some(files) = files {
+                    ok_cf =
+                        prose_guard_matches(store, live_red, repo, repo_alg, ord, vis_pks, files)?;
                 }
             }
 
@@ -2739,10 +2714,10 @@ impl JournalReplayState {
         repo: &str,
         repo_alg: HashAlg,
         base_tree: Option<&Digest>,
-        base_flat: Option<&BTreeMap<String, FlatEntry>>,
+        base_flat: Option<&FlatFiles>,
         base_dirs: u64,
         cand_tree: &Digest,
-        cand_flat: &BTreeMap<String, FlatEntry>,
+        cand_flat: &FlatFiles,
         cand_dirs: u64,
         check_id: &str,
         pol_chk: &CborValue,

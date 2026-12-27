@@ -7,7 +7,7 @@ import struct
 import sys
 
 from docs.vectors.verify_ring0_vectors import blake3_xof
-from formal.runner import core_vectors, decision_vectors, restack_vectors
+from formal.runner import core_vectors, decision_vectors, restack_vectors, scenario_vectors
 from formal.runner.wire import encode
 
 
@@ -149,6 +149,11 @@ def cases():
     ]:
         manifest = [1, digest, first + last, [[digest, first], [digest, last]]]
         yield 213, [encode(manifest)], expected
+
+    yield from scenario_vectors.change_limit()
+    for op, args, expected in scenario_vectors.inventory_cases():
+        if op == 362:
+            yield op, args, expected
 
     for op, args, expected in restack_vectors.cases():
         # The three-argument form of 374 returns internal alignment pairs.

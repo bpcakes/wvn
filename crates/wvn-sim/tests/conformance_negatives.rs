@@ -690,6 +690,46 @@ impl Harness {
         res
     }
 
+    /// Exercise the same signed entries as raw frames and all-disclosed
+    /// projections. All entries in these cases belong to one repository.
+    fn assert_rejected_views(&mut self, repo: &str, entries: &[CborValue], reason: &str) {
+        use CborValue::{Array, Uint};
+        let before = self.state.clone();
+        let raw = self.build_frame(self.state.journal_len(), self.clock_ms + 10, entries);
+        let err = self
+            .state
+            .apply_on_disk_frame_with_store(&raw, &MockPqcVerifier, Some(&self.store))
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(self.state, before);
+        let mut frame = wvn_core::cbor_decode(&raw)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .to_vec();
+        frame[3] = Array(
+            entries
+                .iter()
+                .map(|e| Array(vec![Uint(0), e.clone()]))
+                .collect(),
+        );
+        let projected = cbor_encode(&Array(frame)).unwrap();
+        for filter in [None, Some(repo)] {
+            let err = self
+                .state
+                .apply_bundle_frame_with_seeds_and_store(
+                    &projected,
+                    filter,
+                    Some(&self.seeds),
+                    &MockPqcVerifier,
+                    Some(&self.store),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains(reason), "{filter:?}: {err}");
+            assert_eq!(self.state, before);
+        }
+    }
+
     /// Build a closed revision with arbitrary flat text files (supporting `.wvn/policy.cbor` + `.wvn/policy.toml` too!).
     #[allow(clippy::too_many_arguments)]
     fn build_revision(
@@ -1265,27 +1305,30 @@ fn wire_pack_bounds_n39_and_mid_frame_undo_rollback() {
     }
     assert_eq!(packs.len(), 65);
 
-    // Mid-frame transactional rollback test: entry 0 succeeds (IssueSequence), entry 1 fails (0 packs).
+    // A bad final publication must roll back both earlier entries.
     let snap_before = h.state.clone();
-    let idem_s = h.next_id("seq_rb");
-    let mut seq_in = vec![
-        CborValue::Text("rb/seq".into()),
-        CborValue::Uint(1),
-        CborValue::Text("usr_bob".into()),
-        CborValue::Text("usr_bob".into()),
-        CborValue::Text(idem_s.clone()),
-        CborValue::Null,
-        CborValue::Null,
-    ];
-    let tmp = vec![CborValue::Uint(0), CborValue::Array(seq_in.clone())];
-    let rh = compute_logged_request_hash(B3, Some("acme"), 19, &tmp).unwrap();
-    seq_in[5] = rh.to_cbor();
-    seq_in[6] = h.sign_direct_cauth(&h.bob, "acme", 19, "usr_bob", "usr_bob", &idem_s, &rh);
-    let e_seq = CborValue::Array(vec![
-        CborValue::Text("acme".into()),
-        CborValue::Uint(19),
-        CborValue::Array(vec![CborValue::Uint(0), CborValue::Array(seq_in)]),
-    ]);
+    let issue = |h: &Harness, idem: &str, value| {
+        use CborValue::{Array, Null, Text, Uint};
+        let mut seq = vec![
+            Text("rb/seq".into()),
+            Uint(value),
+            Text("usr_bob".into()),
+            Text("usr_bob".into()),
+            Text(idem.into()),
+            Null,
+            Null,
+        ];
+        let rh = compute_logged_request_hash(B3, Some("acme"), 19, &[Uint(0), Array(seq.clone())])
+            .unwrap();
+        seq[5] = rh.to_cbor();
+        seq[6] = h.sign_direct_cauth(&h.bob, "acme", 19, "usr_bob", "usr_bob", idem, &rh);
+        Array(vec![
+            Text("acme".into()),
+            Uint(19),
+            Array(vec![Uint(0), Array(seq)]),
+        ])
+    };
+    let e_seq = issue(&h, "seq_first", 1);
     let e_bad_pub = h.publish_bob(
         "chg_65",
         &rev1,
@@ -1296,11 +1339,48 @@ fn wire_pack_bounds_n39_and_mid_frame_undo_rollback() {
         1,
         &[],
     );
-    assert!(h.commit_frame(vec![e_seq, e_bad_pub]).is_err());
+    let covered = h.state.journal_len();
+    let tip = h.state.tip_frame_digest().unwrap().clone();
+    let compressed = digest_bytes(B3, b"compressed");
+    let uncompressed = digest_bytes(B3, b"uncompressed");
+    let checkpoint = CborValue::Array(vec![
+        CborValue::Null,
+        CborValue::Uint(9),
+        CborValue::Array(vec![
+            CborValue::Uint(covered),
+            tip.to_cbor(),
+            compressed.to_cbor(),
+            uncompressed.to_cbor(),
+            CborValue::Uint(h.clock_ms),
+            CborValue::Array(vec![]),
+        ]),
+    ]);
+    assert!(
+        h.commit_frame(vec![e_seq.clone(), checkpoint.clone(), e_bad_pub])
+            .is_err()
+    );
     assert_eq!(
         h.state, snap_before,
-        "UndoLog must roll back entry 0 mutations bit-for-bit when entry 1 fails"
+        "failed frame must discard the sequence allocation and checkpoint"
     );
+
+    h.commit_frame(vec![e_seq.clone(), checkpoint]).unwrap();
+    let saved = &h.state.checkpoints_catalog[&covered];
+    assert_eq!(saved.tip_frame_digest, tip);
+    assert_eq!(saved.compressed_digest, compressed);
+    assert_eq!(saved.uncompressed_digest, uncompressed);
+    assert_eq!(saved.position.ordinal, covered);
+    assert_eq!(saved.position.slot, 1);
+    assert_eq!(h.state.storage_epoch.get(), 0);
+
+    let second = issue(&h, "seq_second", 2);
+    h.commit_frame(vec![second]).unwrap();
+    let first = &h.state.idem_table[&(Some("acme".into()), "usr_bob".into(), "seq_first".into())];
+    assert_eq!(first.issued_sequence, Some(1));
+    assert_eq!(first.position.ordinal, covered);
+    assert_eq!(h.state.sequences[&("acme".into(), "rb/seq".into())], 2);
+    let duplicate = h.commit_frame(vec![e_seq]).unwrap_err();
+    assert_eq!(duplicate.code(), Some("ERR_DUPLICATE_IDEM_KEY"));
 
     // Now publish with all 65 packs: SUCCEEDS!
     let e65 = h.publish_bob(
@@ -1315,11 +1395,152 @@ fn wire_pack_bounds_n39_and_mid_frame_undo_rollback() {
     );
     h.commit_frame(vec![e65]).unwrap();
     assert_eq!(h.state.active_pack_metas(Some("acme")).len(), 65);
+    assert_eq!(h.state.storage_epoch.get(), 1);
 }
 
 // ============================================================================
 // 3. N26: Historical pack cut isolation (future pack leak rejected!)
 // ============================================================================
+
+#[test]
+fn file_change_pages_must_be_nonempty_ordered_and_greedy() {
+    use CborValue::{Array, Map, Text, Uint};
+    use wvn_kernel::content::decode_file_change_set;
+    let row = |index: usize| {
+        (
+            Text(format!("k{index:05}")),
+            Array(vec![Uint(4), Array(vec![])]),
+        )
+    };
+    let decode = |pages: Vec<Vec<(CborValue, CborValue)>>| {
+        let mut store = InMemoryMemberStore::default();
+        let repo = SegmentId::parse("acme").unwrap();
+        let mut keys = BTreeSet::new();
+        let mut digests = Vec::new();
+        for (index, rows) in pages.into_iter().enumerate() {
+            let bytes = cbor_encode(&Array(vec![Uint(1), Uint(index as u64), Map(rows)])).unwrap();
+            let digest = domain_digest(B3, domains::FC_PAGE, &bytes);
+            digests.push(digest.to_cbor());
+            let meta = store.add_pack(
+                &repo,
+                PackKind::TreePack,
+                index as u64 + 1,
+                &[(digest, MemberKind::FileChangePage, &bytes)],
+            );
+            keys.insert(meta.physical_key);
+        }
+        let changes = Array(vec![Uint(1), Array(digests)]);
+        decode_file_change_set(
+            &store,
+            None,
+            "acme",
+            B3,
+            &changes,
+            1,
+            &PackCut::from_key_set(&keys),
+        )
+    };
+    assert_eq!(decode(vec![vec![row(0), row(1)]]).unwrap().len(), 2);
+    for (pages, reason) in [
+        (vec![vec![]], "empty FileChangePage"),
+        (vec![vec![row(0)], vec![]], "empty FileChangePage"),
+        (vec![vec![row(1)], vec![row(0)]], "ascending"),
+        (vec![vec![row(0)], vec![row(0)]], "ascending"),
+        (vec![vec![row(0)], vec![row(1)]], "non-greedy"),
+    ] {
+        let err = decode(pages).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    let full = (0..65_536).map(row).collect();
+    assert_eq!(decode(vec![full, vec![row(65_536)]]).unwrap().len(), 65_537);
+}
+
+#[test]
+fn prose_guard_compares_chunked_evidence_and_checks_late_erasure() {
+    use wvn_cas::ChunkManifest;
+    use wvn_core::bounds::FASTCDC_MAX;
+    use wvn_kernel::content::{FlatFileInfo, prose_guard_matches};
+
+    let repo = SegmentId::parse("acme").unwrap();
+    let mut store = InMemoryMemberStore::default();
+    let mut whole = |seq, raw: &[u8]| {
+        let id = digest_bytes(B3, raw);
+        store.add_pack(
+            &repo,
+            PackKind::DataPack,
+            seq,
+            &[(id.clone(), MemberKind::WholeBlob, raw)],
+        );
+        FlatFileInfo {
+            blob_id: id.clone(),
+            repr_id: id,
+            is_chunked: false,
+            executable: false,
+            size_bytes: raw.len() as u64,
+        }
+    };
+    let before = whole(1, b"```\nkeep\n```\ninclude_bytes!(a)\n");
+    let changed = whole(2, b"```\nedit\n```\ninclude_bytes!(a)\n");
+    let mut raw = b"```\nkeep\n```\n".to_vec();
+    raw.resize(FASTCDC_MAX, b'x');
+    raw.extend_from_slice(b"\ninclude_bytes!(a)\n");
+    let (manifest, chunks) = ChunkManifest::from_bytes(B3, &raw).unwrap();
+    assert!(chunks.len() >= 2);
+    let after = FlatFileInfo {
+        blob_id: manifest.whole_blob_id.clone(),
+        repr_id: manifest.manifest_id().unwrap(),
+        is_chunked: true,
+        executable: false,
+        size_bytes: manifest.total_size_bytes,
+    };
+    store.add_pack(
+        &repo,
+        PackKind::TreePack,
+        3,
+        &[(
+            after.repr_id.clone(),
+            MemberKind::ChunkManifest,
+            &manifest.to_cbor_bytes().unwrap(),
+        )],
+    );
+    let mut last_key = String::new();
+    for (i, (id, bytes)) in chunks.iter().enumerate() {
+        last_key = store
+            .add_pack(
+                &repo,
+                PackKind::DataPack,
+                4 + i as u64,
+                &[(id.clone(), MemberKind::FastCdcChunk, bytes)],
+            )
+            .physical_key;
+    }
+    let keys = store.packs.keys().cloned().collect();
+    let cut = PackCut::from_key_set(&keys);
+    let compare = |store: &InMemoryMemberStore, prior, redacted| {
+        prose_guard_matches(store, redacted, "acme", B3, 1, &cut, (prior, &after))
+    };
+    assert!(compare(&store, Some(&before), None).unwrap());
+    assert!(!compare(&store, Some(&changed), None).unwrap());
+    assert!(!compare(&store, None, None).unwrap());
+
+    // Missing bytes alone cannot excuse a mismatch. A surviving archived index
+    // and a strictly later redaction are both necessary.
+    let (owner, members) = store.packs.remove(&last_key).unwrap();
+    let last = chunks.last().unwrap().0.bytes().to_vec();
+    store
+        .retired
+        .insert(last_key, (owner.clone(), 2, members.into_keys().collect()));
+    assert!(compare(&store, Some(&changed), None).is_err());
+    store.redacted_at.insert((owner, last.clone()), 2);
+    assert!(compare(&store, Some(&changed), None).unwrap());
+    let live = BTreeSet::from([last]);
+    assert_eq!(
+        compare(&store, Some(&changed), Some(&live))
+            .unwrap_err()
+            .code(),
+        Some("ERR_REDACTED_CONTENT_REINTRODUCED"),
+    );
+}
 
 #[test]
 fn pass2_rejects_future_pack_leak_n26() {
@@ -1357,6 +1578,142 @@ fn pass2_rejects_future_pack_leak_n26() {
         err.to_string().contains("missing .widx closure"),
         "expected N26 cut isolation failure, got: {err}"
     );
+}
+
+#[test]
+fn revision_freshness_and_parent_limit_are_enforced_before_commit() {
+    let mut h = Harness::new();
+    let files = BTreeMap::from([("readme".to_owned(), b"hello".to_vec())]);
+    let mut parents = Vec::new();
+    for i in 0..65 {
+        let change = format!("parent{i}");
+        let (rev, tree, intent, packs) = h.build_revision(
+            &change,
+            None,
+            &[],
+            &files,
+            &[],
+            1,
+            "usr_bob",
+            "usr_bob",
+            "thr_parent",
+            h.clock_ms + 10,
+            &[],
+        );
+        let head = std::slice::from_ref(&rev);
+        let entry = h.publish_bob(&change, &rev, &tree, &intent, &[], head, 1, &packs);
+        h.commit_frame(vec![entry]).unwrap();
+        if i == 0 {
+            // Same header and head, fresh physical pack and idempotency key.
+            let seq = h.alloc_ulid();
+            let fresh = h.store.add_pack(
+                &SegmentId::parse("acme").unwrap(),
+                PackKind::DataPack,
+                seq,
+                &[(digest_bytes(B3, b"hello"), MemberKind::WholeBlob, b"hello")],
+            );
+            let dup = h.publish_bob(&change, &rev, &tree, &intent, head, head, 0, &[fresh]);
+            let before = h.state.clone();
+            let raw = h.build_frame(
+                h.state.journal_len(),
+                h.clock_ms + 10,
+                std::slice::from_ref(&dup),
+            );
+            let err = h
+                .state
+                .apply_on_disk_frame(&raw, &MockPqcVerifier)
+                .unwrap_err();
+            assert!(err.to_string().contains("already published"), "{err}");
+            assert_eq!(h.state, before);
+            h.assert_rejected_views("acme", &[dup], "already published");
+        }
+        parents.push(rev);
+    }
+    for n in [65, 64] {
+        let (rev, tree, intent, packs) = h.build_revision(
+            "child",
+            None,
+            &parents[..n],
+            &files,
+            &[],
+            1,
+            "usr_bob",
+            "usr_bob",
+            "thr_child",
+            h.clock_ms + 10,
+            &[],
+        );
+        let entry = h.publish_bob(
+            "child",
+            &rev,
+            &tree,
+            &intent,
+            &[],
+            std::slice::from_ref(&rev),
+            1,
+            &packs,
+        );
+        if n == 65 {
+            h.assert_rejected_views("acme", &[entry], "parent_revisions exceeds 64");
+        } else {
+            h.commit_frame(vec![entry]).unwrap();
+            assert_eq!(
+                h.state.revisions[&("acme".to_owned(), rev)]
+                    .parent_revisions
+                    .len(),
+                n
+            );
+        }
+    }
+}
+
+#[test]
+fn publications_cannot_depend_on_a_sibling_revision_in_either_slot_order() {
+    let mut h = Harness::new();
+    let mut build = |change: &str, parents: &[Digest]| {
+        let files = BTreeMap::from([(format!("{change}.txt"), change.as_bytes().to_vec())]);
+        let (rev, tree, intent, packs) = h.build_revision(
+            change,
+            None,
+            parents,
+            &files,
+            &[],
+            1,
+            "usr_bob",
+            "usr_bob",
+            "thr_order",
+            h.clock_ms + 10,
+            &[],
+        );
+        let entry = h.publish_bob(
+            change,
+            &rev,
+            &tree,
+            &intent,
+            &[],
+            std::slice::from_ref(&rev),
+            1,
+            &packs,
+        );
+        (rev, entry)
+    };
+    let (parent, first) = build("parent", &[]);
+    let (_, second) = build("child", &[parent]);
+    let before = h.state.clone();
+    for frame in [
+        vec![first.clone(), second.clone()],
+        vec![second.clone(), first.clone()],
+    ] {
+        let err = h.commit_frame(frame).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("parent_revisions references unknown Revision"),
+            "{err}"
+        );
+        assert_eq!(h.state, before);
+    }
+    h.commit_frame(vec![first]).unwrap();
+    h.commit_frame(vec![second]).unwrap();
 }
 
 // ============================================================================
@@ -1621,40 +1978,14 @@ fn approval_self_approval_withdrawal_policy_flags_and_primary_branch() {
 // 5. N27: Settlement/Dispatch correspondence + N58 RetractRecord + N15 RedactContent
 // ============================================================================
 
-#[test]
-fn settlement_dispatch_n27_retract_n58_and_redaction_n15() {
-    let mut h = Harness::new();
+fn cancelled_check(
+    h: &mut Harness,
+    tree1: &Digest,
+    strict: bool,
+    sman_cbor: &[u8],
+    pages: &[Vec<u8>],
+) -> CborValue {
     let acme = SegmentId::parse("acme").unwrap();
-    let bp_dig = wvn_kernel::policy::bootstrap_policy_digest(B3);
-
-    // Publish rev1 (file a.txt = "v1") and land on main.
-    let f1 = BTreeMap::from([("a.txt".to_owned(), b"v1\n".to_vec())]);
-    let (rev1, tree1, intent1, packs1) = h.build_revision(
-        "chg_r1",
-        None,
-        &[],
-        &f1,
-        &[],
-        1,
-        "usr_bob",
-        "usr_bob",
-        "thr_r1",
-        h.clock_ms + 10,
-        &[],
-    );
-    let e_p1 = h.publish_bob(
-        "chg_r1",
-        &rev1,
-        &tree1,
-        &intent1,
-        &[],
-        std::slice::from_ref(&rev1),
-        1,
-        &packs1,
-    );
-    h.commit_frame(vec![e_p1]).unwrap();
-
-    // N27: Attempt to settle a NON-STRICT (`strict_inputs = false`) check WITHOUT a prior-frame DispatchStatefulJob!
     let cspec_cbor = cbor_encode(&CborValue::Array(vec![
         CborValue::Uint(1),
         CborValue::Text("ci:unit".into()),
@@ -1662,33 +1993,25 @@ fn settlement_dispatch_n27_retract_n58_and_redaction_n15() {
             CborValue::Text("cargo".into()),
             CborValue::Text("test".into()),
         ]),
-        CborValue::Bool(false), // strict_inputs = false => requires_dispatch = true!
+        CborValue::Bool(strict),
         CborValue::Bool(false),
         CborValue::Bool(true),
         CborValue::Bool(true),
         CborValue::Map(vec![]),
-        CborValue::Array(vec![]),
+        CborValue::Array(vec![CborValue::Text("**/*.txt".into())]),
         CborValue::Null,
         CborValue::Uint(0),
     ]))
     .unwrap();
     let cspec_id = domain_digest(B3, domains::CHECK_SPEC, &cspec_cbor);
-    let sman_cbor = cbor_encode(&CborValue::Array(vec![
-        CborValue::Uint(1),
-        CborValue::Bool(true),
-        CborValue::Array(vec![tree1.to_cbor()]),
-        CborValue::Uint(1),
-        CborValue::Uint(1),
-    ]))
-    .unwrap();
-    let sman_id = domain_digest(B3, domains::SCOPE, &sman_cbor);
+    let sman_id = domain_digest(B3, domains::SCOPE, sman_cbor);
     let lease_inputs = vec![
         tree1.to_cbor(),
         CborValue::Null,
         CborValue::Array(vec![CborValue::Uint(1), CborValue::Bytes(vec![0u8; 32])]),
         sman_id.to_cbor(),
         cspec_id.to_cbor(),
-        CborValue::Bool(false),
+        CborValue::Bool(strict),
         CborValue::Uint(0),
         CborValue::Null,
         CborValue::Null,
@@ -1738,17 +2061,26 @@ fn settlement_dispatch_n27_retract_n58_and_redaction_n15() {
     .unwrap();
     let sid = domain_digest(B3, domains::SETTLEMENT, &s_pay_cbor);
     let sp_seq = h.alloc_ulid();
-    let sp_meta = h.store.add_pack(
-        &acme,
-        PackKind::TreePack,
-        sp_seq,
-        &[
-            (cspec_id, MemberKind::CheckSpec, &cspec_cbor),
-            (sman_id, MemberKind::ScopeManifest, &sman_cbor),
-            (sid.clone(), MemberKind::SignedJobSettlement, &s_outer),
-        ],
-    );
-    let e_n27 = CborValue::Array(vec![
+    let mut members = vec![
+        (cspec_id, MemberKind::CheckSpec, cspec_cbor.as_slice()),
+        (sman_id, MemberKind::ScopeManifest, sman_cbor),
+        (
+            sid.clone(),
+            MemberKind::SignedJobSettlement,
+            s_outer.as_slice(),
+        ),
+    ];
+    for page in pages {
+        members.push((
+            domain_digest(B3, domains::SCOPE_PAGE, page),
+            MemberKind::ScopeManifestPage,
+            page.as_slice(),
+        ));
+    }
+    let sp_meta = h
+        .store
+        .add_pack(&acme, PackKind::TreePack, sp_seq, &members);
+    CborValue::Array(vec![
         CborValue::Text("acme".into()),
         CborValue::Uint(14),
         CborValue::Array(vec![
@@ -1759,7 +2091,127 @@ fn settlement_dispatch_n27_retract_n58_and_redaction_n15() {
             CborValue::Null,
             CborValue::Array(vec![sp_meta.to_cbor()]),
         ]),
+    ])
+}
+
+#[test]
+fn narrow_settlement_validates_pages_before_any_receipt_is_consumed() {
+    use CborValue::{Array, Bool, Map, Null, Text, Uint};
+    let mut h = Harness::new();
+    let files = BTreeMap::from([("a.txt".to_owned(), b"abc".to_vec())]);
+    let (rev, tree, intent, packs) = h.build_revision(
+        "scope",
+        None,
+        &[],
+        &files,
+        &[],
+        1,
+        "usr_bob",
+        "usr_bob",
+        "thr_scope",
+        h.clock_ms + 10,
+        &[],
+    );
+    let publish = h.publish_bob(
+        "scope",
+        &rev,
+        &tree,
+        &intent,
+        &[],
+        std::slice::from_ref(&rev),
+        1,
+        &packs,
+    );
+    h.commit_frame(vec![publish]).unwrap();
+    let before = h.state.clone();
+    let entry = Array(vec![
+        Uint(0),
+        Array(vec![
+            digest_bytes(B3, b"abc").to_cbor(),
+            Bool(false),
+            Uint(3),
+        ]),
     ]);
+    let entries = Map(vec![(Text("a.txt".into()), entry)]);
+    let dirs = Array(vec![Array(vec![Null, Array(vec![Text("a.txt".into())])])]);
+    let page = |i, e, d| cbor_encode(&Array(vec![Uint(1), Uint(i), e, d])).unwrap();
+    let canonical = page(0, entries.clone(), dirs.clone());
+    let settlement = |h: &mut Harness, pages: &[Vec<u8>], n| {
+        let digests = pages
+            .iter()
+            .map(|p| domain_digest(B3, domains::SCOPE_PAGE, p).to_cbor())
+            .collect();
+        let manifest = cbor_encode(&Array(vec![
+            Uint(1),
+            Bool(false),
+            Array(digests),
+            Uint(n),
+            Uint(1),
+        ]))
+        .unwrap();
+        cancelled_check(h, &tree, true, &manifest, pages)
+    };
+    for (pages, count) in [
+        (vec![canonical.clone()], 2),
+        (vec![page(0, entries.clone(), Array(vec![]))], 1),
+        (vec![page(0, Map(vec![]), dirs.clone())], 1),
+        (
+            vec![page(0, entries, Array(vec![])), page(1, Map(vec![]), dirs)],
+            1,
+        ),
+    ] {
+        let invalid = settlement(&mut h, &pages, count);
+        let err = h.commit_frame(vec![invalid]).unwrap_err();
+        assert!(err.to_string().contains("ScopeManifest"), "{err}");
+        assert_eq!(h.state, before);
+    }
+    let valid = settlement(&mut h, &[canonical], 1);
+    h.commit_frame(vec![valid]).unwrap();
+}
+
+#[test]
+fn settlement_dispatch_n27_retract_n58_and_redaction_n15() {
+    let mut h = Harness::new();
+    let acme = SegmentId::parse("acme").unwrap();
+    let bp_dig = wvn_kernel::policy::bootstrap_policy_digest(B3);
+
+    // Publish rev1 (file a.txt = "v1") and land on main.
+    let f1 = BTreeMap::from([("a.txt".to_owned(), b"v1\n".to_vec())]);
+    let (rev1, tree1, intent1, packs1) = h.build_revision(
+        "chg_r1",
+        None,
+        &[],
+        &f1,
+        &[],
+        1,
+        "usr_bob",
+        "usr_bob",
+        "thr_r1",
+        h.clock_ms + 10,
+        &[],
+    );
+    let e_p1 = h.publish_bob(
+        "chg_r1",
+        &rev1,
+        &tree1,
+        &intent1,
+        &[],
+        std::slice::from_ref(&rev1),
+        1,
+        &packs1,
+    );
+    h.commit_frame(vec![e_p1]).unwrap();
+
+    // N27: Attempt to settle a NON-STRICT (`strict_inputs = false`) check WITHOUT a prior-frame DispatchStatefulJob!
+    let sman_cbor = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Bool(true),
+        CborValue::Array(vec![tree1.to_cbor()]),
+        CborValue::Uint(1),
+        CborValue::Uint(1),
+    ]))
+    .unwrap();
+    let e_n27 = cancelled_check(&mut h, &tree1, false, &sman_cbor, &[]);
     let err_n27 = h.commit_frame(vec![e_n27]).unwrap_err();
     assert!(
         err_n27.to_string().contains("DispatchStatefulJob"),
@@ -2183,6 +2635,124 @@ fn settlement_dispatch_n27_retract_n58_and_redaction_n15() {
 // ============================================================================
 // 6. N32: Intra-frame PS-MUT-00 footprint non-interference
 // ============================================================================
+
+#[test]
+fn repository_creation_conflicts_with_sequences_and_module_events_in_either_order() {
+    use CborValue::{Array, Bytes, Null, Text, Uint};
+    let mut h = Harness::new();
+    let repo = "beta";
+    let seed = [41; 32];
+    h.seeds.insert(repo.into(), seed);
+    let scope = Text(repo.into());
+    let create = Array(vec![
+        scope.clone(),
+        Uint(2),
+        Array(vec![h.alice_admin_cmd(
+            2,
+            Array(vec![scope.clone(), Uint(1), Bytes(seed.to_vec())]),
+        )]),
+    ]);
+    let actor = "usr_alice";
+    let mut seq = vec![
+        Text("build".into()),
+        Uint(1),
+        Text(actor.into()),
+        Text(actor.into()),
+        Text("first-number".into()),
+        Null,
+        Null,
+    ];
+    let hash =
+        compute_logged_request_hash(B3, Some(repo), 19, &[Uint(0), Array(seq.clone())]).unwrap();
+    seq[5] = hash.to_cbor();
+    seq[6] = h.sign_direct_cauth(&h.alice, repo, 19, actor, actor, "first-number", &hash);
+    let issue = Array(vec![
+        scope.clone(),
+        Uint(19),
+        Array(vec![Uint(0), Array(seq)]),
+    ]);
+    let module = Array(vec![
+        scope,
+        Uint(21),
+        Array(vec![
+            Text("sys.packs".into()),
+            Uint(1),
+            Text("setup".into()),
+            Bytes(vec![]),
+            Array(vec![]),
+            Array(vec![]),
+            Text("initialize".into()),
+            Null,
+        ]),
+    ]);
+    for dependent in [&issue, &module] {
+        h.assert_rejected_views(repo, &[create.clone(), dependent.clone()], "RepoRoster");
+        h.assert_rejected_views(repo, &[dependent.clone(), create.clone()], "RepoRoster");
+    }
+    h.commit_frame(vec![create]).unwrap();
+    h.commit_frame(vec![issue, module]).unwrap();
+    assert_eq!(h.state.sequences[&(repo.to_owned(), "build".to_owned())], 1);
+}
+
+#[test]
+fn reserved_pack_namespace_never_uses_delegated_module_auth() {
+    use CborValue::{Array, Bytes, Null, Text, Uint};
+    let mut h = Harness::new();
+    let holder = MockKeypair::from_label(b"module-holder");
+    let auth = h.sign_delegated_cauth(
+        &holder,
+        42,
+        "acme",
+        21,
+        "agt_bot",
+        "usr_bob",
+        "thr_bot",
+        CapabilityVerb::ModuleMutate.mask(),
+        "module-request",
+        &digest_bytes(B3, b"module"),
+        h.clock_ms,
+        h.clock_ms + 50_000,
+    );
+    let token = auth.as_array().unwrap()[1].as_array().unwrap();
+    let event = |name: &str, version: u64, payload: Vec<u8>, delegated: bool| {
+        let scope = Text("acme".into());
+        let mut body = vec![
+            Text(name.into()),
+            Uint(version),
+            Text("events/one".into()),
+            Bytes(payload),
+            Array(vec![]),
+            Array(vec![]),
+            Text("module-request".into()),
+        ];
+        let signature = if delegated {
+            let mut msg = vec![Uint(1), scope.clone()];
+            msg.extend_from_slice(&body);
+            let sig = holder.sign(domains::MOD_AUTH, &cbor_encode(&Array(msg)).unwrap());
+            Array(vec![token[0].clone(), token[1].clone(), sig.to_cbor()])
+        } else {
+            Null
+        };
+        body.push(signature);
+        Array(vec![scope, Uint(21), Array(body)])
+    };
+    for invalid in [
+        event("sys.packs", 1, vec![], true),
+        event("sys.packs", 2, vec![], false),
+        event("sys.packs", 1, vec![0x80], false),
+    ] {
+        h.assert_rejected_views("acme", &[invalid], "sys.packs requires");
+    }
+    h.assert_rejected_views(
+        "acme",
+        &[event("tasks", 1, vec![0x80], false)],
+        "requires authenticated",
+    );
+    h.commit_frame(vec![event("tasks", 1, vec![0x80], true)])
+        .unwrap();
+    h.commit_frame(vec![event("sys.packs", 1, vec![], false)])
+        .unwrap();
+}
 
 #[test]
 fn footprint_non_interference_rejects_conflicting_co_framed_entries_n32() {
@@ -2683,6 +3253,231 @@ fn filtered_bundle_prescans_seeds_when_target_repo_created_after_withheld_frames
 // 8. P1 #2: ConsolidatePacks closure & registration-time redaction rejection
 // ============================================================================
 
+fn pack_event(
+    h: &mut Harness,
+    key: &str,
+    added: Vec<CborValue>,
+    retired: Vec<CborValue>,
+) -> CborValue {
+    use CborValue::{Array, Bytes, Null, Text, Uint};
+    Array(vec![
+        Text("acme".into()),
+        Uint(21),
+        Array(vec![
+            Text("sys.packs".into()),
+            Uint(1),
+            Text(key.into()),
+            Bytes(vec![]),
+            Array(added),
+            Array(retired),
+            Text(h.next_id("cons")),
+            Null,
+        ]),
+    ])
+}
+
+#[test]
+fn retirement_at_the_read_ordinal_cannot_supply_a_publication() {
+    let mut h = Harness::new();
+    let payload = b"original";
+    let files = BTreeMap::from([("readme".to_owned(), payload.to_vec())]);
+    let (rev, tree, intent, packs) = h.build_revision(
+        "read",
+        None,
+        &[],
+        &files,
+        &[],
+        1,
+        "usr_bob",
+        "usr_bob",
+        "thr_read",
+        h.clock_ms + 10,
+        &[],
+    );
+    let old = &packs[0];
+    let add = pack_event(&mut h, "original", vec![old.to_cbor()], vec![]);
+    h.commit_frame(vec![add]).unwrap();
+    let read = h.publish_bob(
+        "read",
+        &rev,
+        &tree,
+        &intent,
+        &[],
+        std::slice::from_ref(&rev),
+        1,
+        &packs[1..],
+    );
+    let ordinal = h.state.journal_len();
+    let (repo, original) = h.store.packs.remove(&old.physical_key).unwrap();
+    let members: Vec<_> = original
+        .iter()
+        .map(|((id, kind), bytes)| {
+            (
+                Digest::new(B3, id.clone()).unwrap(),
+                *kind,
+                bytes.as_slice(),
+            )
+        })
+        .collect();
+    h.store.retired.insert(
+        old.physical_key.clone(),
+        (repo, ordinal, original.keys().cloned().collect()),
+    );
+    let seq = h.alloc_ulid();
+    let (copy, copy_bytes, index) =
+        h.store
+            .add_pack_with_raw(&old.repo_id, PackKind::DataPack, seq, &members);
+    assert_eq!(copy.widx_digest, old.widx_digest);
+    let seq = h.alloc_ulid();
+    let (archive, archive_bytes, _) = h.store.add_pack_with_raw(
+        &old.repo_id,
+        PackKind::TreePack,
+        seq,
+        &[(old.widx_digest.clone(), MemberKind::RetiredWidx, &index)],
+    );
+    let retired = wvn_cas::RetiredPackRef {
+        repo_id: old.repo_id.clone(),
+        physical_key: old.physical_key.clone(),
+        pack_kind: old.pack_kind,
+        hash_alg: old.hash_alg,
+        widx_digest: old.widx_digest.clone(),
+    };
+    let rewrite = pack_event(
+        &mut h,
+        "rewrite",
+        vec![copy.to_cbor(), archive.to_cbor()],
+        vec![retired.to_cbor()],
+    );
+    h.assert_rejected_views(
+        "acme",
+        &[read.clone(), rewrite.clone()],
+        "missing .widx closure",
+    );
+    h.assert_rejected_views(
+        "acme",
+        &[rewrite.clone(), read.clone()],
+        "missing .widx closure",
+    );
+
+    // The identical publication is valid if the rewrite happens one frame later.
+    h.store.retired.get_mut(&old.physical_key).unwrap().1 = ordinal + 1;
+    h.commit_frame(vec![read]).unwrap();
+    h.commit_frame(vec![rewrite]).unwrap();
+
+    // Independently check the production disk index, including byte resolution
+    // from a surviving copy which is itself outside the original cut.
+    let dir = std::env::temp_dir().join(format!("wvn-retirement-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("copy"), copy_bytes).unwrap();
+    std::fs::write(dir.join("archive"), archive_bytes).unwrap();
+    let paths = BTreeMap::from([
+        (copy.physical_key.clone(), dir.join("copy")),
+        (archive.physical_key.clone(), dir.join("archive")),
+    ]);
+    let replacement = [copy.physical_key.clone()];
+    let store = wvn_verify::HistoricalPackStore::build_and_verify(
+        &[copy, archive],
+        &paths,
+        &[retired],
+        &h.state.retired_at_ordinal,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let keys = BTreeSet::from([old.physical_key.clone()]);
+    let original_cut = PackCut::from_key_set(&keys);
+    let current = PackCut::from_active_map(h.state.active_packs.get("acme"));
+    let id = digest_bytes(B3, payload);
+    for (at, cut, allowed) in [
+        (ordinal, original_cut, true),
+        (ordinal + 1, original_cut, false),
+        (ordinal + 2, original_cut, false),
+        // The retiring entry can see its own replacement. Later readers
+        // can use the replacement directly from the live catalog.
+        (ordinal + 1, original_cut.with_extra(&replacement), true),
+        (ordinal + 2, current, true),
+    ] {
+        let kind = MemberKind::WholeBlob;
+        assert_eq!(
+            store.member_in_cut("acme", id.bytes(), kind, at, &cut),
+            allowed
+        );
+        let bytes = store.resolve_member("acme", id.bytes(), kind, at, &cut, false, false);
+        if allowed {
+            assert_eq!(bytes.unwrap().as_deref(), Some(payload.as_slice()));
+        } else {
+            assert!(
+                bytes
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing .widx closure")
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn concurrent_rewrites_cannot_retire_each_others_only_surviving_copy() {
+    let mut h = Harness::new();
+    let repo = SegmentId::parse("acme").unwrap();
+    let payload = b"shared";
+    let members = [(
+        digest_bytes(B3, payload),
+        MemberKind::WholeBlob,
+        payload.as_slice(),
+    )];
+    let mut originals = Vec::new();
+    let mut rewrites = Vec::new();
+    for key in ["first", "second"] {
+        let old_seq = h.alloc_ulid();
+        let (old, _, widx) =
+            h.store
+                .add_pack_with_raw(&repo, PackKind::DataPack, old_seq, &members);
+        originals.push(old.to_cbor());
+        let seq = h.alloc_ulid();
+        let archive = h.store.add_pack(
+            &repo,
+            PackKind::TreePack,
+            seq,
+            &[(old.widx_digest.clone(), MemberKind::RetiredWidx, &widx)],
+        );
+        let retired = wvn_cas::RetiredPackRef {
+            repo_id: repo.clone(),
+            physical_key: old.physical_key,
+            pack_kind: old.pack_kind,
+            hash_alg: old.hash_alg,
+            widx_digest: old.widx_digest,
+        };
+        rewrites.push(pack_event(
+            &mut h,
+            key,
+            vec![archive.to_cbor()],
+            vec![retired.to_cbor()],
+        ));
+    }
+    let register = pack_event(&mut h, "initial", originals, vec![]);
+    h.commit_frame(vec![register]).unwrap();
+    let before = h.state.clone();
+    for _ in 0..2 {
+        let err = h.commit_frame(rewrites.clone()).unwrap_err();
+        assert!(
+            err.to_string().contains("dropped live non-redacted member"),
+            "{err}"
+        );
+        assert_eq!(h.state, before);
+        rewrites.reverse();
+    }
+    // A replacement in an earlier frame is visible to both rewrites.
+    let seq = h.alloc_ulid();
+    let replacement = h.store.add_pack(&repo, PackKind::DataPack, seq, &members);
+    let add = pack_event(&mut h, "replace", vec![replacement.to_cbor()], vec![]);
+    h.commit_frame(vec![add]).unwrap();
+    h.commit_frame(rewrites).unwrap();
+    assert_eq!(h.state.storage_epoch.get(), 3);
+}
+
 #[test]
 fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintroduction() {
     let mut h = Harness::new();
@@ -2703,28 +3498,17 @@ fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintrod
             (d2.clone(), MemberKind::WholeBlob, b2),
         ],
     );
-    let make_consolidate =
-        |h: &mut Harness, added: Vec<CborValue>, retired: Vec<CborValue>| -> CborValue {
-            let idem = h.next_id("cons");
-            CborValue::Array(vec![
-                CborValue::Text("acme".into()),
-                CborValue::Uint(21),
-                CborValue::Array(vec![
-                    CborValue::Text("sys.packs".into()),
-                    CborValue::Uint(1),
-                    CborValue::Text("consolidate".into()),
-                    CborValue::Bytes(vec![]),
-                    CborValue::Array(added),
-                    CborValue::Array(retired),
-                    CborValue::Text(idem),
-                    CborValue::Null,
-                ]),
-            ])
-        };
-
     // Initial pack registration via sys.packs.
-    let e_init = make_consolidate(&mut h, vec![p_old.to_cbor()], vec![]);
+    let e_init = pack_event(&mut h, "consolidate", vec![p_old.to_cbor()], vec![]);
+    let first_ordinal = h.state.journal_len();
     h.commit_frame(vec![e_init]).unwrap();
+    let event_key = (
+        Some("acme".to_owned()),
+        "sys.packs".to_owned(),
+        "consolidate".to_owned(),
+    );
+    assert_eq!(h.state.module_events[&event_key][0].ordinal, first_ordinal);
+    assert_eq!(h.state.storage_epoch.get(), 1);
 
     let ret_old_ref = CborValue::Array(vec![
         CborValue::Text("acme".into()),
@@ -2753,11 +3537,35 @@ fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintrod
         drop_seq,
         &[(d1.clone(), MemberKind::WholeBlob, b1)],
     );
-    let e_drop = make_consolidate(
+    let e_drop = pack_event(
         &mut h,
+        "consolidate",
         vec![p_drop.to_cbor(), widx_tree_pm.to_cbor()],
         vec![ret_old_ref.clone()],
     );
+    // A sibling supplies exactly the missing member under a distinct module
+    // key. Neither slot order makes it part of the consolidation's cut.
+    let seq = h.alloc_ulid();
+    let sibling_pm = h.store.add_pack(
+        &acme,
+        PackKind::DataPack,
+        seq,
+        &[(d2.clone(), MemberKind::WholeBlob, b2)],
+    );
+    let sibling = pack_event(&mut h, "other", vec![sibling_pm.to_cbor()], vec![]);
+    let before = h.state.clone();
+    for frame in [
+        vec![sibling.clone(), e_drop.clone()],
+        vec![e_drop.clone(), sibling.clone()],
+    ] {
+        let err = h.commit_frame(frame).unwrap_err();
+        assert!(
+            err.to_string().contains("dropped live non-redacted member"),
+            "{err}"
+        );
+        assert_eq!(h.state, before);
+    }
+
     let err_drop = h.commit_frame(vec![e_drop]).unwrap_err();
     assert!(
         err_drop.to_string().contains("ConsolidatePacks")
@@ -2776,7 +3584,12 @@ fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintrod
             (d2.clone(), MemberKind::WholeBlob, b2),
         ],
     );
-    let e_nowidx = make_consolidate(&mut h, vec![p_nowidx.to_cbor()], vec![ret_old_ref.clone()]);
+    let e_nowidx = pack_event(
+        &mut h,
+        "consolidate",
+        vec![p_nowidx.to_cbor()],
+        vec![ret_old_ref.clone()],
+    );
     let err_nowidx = h.commit_frame(vec![e_nowidx]).unwrap_err();
     assert!(
         err_nowidx.to_string().contains("RetiredWidx"),
@@ -2805,12 +3618,15 @@ fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintrod
             &p_old_widx,
         )],
     );
-    let e_ok = make_consolidate(
+    let e_ok = pack_event(
         &mut h,
+        "consolidate",
         vec![p_cons.to_cbor(), widx_tree2_pm.to_cbor()],
         vec![ret_old_ref],
     );
     h.commit_frame(vec![e_ok]).unwrap();
+    assert_eq!(h.state.module_events[&event_key].len(), 2);
+    assert_eq!(h.state.storage_epoch.get(), 2);
 
     // Positive 8d: Valid RedactContent erasing b1 (retiring p_cons, keeping b2 + RetiredWidx).
     let ret_cons_ref = CborValue::Array(vec![
@@ -2868,7 +3684,7 @@ fn consolidate_packs_enforces_closure_and_registration_rejects_redacted_reintrod
         reintro_seq,
         &[(d1.clone(), MemberKind::WholeBlob, b1)],
     );
-    let e_reintro = make_consolidate(&mut h, vec![p_reintro.to_cbor()], vec![]);
+    let e_reintro = pack_event(&mut h, "consolidate", vec![p_reintro.to_cbor()], vec![]);
     let err_reintro = h.commit_frame(vec![e_reintro]).unwrap_err();
     assert!(
         err_reintro

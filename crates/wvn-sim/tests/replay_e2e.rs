@@ -562,6 +562,18 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
         Some(&1)
     );
 
+    let seq_key = (
+        Some("payroll".into()),
+        "usr_alice".into(),
+        "idem_seq_1".into(),
+    );
+    let allocated = &replay.idem_table[&seq_key];
+    assert_eq!(allocated.req_hash, rh_seq);
+    assert_eq!(allocated.issued_sequence, Some(1));
+    assert_eq!(allocated.position.ordinal, 3);
+    assert_eq!(allocated.position.slot, 1);
+    assert_eq!(replay.storage_epoch.get(), 1);
+
     // Atomicity check: an invalid frame (bad ordinal / tampered bytes) leaves state unchanged.
     let snap = replay.clone();
     assert!(
@@ -685,6 +697,15 @@ fn atomic_two_pass_replay_and_streaming_filtered_bundles_round_trip() {
         assert_eq!(report.verified_packs, expected_packs.len());
         assert_eq!(report.state.cur_epoch, 2);
 
+        // The payroll projection withholds slot 0. Its sequence still
+        // belongs to slot 1 of the original journal.
+        if filter_repo != Some("acme") {
+            assert_eq!(
+                report.state.idem_table.get(&seq_key),
+                snap.idem_table.get(&seq_key)
+            );
+        }
+
         // Wrong genesis anchor must fail closed.
         let bad_anchor = Digest::new(B3, vec![0xFF; 32]).unwrap();
         assert!(matches!(
@@ -763,6 +784,36 @@ fn rust_replays_reference_16_frame_store_and_4_bundles() {
     assert_eq!(store_report.verified_unreferenced_packs, 0);
     assert_eq!(store_report.verified_retired_widx, 1);
     assert_eq!(store_state.cur_epoch, 2);
+    // The reference history changes the pack catalog in frames 4, 6, 10,
+    // 12 and 14. Frames 4 and 6 each contain multiple pack-bearing slots.
+    assert_eq!(store_state.storage_epoch.get(), 5);
+    if let Some(binary) = std::env::var_os("WVN_SPEC_ORACLE") {
+        use CborValue::{Array, Bool, Bytes, Uint};
+        use wvn_sim::{OracleClient, OracleReply};
+        let mut oracle = OracleClient::spawn(Path::new(&binary)).unwrap();
+        let mut prefix = JournalReplayState::new(Some(genesis_anchor.clone()));
+        let mut changes = Vec::new();
+        let mut frames = Vec::new();
+        for ordinal in 0..store_report.journal_len {
+            let raw =
+                std::fs::read(export_dir.join(format!("store/journal/{ordinal}.cbor"))).unwrap();
+            let prior = prefix.storage_epoch;
+            prefix.apply_on_disk_frame(&raw, &verifier).unwrap();
+            changes.push(Bool(prefix.storage_epoch != prior));
+            frames.push(Bytes(raw));
+        }
+        assert_eq!(prefix.storage_epoch, store_state.storage_epoch);
+        let epoch = Uint(prefix.storage_epoch.get());
+        // CatalogEpoch on the same signed frame bytes, with a reader pinned
+        // at the final epoch. Compare every transition as well as the tip.
+        let reply = oracle
+            .call(285, &[Uint(0), Array(frames), Array(vec![epoch.clone()])])
+            .unwrap();
+        assert_eq!(
+            reply,
+            OracleReply::Decision(Array(vec![epoch, Array(changes), Bool(true)]))
+        );
+    }
     assert_eq!(store_state.repos.len(), 3);
     assert_eq!(store_state.active_pack_metas(None).len(), 10);
     assert_eq!(store_state.retired_pack_refs(None).len(), 1);
@@ -806,6 +857,12 @@ fn rust_replays_reference_16_frame_store_and_4_bundles() {
             "{fname}"
         );
         assert_eq!(report.state.cur_epoch, 2, "{fname}");
+        if fname == "full.wvnbndl" {
+            assert_eq!(
+                &report.state, store_state,
+                "full store and bundle folds differ"
+            );
+        }
     }
 
     let _ = std::fs::remove_dir_all(&export_dir);

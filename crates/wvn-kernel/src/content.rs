@@ -3,24 +3,28 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use wvn_cas::{CatalogedPackMeta, FastCdcSplitter, MemberKind};
-use wvn_core::bounds::{BoundedSqlInt, FASTCDC_MAX};
+use wvn_cas::{CatalogedPackMeta, ChunkManifest, FastCdcSplitter, MemberKind};
+use wvn_core::bounds::{BoundedSqlInt, MAX_CBOR_CONTAINER_LEN};
 use wvn_core::cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
 use wvn_core::crypto::{Digest, DigestHasher, HashAlg, domain_digest, domains};
 use wvn_core::error::{CoreError, Result};
 use wvn_core::ids::{validate_scoped_id, validate_segment_id, validate_slash_id};
 use wvn_core::unicode17::{is_nfc_u17, simple_casefold_u17, validate_repo_path};
 
+mod prose;
+pub use prose::prose_guard_matches;
+
 use crate::auth::path_rule_prefix;
+pub use crate::flat_files::FlatFiles;
 
 /// Maximum `FileChangeSet` total encoded `(RepoPath, FileChange)` CBOR bytes (`256 MiB`).
 pub const MAX_FILE_CHANGE_TOTAL_CBOR_BYTES: usize = 268_435_456;
+const MAX_FILE_CHANGE_PAGES: usize = 64;
 /// Maximum `ScopeManifestPage` / `FileChangePage` CBOR bytes (`24 MiB`).
 pub const MAX_SCOPE_PAGE_CBOR_BYTES: usize = 25_165_824;
 /// Maximum unchunked `WholeBlob` size (`256 KiB`).
 pub const WHOLE_BLOB_MAX_BYTES: u64 = 262_144;
-/// Maximum chunks in a `ChunkManifest`.
-pub const MAX_MANIFEST_CHUNKS: usize = 16_384;
+pub use wvn_core::bounds::MAX_MANIFEST_CHUNKS;
 /// Maximum expanded files, directories, and inline bytes in a `Tree` DAG (`PS-WIRE-TREE-01`).
 pub const MAX_TREE_EXPANDED_PATHS: u64 = 1_048_576;
 pub const MAX_TREE_EXPANDED_DIRS: u64 = 1_048_576;
@@ -198,11 +202,11 @@ pub enum FlatEntry {
 /// Complete recursively verified Merkle `Tree` closure (`PS-WIRE-TREE-01`).
 ///
 /// Retains ONLY structural `FlatEntry` metadata — never full file payloads (`PS-CORE-05`).
-/// Callers needing bytes for specific paths (`.wvn/policy.*`, 3-way differing paths, `ProseGuard`)
-/// resolve them lazily on demand via [`resolve_flat_file_bytes`].
+/// Small policy and merge inputs use [`resolve_flat_file_bytes`]. ProseGuard
+/// compares ranges through a chunk reader without joining the payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedTreeClosure {
-    pub flat_files: BTreeMap<String, FlatEntry>,
+    pub flat_files: FlatFiles,
     pub total_dirs: u64,
     pub has_conflicts: bool,
 }
@@ -308,9 +312,53 @@ pub fn resolve_flat_file_bytes(
     Ok(bytes)
 }
 
+/// Payload retention during blob verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobRead {
+    Discard,
+    Collect,
+    /// Validate the complete SaltedBytesBlob envelope using a bounded prefix.
+    SaltedTrace,
+}
+
+impl From<bool> for BlobRead {
+    fn from(collect: bool) -> Self {
+        if collect {
+            Self::Collect
+        } else {
+            Self::Discard
+        }
+    }
+}
+
+// [1, bstr(32), bstr(n)]: array, version, salt header, salt, payload header.
+const TRACE_PREFIX: usize = 4 + 32 + 9;
+
+fn validate_trace_prefix(bytes: &[u8], total: u64) -> Result<()> {
+    if !bytes.starts_with(&[0x83, 1, 0x58, 32])
+        || bytes.len() < 37
+        || wvn_core::cbor::byte_string_encoded_len(&bytes[36..])?.checked_add(36) != Some(total)
+    {
+        return Err(CoreError::InvalidPack("malformed SaltedBytesBlob".into()));
+    }
+    Ok(())
+}
+
+impl BlobRead {
+    fn finish(self, bytes: Option<Vec<u8>>, size: u64) -> Result<Option<Vec<u8>>> {
+        if self == Self::SaltedTrace {
+            if let Some(prefix) = bytes.as_deref() {
+                validate_trace_prefix(prefix, size)?;
+            }
+        }
+        Ok(if self == Self::Collect { bytes } else { None })
+    }
+}
+
 /// Verify a `WholeBlob` (`<= 256 KiB`) or `ChunkManifest` + `FastCDCChunk` (`>= 262,145 B`) closure
-/// in streaming `O(1)` memory when `collect_bytes == false`, enforcing pinned normalized FastCDC
-/// boundaries and whole-blob digest equality whenever all chunks are unredacted (`PS-WIRE-PACK-03`).
+/// retaining chunk metadata and one payload chunk at a time in discard or trace mode. Enforces
+/// pinned normalized FastCDC boundaries and whole-blob digest equality whenever all chunks
+/// are unredacted (`PS-WIRE-PACK-03`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_blob_closure(
     store: &dyn MemberStore,
@@ -325,10 +373,10 @@ pub fn verify_blob_closure(
     visible_packs: &PackCut<'_>,
     allow_future_redaction: bool,
     allow_already_redacted: bool,
-    collect_bytes: bool,
+    mode: impl Into<BlobRead>,
 ) -> Result<(PackMemberSet, Option<Vec<u8>>)> {
+    let mode = mode.into();
     let _ = BoundedSqlInt::new(size_bytes)?;
-    let mut used = PackMemberSet::new();
     if !is_chunked {
         if size_bytes > WHOLE_BLOB_MAX_BYTES || repr_id != blob_id {
             return Err(CoreError::InvalidPack(
@@ -354,15 +402,48 @@ pub fn verify_blob_closure(
                 ));
             }
         }
-        used.insert((blob_id.bytes().to_vec(), MemberKind::WholeBlob));
-        return Ok((used, if collect_bytes { raw } else { None }));
+        let used = PackMemberSet::from([(blob_id.bytes().to_vec(), MemberKind::WholeBlob)]);
+        return Ok((used, mode.finish(raw, size_bytes)?));
     }
 
-    if size_bytes <= WHOLE_BLOB_MAX_BYTES {
-        return Err(CoreError::InvalidPack(
-            "chunked blob must be >= 262,145 B".into(),
-        ));
-    }
+    let verified = verify_chunked_blob(
+        store,
+        live_redacted,
+        repo_id,
+        repo_alg,
+        repr_id,
+        Some((blob_id, size_bytes)),
+        ordinal,
+        visible_packs,
+        allow_future_redaction,
+        allow_already_redacted,
+        mode,
+    )?;
+    Ok((verified.used, verified.bytes))
+}
+
+struct VerifiedChunkedBlob {
+    manifest: ChunkManifest,
+    used: PackMemberSet,
+    complete: bool,
+    bytes: Option<Vec<u8>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_chunked_blob(
+    store: &dyn MemberStore,
+    live_redacted: Option<&BTreeSet<Vec<u8>>>,
+    repo_id: &str,
+    repo_alg: HashAlg,
+    repr_id: &Digest,
+    expected: Option<(&Digest, u64)>,
+    ordinal: u64,
+    visible_packs: &PackCut<'_>,
+    allow_future_redaction: bool,
+    allow_already_redacted: bool,
+    mode: BlobRead,
+) -> Result<VerifiedChunkedBlob> {
+    let mut used = PackMemberSet::new();
     let cm_raw = resolve_member_checked(
         store,
         live_redacted,
@@ -378,56 +459,30 @@ pub fn verify_blob_closure(
     .ok_or_else(|| CoreError::InvalidPack("missing ChunkManifest".into()))?;
     used.insert((repr_id.bytes().to_vec(), MemberKind::ChunkManifest));
 
-    let cm_val = cbor_decode(&cm_raw)?;
-    let cm = cm_val.as_array()?;
-    if cm.len() != 4 || cm[0].as_u64()? != 1 {
-        return Err(CoreError::InvalidPack("malformed ChunkManifest".into()));
-    }
-    let whole_id = Digest::from_cbor(&cm[1])?;
-    let total_sz = cm[2].as_u64()?;
-    let chunks_arr = cm[3].as_array()?;
-    if &whole_id != blob_id
-        || total_sz != size_bytes
-        || chunks_arr.is_empty()
-        || chunks_arr.len() > MAX_MANIFEST_CHUNKS
+    // The CAS decoder checks every declared width, including the minimum
+    // non-final cut even when a later erasure prevents re-splitting.
+    let manifest = ChunkManifest::from_cbor_bytes(&cm_raw)?;
+    drop(cm_raw);
+    let size_bytes = manifest.total_size_bytes;
+    if manifest.whole_blob_id.alg() != repo_alg
+        || expected.is_some_and(|(id, size)| id != &manifest.whole_blob_id || size != size_bytes)
     {
-        return Err(CoreError::protocol(
-            "ERR_BLOB_TOO_MANY_CHUNKS",
-            "ChunkManifest header, size, or chunk count mismatch",
+        return Err(CoreError::InvalidPack(
+            "ChunkManifest blob ID or size mismatch".into(),
         ));
     }
 
-    let mut tot = 0u64;
     let mut hasher: Option<DigestHasher> = Some(DigestHasher::new(repo_alg));
     let mut splitter: Option<FastCdcSplitter> = Some(FastCdcSplitter::new());
-    let mut actual_lens: Vec<usize> = Vec::with_capacity(chunks_arr.len());
-    let mut joined: Option<Vec<u8>> = if collect_bytes {
-        Some(Vec::new())
-    } else {
-        None
-    };
-    let mut declared_lens = Vec::with_capacity(chunks_arr.len());
-    for pair in chunks_arr {
-        let pa = pair.as_array()?;
-        if pa.len() != 2 {
-            return Err(CoreError::InvalidPack(
-                "malformed ChunkManifest chunk pair".into(),
-            ));
-        }
-        let cid = Digest::from_cbor(&pa[0])?;
-        let clen = pa[1].as_u64()?;
-        if clen < 1 || clen > FASTCDC_MAX as u64 {
-            return Err(CoreError::InvalidPack(
-                "ChunkManifest chunk_len out of 1..=FASTCDC_MAX".into(),
-            ));
-        }
-        declared_lens.push(clen as usize);
+    let mut actual_lens = Vec::with_capacity(manifest.chunks.len());
+    let mut joined = (mode != BlobRead::Discard).then(Vec::new);
+    for (cid, clen) in &manifest.chunks {
         let craw = resolve_member_checked(
             store,
             live_redacted,
             repo_id,
             repo_alg,
-            &cid,
+            cid,
             MemberKind::FastCdcChunk,
             ordinal,
             visible_packs,
@@ -436,7 +491,7 @@ pub fn verify_blob_closure(
         )?;
         match craw {
             Some(bytes) => {
-                if bytes.len() as u64 != clen {
+                if bytes.len() != *clen as usize {
                     return Err(CoreError::InvalidPack(
                         "FastCDCChunk length mismatch".into(),
                     ));
@@ -448,7 +503,12 @@ pub fn verify_blob_closure(
                     s.feed(&bytes, &mut actual_lens);
                 }
                 if let Some(ref mut acc) = joined {
-                    acc.extend_from_slice(&bytes);
+                    let take = if mode == BlobRead::SaltedTrace {
+                        bytes.len().min(TRACE_PREFIX - acc.len())
+                    } else {
+                        bytes.len()
+                    };
+                    acc.extend_from_slice(&bytes[..take]);
                 }
             }
             None => {
@@ -457,31 +517,32 @@ pub fn verify_blob_closure(
                 joined = None;
             }
         }
-        tot = tot
-            .checked_add(clen)
-            .ok_or_else(|| CoreError::InvalidPack("ChunkManifest total overflow".into()))?;
         used.insert((cid.bytes().to_vec(), MemberKind::FastCdcChunk));
     }
-    if tot != size_bytes {
-        return Err(CoreError::InvalidPack(
-            "ChunkManifest total_size_bytes mismatch".into(),
-        ));
-    }
+    let complete = hasher.is_some();
     if let (Some(h), Some(s)) = (hasher, splitter) {
-        if &h.finalize() != blob_id {
+        if h.finalize() != manifest.whole_blob_id {
             return Err(CoreError::InvalidPack(
                 "ChunkManifest whole_blob_id disagrees with streamed chunk bytes".into(),
             ));
         }
         s.finish(&mut actual_lens);
-        if actual_lens != declared_lens {
+        if !actual_lens
+            .into_iter()
+            .eq(manifest.chunks.iter().map(|(_, len)| *len as usize))
+        {
             return Err(CoreError::protocol(
                 "ERR_NON_CANONICAL_FASTCDC_CUTS",
                 "ChunkManifest cuts disagree with pinned normalized FastCDC",
             ));
         }
     }
-    Ok((used, joined))
+    Ok(VerifiedChunkedBlob {
+        manifest,
+        used,
+        complete,
+        bytes: mode.finish(joined, size_bytes)?,
+    })
 }
 
 /// Resolved whole or chunked blob closure: `(used_members, referenced_blob_ids, joined_bytes)`.
@@ -499,13 +560,14 @@ pub fn resolve_whole_or_chunked_blob(
     ordinal: u64,
     visible_packs: &PackCut<'_>,
     allow_future_redaction: bool,
-    collect_bytes: bool,
+    mode: impl Into<BlobRead>,
 ) -> Result<ResolvedBlobClosure> {
     if dig.alg() != repo_alg {
         return Err(CoreError::InvalidPack(
             "blob/manifest HashAlg mismatch".into(),
         ));
     }
+    let mode = mode.into();
     let has_k2 = store.member_in_cut(
         repo_id,
         dig.bytes(),
@@ -526,50 +588,22 @@ pub fn resolve_whole_or_chunked_blob(
                 "ambiguous WholeBlob and ChunkManifest under same digest".into(),
             ));
         }
-        let cm_raw = resolve_member_checked(
+        let verified = verify_chunked_blob(
             store,
             live_redacted,
             repo_id,
             repo_alg,
             dig,
-            MemberKind::ChunkManifest,
-            ordinal,
-            visible_packs,
-            false,
-            false,
-        )?
-        .ok_or_else(|| CoreError::InvalidPack("missing ChunkManifest".into()))?;
-        let cm_val = cbor_decode(&cm_raw)?;
-        let cm = cm_val.as_array()?;
-        if cm.len() != 4 || cm[0].as_u64()? != 1 {
-            return Err(CoreError::InvalidPack("invalid ChunkManifest".into()));
-        }
-        let whole_id = Digest::from_cbor(&cm[1])?;
-        let total_sz = BoundedSqlInt::new(cm[2].as_u64()?)?.get();
-        let chunks = cm[3].as_array()?;
-        if total_sz <= WHOLE_BLOB_MAX_BYTES
-            || chunks.is_empty()
-            || chunks.len() > MAX_MANIFEST_CHUNKS
-        {
-            return Err(CoreError::InvalidPack(
-                "invalid ChunkManifest size or chunk count for log/trace".into(),
-            ));
-        }
-        let (used, full) = verify_blob_closure(
-            store,
-            live_redacted,
-            repo_id,
-            repo_alg,
-            &whole_id,
-            dig,
-            true,
-            total_sz,
+            None,
             ordinal,
             visible_packs,
             allow_future_redaction,
             false,
-            collect_bytes,
+            mode,
         )?;
+        let whole_id = verified.manifest.whole_blob_id;
+        let used = verified.used;
+        let full = verified.bytes;
         let mut blob_ids = BTreeSet::new();
         blob_ids.insert(dig.bytes().to_vec());
         blob_ids.insert(whole_id.bytes().to_vec());
@@ -596,7 +630,11 @@ pub fn resolve_whole_or_chunked_blob(
     used.insert((dig.bytes().to_vec(), MemberKind::WholeBlob));
     let mut blob_ids = BTreeSet::new();
     blob_ids.insert(dig.bytes().to_vec());
-    Ok((used, blob_ids, if collect_bytes { raw } else { None }))
+    let size = raw.as_ref().map_or(0, |bytes| bytes.len() as u64);
+    if size > WHOLE_BLOB_MAX_BYTES {
+        return Err(CoreError::InvalidPack("WholeBlob exceeds 256 KiB".into()));
+    }
+    Ok((used, blob_ids, mode.finish(raw, size)?))
 }
 
 /// Recursively verify every `Tree` (`kind = 1`) and `File`/`Conflict` blob (`kind = 2/3/4`)
@@ -614,7 +652,44 @@ pub fn verify_tree_closure(
     allow_future_redaction: bool,
     allow_already_redacted: bool,
 ) -> Result<VerifiedTreeClosure> {
-    let mut flat_files = BTreeMap::new();
+    verify_tree_closure_with_files(
+        store,
+        live_redacted,
+        repo_id,
+        repo_alg,
+        root_tree_id,
+        ordinal,
+        visible_packs,
+        allow_future_redaction,
+        allow_already_redacted,
+        None,
+    )
+}
+
+/// When publishing, verify every unique tree leaf directly against the
+/// proposed delta result. Equal cardinality then rules out extra paths.
+/// Other callers can materialize a snapshot during the same traversal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_tree_closure_with_files(
+    store: &dyn MemberStore,
+    live_redacted: Option<&BTreeSet<Vec<u8>>>,
+    repo_id: &str,
+    repo_alg: HashAlg,
+    root_tree_id: &Digest,
+    ordinal: u64,
+    visible_packs: &PackCut<'_>,
+    allow_future_redaction: bool,
+    allow_already_redacted: bool,
+    expected: Option<FlatFiles>,
+) -> Result<VerifiedTreeClosure> {
+    let checking = expected.is_some();
+    let mut flat_files = expected.unwrap_or_default();
+    let mismatch = || {
+        CoreError::InvalidPack(
+            "ApplyFileChanges(base_tree, file_changes) disagrees with RevisionHeader.tree_id"
+                .into(),
+        )
+    };
 
     #[allow(clippy::too_many_arguments)]
     fn walk(
@@ -628,7 +703,7 @@ pub fn verify_tree_closure(
         visible_packs: &PackCut<'_>,
         allow_future_redaction: bool,
         allow_already_redacted: bool,
-        flat_files: &mut BTreeMap<String, FlatEntry>,
+        visit_leaf: &mut dyn FnMut(String, FlatEntry) -> Result<()>,
     ) -> Result<(u64, u64, u64, bool, bool)> {
         let t_raw = resolve_member_checked(
             store,
@@ -746,7 +821,7 @@ pub fn verify_tree_closure(
                         allow_already_redacted,
                         false,
                     )?;
-                    flat_files.insert(
+                    visit_leaf(
                         full_p,
                         FlatEntry::File(FlatFileInfo {
                             blob_id: bid,
@@ -755,7 +830,7 @@ pub fn verify_tree_closure(
                             executable: exe,
                             size_bytes: sz,
                         }),
-                    );
+                    )?;
                     exp_files += 1;
                     exp_bytes += fp_len + nb.len() as u64 + 80;
                 }
@@ -771,7 +846,7 @@ pub fn verify_tree_closure(
                             "symlink target_bytes out of 1..=4096".into(),
                         ));
                     }
-                    flat_files.insert(full_p, FlatEntry::Symlink(tgt.to_vec()));
+                    visit_leaf(full_p, FlatEntry::Symlink(tgt.to_vec()))?;
                     exp_files += 1;
                     exp_bytes += fp_len + nb.len() as u64 + tgt.len() as u64 + 32;
                 }
@@ -795,7 +870,7 @@ pub fn verify_tree_closure(
                         visible_packs,
                         allow_future_redaction,
                         allow_already_redacted,
-                        flat_files,
+                        visit_leaf,
                     )?;
                     if c_conf != actual_conf || c_sub != actual_sub {
                         return Err(CoreError::InvalidPack(
@@ -815,7 +890,7 @@ pub fn verify_tree_closure(
                         ));
                     }
                     let (gtag, goid) = parse_git_oid(&ebody[0])?;
-                    flat_files.insert(full_p, FlatEntry::Submodule(gtag, goid));
+                    visit_leaf(full_p, FlatEntry::Submodule(gtag, goid))?;
                     exp_files += 1;
                     exp_bytes += fp_len + nb.len() as u64 + 64;
                     calc_sub = true;
@@ -839,7 +914,7 @@ pub fn verify_tree_closure(
                         allow_already_redacted,
                     )?;
                     let c_len = cbor_encode(&ent[1])?.len() as u64;
-                    flat_files.insert(full_p, FlatEntry::Conflict(ent[1].clone()));
+                    visit_leaf(full_p, FlatEntry::Conflict(ent[1].clone()))?;
                     exp_files += 1;
                     exp_bytes += fp_len + nb.len() as u64 + c_len;
                     calc_conf = true;
@@ -868,7 +943,7 @@ pub fn verify_tree_closure(
         Ok((exp_files, exp_dirs, exp_bytes, calc_conf, calc_sub))
     }
 
-    let (_, total_dirs, _, has_conflicts, _) = walk(
+    let (files, total_dirs, _, has_conflicts, _) = walk(
         store,
         live_redacted,
         repo_id,
@@ -879,8 +954,20 @@ pub fn verify_tree_closure(
         visible_packs,
         allow_future_redaction,
         allow_already_redacted,
-        &mut flat_files,
+        &mut |path, value| {
+            if checking {
+                if flat_files.get(&path) != Some(&value) {
+                    return Err(mismatch());
+                }
+            } else {
+                flat_files.insert(path, value);
+            }
+            Ok(())
+        },
     )?;
+    if files != flat_files.len() as u64 {
+        return Err(mismatch());
+    }
     Ok(VerifiedTreeClosure {
         flat_files,
         total_dirs,
@@ -1014,9 +1101,171 @@ fn validate_conflict_body(
     Ok(())
 }
 
-/// Decode inline `[0, Map]` or paged `[1, [FileChangePageDigest; 1..=64]]` `FileChangeSet`
-/// enforcing strict ascending `cbor_encode(RepoPath)` order across pages and the 256 MiB cap.
+/// Check the cumulative budgets before passing an entire page to the fold.
+#[derive(Default)]
+struct ChangeBudget {
+    rows: usize,
+    bytes: usize,
+}
+
+impl ChangeBudget {
+    fn charge(&mut self, rows: usize, bytes: usize) -> Result<()> {
+        self.rows = self.rows.saturating_add(rows);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.rows > MAX_TREE_EXPANDED_PATHS as usize
+            || self.bytes > MAX_FILE_CHANGE_TOTAL_CBOR_BYTES
+        {
+            return Err(CoreError::protocol(
+                "ERR_FILE_CHANGES_BYTE_LIMIT",
+                "FileChangeSet exceeds 1,048,576 entries or 256 MiB admission cap",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ChangePlanner.wire: [1, page_idx, map]. Adding a row can widen the map header.
+fn change_page_header(index: usize, count: usize) -> usize {
+    2 + cbor_uint_len(index as u64) + cbor_uint_len(count as u64)
+}
+
+fn change_page_room(index: usize, count: usize, pair_bytes: usize) -> usize {
+    if count >= MAX_CBOR_CONTAINER_LEN {
+        return 0;
+    }
+    MAX_SCOPE_PAGE_CBOR_BYTES.saturating_sub(change_page_header(index, count + 1) + pair_bytes)
+}
+
+/// Plan the canonical paged representation from positive encoded key/value
+/// pair widths in wire order. Each result is (row count, pair bytes), without
+/// the page header. An empty change set uses the inline representation.
+pub fn plan_file_change_pages(
+    widths: impl IntoIterator<Item = usize>,
+) -> Result<Vec<(usize, usize)>> {
+    let mut budget = ChangeBudget::default();
+    let mut pages = Vec::new();
+    let (mut count, mut bytes) = (0, 0);
+    for width in widths {
+        budget.charge(1, width)?;
+        if count > 0 && width > change_page_room(pages.len(), count, bytes) {
+            pages.push((count, bytes));
+            (count, bytes) = (0, 0);
+        }
+        if width == 0
+            || (count == 0
+                && (pages.len() >= MAX_FILE_CHANGE_PAGES
+                    || width > change_page_room(pages.len(), 0, 0)))
+        {
+            return Err(CoreError::InvalidPack(
+                "FileChange row cannot start a valid page".into(),
+            ));
+        }
+        count += 1;
+        bytes += width;
+    }
+    if count > 0 {
+        pages.push((count, bytes));
+    }
+    Ok(pages)
+}
+
+/// Visit one canonical page at a time. Decoding already enforces order within
+/// each map. Only its first row and final encoded key are needed across pages.
 #[allow(clippy::too_many_arguments)]
+fn visit_file_change_pages(
+    store: &dyn MemberStore,
+    live_redacted: Option<&BTreeSet<Vec<u8>>>,
+    repo_id: &str,
+    repo_alg: HashAlg,
+    fcset: &CborValue,
+    ordinal: u64,
+    visible_packs: &PackCut<'_>,
+    mut visit: impl FnMut(&[(CborValue, CborValue)]) -> Result<()>,
+) -> Result<()> {
+    let [tag, data] = fcset.as_array()? else {
+        return Err(CoreError::InvalidPack("malformed FileChangeSet".into()));
+    };
+    let mut budget = ChangeBudget::default();
+    match tag.as_u64()? {
+        0 => {
+            let items = data.as_map()?;
+            if items.len() > MAX_CBOR_CONTAINER_LEN {
+                return Err(CoreError::InvalidPack(
+                    "inline FileChangeSet exceeds 65,536 rows".into(),
+                ));
+            }
+            for (key, value) in items {
+                budget.charge(1, cbor_encode(key)?.len() + cbor_encode(value)?.len())?;
+            }
+            return visit(items);
+        }
+        1 => {}
+        _ => return Err(CoreError::InvalidPack("unknown FileChangeSet tag".into())),
+    }
+    let page_digs = data.as_array()?;
+    if !(1..=MAX_FILE_CHANGE_PAGES).contains(&page_digs.len()) {
+        return Err(CoreError::InvalidPack(
+            "FileChangeSet page count outside 1..=64".into(),
+        ));
+    }
+    let mut previous: Option<(Vec<u8>, usize)> = None;
+    for (index, digest) in page_digs.iter().enumerate() {
+        let raw = resolve_member_checked(
+            store,
+            live_redacted,
+            repo_id,
+            repo_alg,
+            &Digest::from_cbor(digest)?,
+            MemberKind::FileChangePage,
+            ordinal,
+            visible_packs,
+            false,
+            false,
+        )?
+        .ok_or_else(|| CoreError::InvalidPack("missing FileChangePage".into()))?;
+        let size = raw.len();
+        if size > MAX_SCOPE_PAGE_CBOR_BYTES {
+            return Err(CoreError::InvalidPack(
+                "FileChangePage exceeds 24 MiB".into(),
+            ));
+        }
+        let page = cbor_decode(&raw)?;
+        drop(raw);
+        let fields = page.as_array()?;
+        if fields.len() != 3 || fields[0].as_u64()? != 1 || fields[1].as_u64()? != index as u64 {
+            return Err(CoreError::InvalidPack(
+                "FileChangePage header or page_idx mismatch".into(),
+            ));
+        }
+        let rows = fields[2].as_map()?;
+        let Some((first_key, first_value)) = rows.first() else {
+            return Err(CoreError::InvalidPack("empty FileChangePage".into()));
+        };
+        let pair_bytes = size - change_page_header(index, rows.len());
+        budget.charge(rows.len(), pair_bytes)?;
+        if let Some((last_key, room)) = previous.take() {
+            let key = cbor_encode(first_key)?;
+            if key <= last_key {
+                return Err(CoreError::InvalidPack(
+                    "FileChangePages keys not strictly ascending across pages".into(),
+                ));
+            }
+            if key.len() <= room && cbor_encode(first_value)?.len() <= room - key.len() {
+                return Err(CoreError::InvalidPack(
+                    "non-greedy FileChangePage boundary".into(),
+                ));
+            }
+        }
+        previous = Some((
+            cbor_encode(&rows[rows.len() - 1].0)?,
+            change_page_room(index, rows.len(), pair_bytes),
+        ));
+        visit(rows)?;
+    }
+    Ok(())
+}
+
+/// Materialize a validated FileChangeSet for callers that need all rows.
 pub fn decode_file_change_set(
     store: &dyn MemberStore,
     live_redacted: Option<&BTreeSet<Vec<u8>>>,
@@ -1026,115 +1275,120 @@ pub fn decode_file_change_set(
     ordinal: u64,
     visible_packs: &PackCut<'_>,
 ) -> Result<Vec<(String, CborValue)>> {
-    let arr = fcset.as_array()?;
-    if arr.len() != 2 {
-        return Err(CoreError::InvalidPack("malformed FileChangeSet".into()));
-    }
-    let mut pairs: Vec<(String, CborValue)> = Vec::new();
-    match arr[0].as_u64()? {
-        0 => {
-            let items = arr[1].as_map()?;
-            for (k, v) in items {
+    let mut pairs = Vec::new();
+    visit_file_change_pages(
+        store,
+        live_redacted,
+        repo_id,
+        repo_alg,
+        fcset,
+        ordinal,
+        visible_packs,
+        |rows| {
+            for (k, v) in rows {
                 pairs.push((k.as_text()?.to_owned(), v.clone()));
             }
-        }
-        1 => {
-            let page_digs = arr[1].as_array()?;
-            if page_digs.is_empty() || page_digs.len() > 64 {
-                return Err(CoreError::InvalidPack(
-                    "FileChangeSet page count outside 1..=64".into(),
-                ));
-            }
-            let mut prev_key_enc: Option<Vec<u8>> = None;
-            for (expected_idx, pdig_val) in page_digs.iter().enumerate() {
-                let pdig = Digest::from_cbor(pdig_val)?;
-                let raw = resolve_member_checked(
-                    store,
-                    live_redacted,
-                    repo_id,
-                    repo_alg,
-                    &pdig,
-                    MemberKind::FileChangePage,
-                    ordinal,
-                    visible_packs,
-                    false,
-                    false,
-                )?
-                .ok_or_else(|| CoreError::InvalidPack("missing FileChangePage".into()))?;
-                if raw.len() > MAX_SCOPE_PAGE_CBOR_BYTES {
-                    return Err(CoreError::InvalidPack(
-                        "FileChangePage exceeds 24 MiB".into(),
-                    ));
-                }
-                let pval = cbor_decode(&raw)?;
-                let pobj = pval.as_array()?;
-                if pobj.len() != 3
-                    || pobj[0].as_u64()? != 1
-                    || pobj[1].as_u64()? != expected_idx as u64
-                {
-                    return Err(CoreError::InvalidPack(
-                        "FileChangePage header or page_idx mismatch".into(),
-                    ));
-                }
-                for (k, v) in pobj[2].as_map()? {
-                    let ks = k.as_text()?;
-                    let kenc = cbor_encode(k)?;
-                    if let Some(ref prev) = prev_key_enc {
-                        if kenc <= *prev {
-                            return Err(CoreError::InvalidPack(
-                                "FileChangePages keys not strictly ascending across pages".into(),
-                            ));
-                        }
-                    }
-                    prev_key_enc = Some(kenc);
-                    pairs.push((ks.to_owned(), v.clone()));
-                }
-            }
-        }
-        _ => {
-            return Err(CoreError::InvalidPack("unknown FileChangeSet tag".into()));
-        }
-    }
-    let mut tot_bytes = 0usize;
-    for (k, v) in &pairs {
-        tot_bytes = tot_bytes
-            .saturating_add(cbor_encode(&CborValue::Text(k.clone()))?.len())
-            .saturating_add(cbor_encode(v)?.len());
-    }
-    if pairs.len() > MAX_TREE_EXPANDED_PATHS as usize
-        || tot_bytes > MAX_FILE_CHANGE_TOTAL_CBOR_BYTES
-    {
-        return Err(CoreError::protocol(
-            "ERR_FILE_CHANGES_BYTE_LIMIT",
-            "FileChangeSet exceeds 1,048,576 entries or 256 MiB admission cap",
-        ));
-    }
+            Ok(())
+        },
+    )?;
     Ok(pairs)
 }
 
-/// Apply Bonsai `FileChangeSet` to `base_flat` in `O(N log N)`, validating `CopyInfo` against
-/// `prior_revs` and `non_canonical_lfs_blob <= 1024 B`, returning `(expected_flat, touched_paths)`.
+/// Apply the encoded FileChangeSet to a private snapshot. Release each
+/// decoded page before resolving the next one, even across a prefix edit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_file_change_set(
+    store: &dyn MemberStore,
+    live_redacted: Option<&BTreeSet<Vec<u8>>>,
+    repo_id: &str,
+    repo_alg: HashAlg,
+    base_flat: &FlatFiles,
+    fcset: &CborValue,
+    ordinal: u64,
+    visible_packs: &PackCut<'_>,
+    has_prior_leaf: impl Fn(&Digest, &str) -> bool,
+) -> Result<(FlatFiles, BTreeSet<String>)> {
+    let mut expected = base_flat.clone();
+    let mut touched = BTreeSet::new();
+    visit_file_change_pages(
+        store,
+        live_redacted,
+        repo_id,
+        repo_alg,
+        fcset,
+        ordinal,
+        visible_packs,
+        |rows| {
+            apply_file_change_rows(
+                store,
+                live_redacted,
+                repo_id,
+                repo_alg,
+                &mut expected,
+                &mut touched,
+                rows.iter().map(|(key, value)| Ok((key.as_text()?, value))),
+                ordinal,
+                visible_packs,
+                &has_prior_leaf,
+            )
+        },
+    )?;
+    Ok((expected, touched))
+}
+
+/// Apply already decoded FileChange pairs to a private snapshot.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_file_changes<F>(
     store: &dyn MemberStore,
     live_redacted: Option<&BTreeSet<Vec<u8>>>,
     repo_id: &str,
     repo_alg: HashAlg,
-    base_flat: &BTreeMap<String, FlatEntry>,
+    base_flat: &FlatFiles,
     fc_pairs: &[(String, CborValue)],
     ordinal: u64,
     visible_packs: &PackCut<'_>,
     has_prior_leaf: F,
-) -> Result<(BTreeMap<String, FlatEntry>, BTreeSet<String>)>
+) -> Result<(FlatFiles, BTreeSet<String>)>
 where
     F: Fn(&Digest, &str) -> bool,
 {
     let mut expected = base_flat.clone();
     let mut touched = BTreeSet::new();
 
-    for (fpath, fchg_val) in fc_pairs {
+    apply_file_change_rows(
+        store,
+        live_redacted,
+        repo_id,
+        repo_alg,
+        &mut expected,
+        &mut touched,
+        fc_pairs
+            .iter()
+            .map(|(path, value)| Ok((path.as_str(), value))),
+        ordinal,
+        visible_packs,
+        &has_prior_leaf,
+    )?;
+    Ok((expected, touched))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_file_change_rows<'a>(
+    store: &dyn MemberStore,
+    live_redacted: Option<&BTreeSet<Vec<u8>>>,
+    repo_id: &str,
+    repo_alg: HashAlg,
+    expected: &mut FlatFiles,
+    touched: &mut BTreeSet<String>,
+    rows: impl Iterator<Item = Result<(&'a str, &'a CborValue)>>,
+    ordinal: u64,
+    visible_packs: &PackCut<'_>,
+    has_prior_leaf: impl Fn(&Digest, &str) -> bool,
+) -> Result<()> {
+    for row in rows {
+        let (fpath, fchg_val) = row?;
         validate_repo_path(fpath)?;
-        touched.insert(fpath.clone());
+        touched.insert(fpath.to_owned());
         let fchg = fchg_val.as_array()?;
         if fchg.len() != 2 {
             return Err(CoreError::InvalidPack("malformed FileChange".into()));
@@ -1166,7 +1420,7 @@ where
         // Prune any descendants under `fpath + "/"` if a directory is replaced by a leaf.
         let dir_pref = format!("{fpath}/");
         let to_remove: Vec<String> = expected
-            .range(dir_pref.clone()..)
+            .iter_from(&dir_pref)
             .take_while(|(k, _)| k.starts_with(&dir_pref))
             .map(|(k, _)| k.clone())
             .collect();
@@ -1225,7 +1479,7 @@ where
                     touched.insert(from_path.to_owned());
                 }
                 expected.insert(
-                    fpath.clone(),
+                    fpath.to_owned(),
                     FlatEntry::File(FlatFileInfo {
                         blob_id: bid,
                         repr_id: rid,
@@ -1263,7 +1517,7 @@ where
                     }
                     touched.insert(from_path.to_owned());
                 }
-                expected.insert(fpath.clone(), FlatEntry::Symlink(tgt.to_vec()));
+                expected.insert(fpath.to_owned(), FlatEntry::Symlink(tgt.to_vec()));
             }
             2 => {
                 if fbody.len() != 1 {
@@ -1272,10 +1526,10 @@ where
                     ));
                 }
                 let (gtag, goid) = parse_git_oid(&fbody[0])?;
-                expected.insert(fpath.clone(), FlatEntry::Submodule(gtag, goid));
+                expected.insert(fpath.to_owned(), FlatEntry::Submodule(gtag, goid));
             }
             3 => {
-                expected.insert(fpath.clone(), FlatEntry::Conflict(fchg[1].clone()));
+                expected.insert(fpath.to_owned(), FlatEntry::Conflict(fchg[1].clone()));
             }
             _ => {
                 return Err(CoreError::InvalidPack(format!(
@@ -1285,7 +1539,7 @@ where
         }
     }
 
-    Ok((expected, touched))
+    Ok(())
 }
 
 /// Validate 8-field `ProvenanceRecord` (`PS-WIRE-TREE-02`).
@@ -1705,6 +1959,16 @@ pub fn pack_scope_manifest_digest(
     sorted_dirs: &[(Option<String>, Vec<String>)],
     alg: HashAlg,
 ) -> Result<Digest> {
+    let manifest = pack_scope_manifest(sorted_entries, sorted_dirs, alg, |_, _| Ok(()))?;
+    Ok(domain_digest(alg, domains::SCOPE, &manifest))
+}
+
+fn pack_scope_manifest(
+    sorted_entries: &[(String, CborValue)],
+    sorted_dirs: &[(Option<String>, Vec<String>)],
+    alg: HashAlg,
+    mut emit_page: impl FnMut(&Digest, &[u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
     let mut page_digests: Vec<CborValue> = Vec::new();
     let mut ei = 0usize;
     let mut di = 0usize;
@@ -1802,39 +2066,62 @@ pub fn pack_scope_manifest_digest(
         ]))?;
         debug_assert_eq!(page_cbor.len(), expected_page_len);
         let pdig = domain_digest(alg, domains::SCOPE_PAGE, &page_cbor);
+        emit_page(&pdig, &page_cbor)?;
         page_digests.push(pdig.to_cbor());
     }
 
-    let sman_cbor = cbor_encode(&CborValue::Array(vec![
+    cbor_encode(&CborValue::Array(vec![
         CborValue::Uint(1),
         CborValue::Bool(false),
         CborValue::Array(page_digests),
         CborValue::Uint(ne as u64),
         CborValue::Uint(nd as u64),
-    ]))?;
-    Ok(domain_digest(alg, domains::SCOPE, &sman_cbor))
+    ]))
 }
 
 /// Compute exact `ScopeDigest` for `cand_tree` under `cspec_obj` (`PS-WIRE-CHK-02`).
 pub fn compute_scope_digest_for_tree(
     repo_alg: HashAlg,
     cand_tree: &Digest,
-    flat_files: &BTreeMap<String, FlatEntry>,
+    flat_files: &FlatFiles,
     total_dirs: u64,
     cspec_obj: &CborValue,
 ) -> Result<Digest> {
     let cs = cspec_obj.as_array()?;
-    let strict_in = cs[3].as_bool()?;
-    let rules = cs[8].as_array()?;
+    if cs.len() != 11 {
+        return Err(CoreError::InvalidPack("malformed CheckSpec".into()));
+    }
+    let raw = canonical_scope_manifest(
+        repo_alg,
+        cand_tree,
+        flat_files,
+        total_dirs,
+        cs[3].as_bool()?,
+        cs[8].as_array()?,
+        |_, _| Ok(()),
+    )?;
+    Ok(domain_digest(repo_alg, domains::SCOPE, &raw))
+}
+
+/// Compute the manifest and visit one canonical page at a time. At settlement
+/// the lease determines whether this is a whole-tree parity probe.
+pub(crate) fn canonical_scope_manifest(
+    repo_alg: HashAlg,
+    cand_tree: &Digest,
+    flat_files: &FlatFiles,
+    total_dirs: u64,
+    strict_in: bool,
+    rules: &[CborValue],
+    emit_page: impl FnMut(&Digest, &[u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
     if !strict_in {
-        let sman_cbor = cbor_encode(&CborValue::Array(vec![
+        return cbor_encode(&CborValue::Array(vec![
             CborValue::Uint(1),
             CborValue::Bool(true),
             CborValue::Array(vec![cand_tree.to_cbor()]),
             CborValue::Uint(flat_files.len() as u64),
             CborValue::Uint(total_dirs),
-        ]))?;
-        return Ok(domain_digest(repo_alg, domains::SCOPE, &sman_cbor));
+        ]));
     }
 
     let mut rule_strs = Vec::with_capacity(rules.len());
@@ -1914,7 +2201,7 @@ pub fn compute_scope_digest_for_tree(
         (Some(sa), Some(sb)) => sa.as_bytes().cmp(sb.as_bytes()),
     });
 
-    pack_scope_manifest_digest(&selected, &sorted_dirs, repo_alg)
+    pack_scope_manifest(&selected, &sorted_dirs, repo_alg, emit_page)
 }
 
 /// Compute runner-verifiable salted consumer `UpstreamBindCommit` (`PS-WIRE-LOG-04`).
@@ -2243,4 +2530,56 @@ pub fn verify_tier2_lockfile_union(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_change_budget_observes_header_growth_and_exact_limits() {
+        let cap = MAX_SCOPE_PAGE_CBOR_BYTES;
+        // An array header, version, page number and map header precede the pairs.
+        assert_eq!(change_page_room(0, 22, cap - 20), 16);
+        assert_eq!(change_page_room(0, 23, cap - 20), 15);
+        assert_eq!(change_page_room(24, 23, cap - 20), 14);
+        assert_eq!(change_page_room(24, 255, cap - 20), 13);
+        assert_eq!(change_page_room(24, 65_535, cap - 20), 11);
+        assert_eq!(change_page_room(24, 65_536, 1), 0);
+        for (extra_rows, extra_bytes) in [(1, 0), (0, 1)] {
+            let mut budget = ChangeBudget::default();
+            budget
+                .charge(
+                    MAX_TREE_EXPANDED_PATHS as usize,
+                    MAX_FILE_CHANGE_TOTAL_CBOR_BYTES,
+                )
+                .unwrap();
+            assert_eq!(
+                budget.charge(extra_rows, extra_bytes).unwrap_err().code(),
+                Some("ERR_FILE_CHANGES_BYTE_LIMIT")
+            );
+        }
+    }
+
+    #[test]
+    fn trace_prefix_enforces_canonical_payload_length_without_retaining_payload() {
+        for size in [0, 23, 24, 255, 256, 65_535, 65_536, 262_144] {
+            let bytes = cbor_encode(&CborValue::Array(vec![
+                CborValue::Uint(1),
+                CborValue::Bytes(vec![0; 32]),
+                CborValue::Bytes(vec![7; size]),
+            ]))
+            .unwrap();
+            let prefix = &bytes[..bytes.len().min(TRACE_PREFIX)];
+            let total = bytes.len() as u64;
+            validate_trace_prefix(prefix, total).unwrap();
+            assert!(validate_trace_prefix(prefix, total + 1).is_err());
+            assert!(validate_trace_prefix(prefix, total - 1).is_err());
+            assert!(validate_trace_prefix(&prefix[..36], total).is_err());
+        }
+        let mut nonminimal = vec![0x83, 1, 0x58, 32];
+        nonminimal.extend([0; 32]);
+        nonminimal.extend([0x58, 0]);
+        assert!(validate_trace_prefix(&nonminimal, 38).is_err());
+    }
 }

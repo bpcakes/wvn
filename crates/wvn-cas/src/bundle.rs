@@ -1,7 +1,7 @@
 //! Streamed `WVNBNDL1` `PortableBundle` framing, greedy column-order `BundleMetaPage` planner,
 //! and bounded-memory `std::io::Read` streaming bundle reader (`PS-WIRE-REL-01`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
 use wvn_core::bounds::{
@@ -41,7 +41,7 @@ pub const fn cbor_uint_hdr_len(n: usize) -> usize {
         2
     } else if n < 65_536 {
         3
-    } else if n < (1usize << 32) {
+    } else if n <= u32::MAX as usize {
         5
     } else {
         9
@@ -374,271 +374,215 @@ impl SignedPortableBundleManifest {
     }
 }
 
-/// Greedy column-order `BundleMetaPage` partitioner (`InventoryPlan.measured`, `PS-WIRE-REL-01`).
-///
-/// Packs strictly ascending by `physical_key`, followed by `redacted_digests` and `retired_refs`
-/// in chronological journal order; fills each page `0..P-1` up to `65,536` rows/column and
-/// `MAX_BUNDLE_META_PAGE_BYTES = 16 MiB` CBOR/page across `1..=65,536` pages.
+#[derive(Debug)]
+struct MetaPage {
+    rows: [usize; 3],
+    bytes: usize,
+}
+
+impl MetaPage {
+    fn empty(index: usize) -> Self {
+        // [1, index, [], [], []] includes three one-byte column headers.
+        Self {
+            rows: [0; 3],
+            bytes: 5 + cbor_uint_hdr_len(index),
+        }
+    }
+}
+
+/// Greedily plan complete columns in priority order (packs, erasures,
+/// retirements). Each new column starts at page zero and fills the room
+/// left by the preceding columns. Only page counters are retained.
+#[derive(Debug)]
+struct MetaPlan {
+    pages: Vec<MetaPage>,
+    cursor: [usize; 3],
+}
+
+impl Default for MetaPlan {
+    fn default() -> Self {
+        Self {
+            pages: vec![MetaPage::empty(0)],
+            cursor: [0; 3],
+        }
+    }
+}
+
+impl MetaPlan {
+    fn push(&mut self, column: usize, width: usize) -> Result<()> {
+        let index = &mut self.cursor[column];
+        loop {
+            let page = &mut self.pages[*index];
+            let count = page.rows[column];
+            let growth = cbor_uint_hdr_len(count + 1) - cbor_uint_hdr_len(count);
+            let size = page.bytes.saturating_add(width).saturating_add(growth);
+            if count < MAX_BUNDLE_META_PAGE_ROWS && size <= MAX_BUNDLE_META_PAGE_BYTES {
+                page.bytes = size;
+                page.rows[column] += 1;
+                return Ok(());
+            }
+            if page.rows == [0; 3] {
+                return Err(capacity_error(
+                    "single row exceeds the BundleMetaPage byte limit",
+                ));
+            }
+            *index += 1;
+            if *index >= MAX_BUNDLE_META_PAGES {
+                return Err(capacity_error("inventory exceeds 65,536 BundleMetaPages"));
+            }
+            if *index == self.pages.len() {
+                self.pages.push(MetaPage::empty(*index));
+            }
+        }
+    }
+}
+
+fn capacity_error(message: &str) -> CoreError {
+    CoreError::protocol("ERR_BUNDLE_META_CAPACITY_EXCEEDED", message)
+}
+
+#[derive(Default)]
+struct InventoryPlans<'a> {
+    full: MetaPlan,
+    filtered: BTreeMap<&'a str, MetaPlan>,
+}
+
+impl<'a> InventoryPlans<'a> {
+    // None means we are already replaying a single projected view.
+    fn push(&mut self, repo: Option<&'a str>, column: usize, width: usize) -> Result<()> {
+        self.full.push(column, width)?;
+        if let Some(repo) = repo {
+            self.filtered.entry(repo).or_default().push(column, width)?;
+        }
+        Ok(())
+    }
+}
+
+/// Every validated row fits within 1024 bytes: at most one 512-byte key,
+/// one 128-byte repo ID, two 64-byte digests and six scalar fields, plus
+/// CBOR headers. At most six headers of up to nine bytes frame a page.
+/// A non-final greedy page either filled a column or could not fit one
+/// more row. This gives a sufficient bound for *every* projection without
+/// assuming greedy page counts decrease when rows are removed.
+const GUARANTEED_ROWS_PER_PAGE: usize = (MAX_BUNDLE_META_PAGE_BYTES - 54) / 1024;
+const _: () = assert!(GUARANTEED_ROWS_PER_PAGE <= MAX_BUNDLE_META_PAGE_ROWS);
+
+/// PS-CORE-03 pre-append check over the prospective, validated catalog.
+/// A filtered replay can check only the inventory disclosed for its repo.
+/// Unchanged catalogs need no second check on the following frame.
+pub fn verify_inventory_capacity(
+    active: &BTreeMap<String, BTreeMap<String, CatalogedPackMeta>>,
+    redacted: &[RedactedDigestEntry],
+    retired: &[RetiredPackRef],
+    filter_repo: Option<&str>,
+) -> Result<()> {
+    let visible = |repo: &str| filter_repo.is_none_or(|target| repo == target);
+    let groups = active
+        .iter()
+        .filter(|(repo, _)| visible(repo))
+        .map(|(_, rows)| rows);
+    let packs = groups
+        .clone()
+        .fold(0usize, |n, rows| n.saturating_add(rows.len()));
+    if packs
+        .saturating_add(redacted.len())
+        .saturating_add(retired.len())
+        <= GUARANTEED_ROWS_PER_PAGE * MAX_BUNDLE_META_PAGES
+    {
+        return Ok(());
+    }
+    if packs as u64 > MAX_BUNDLE_META_CAPACITY
+        || (filter_repo.is_none()
+            && (redacted.len() as u64 > MAX_BUNDLE_META_CAPACITY
+                || retired.len() as u64 > MAX_BUNDLE_META_CAPACITY))
+    {
+        return Err(capacity_error("inventory column exceeds 2^32 rows"));
+    }
+
+    // Sort nonempty groups by their first physical key. Each has a disjoint
+    // packs/<repo>/ prefix; repo name order alone differs for "a" and "a-".
+    let mut groups: Vec<_> = groups.filter(|rows| !rows.is_empty()).collect();
+    groups.sort_unstable_by_key(|rows| rows.keys().next());
+    let mut plans = InventoryPlans::default();
+    let mut add = |repo, column, value: CborValue| -> Result<()> {
+        plans.push(
+            filter_repo.is_none().then_some(repo),
+            column,
+            encode(&value)?.len(),
+        )
+    };
+    for pack in groups.into_iter().flat_map(|group| group.values()) {
+        add(pack.repo_id.as_str(), 0, pack.to_cbor())?;
+    }
+    for row in redacted.iter().filter(|row| visible(row.repo_id.as_str())) {
+        add(row.repo_id.as_str(), 1, row.to_cbor())?;
+    }
+    for row in retired.iter().filter(|row| visible(row.repo_id.as_str())) {
+        add(row.repo_id.as_str(), 2, row.to_cbor())?;
+    }
+    Ok(())
+}
+
+/// Greedy column-order BundleMetaPage partitioner (PS-WIRE-REL-01). Supply
+/// packs in physical key order and both logs in chronological order.
 pub fn partition_bundle_meta_pages(
     packs: &[CborValue],
     redacted: &[CborValue],
     retired_refs: &[CborValue],
     hash_alg: HashAlg,
 ) -> Result<Vec<(Vec<u8>, Digest)>> {
-    if packs.is_empty() && redacted.is_empty() && retired_refs.is_empty() {
-        let page = CborValue::Array(vec![
-            CborValue::Uint(1),
-            CborValue::Uint(0),
-            CborValue::Array(Vec::new()),
-            CborValue::Array(Vec::new()),
-            CborValue::Array(Vec::new()),
-        ]);
-        let bytes = encode(&page)?;
-        let dig = domain_digest(hash_alg, domains::BUNDLE_PAGE, &bytes);
-        return Ok(vec![(bytes, dig)]);
+    let mut plan = MetaPlan::default();
+    for (column, rows) in [packs, redacted, retired_refs].into_iter().enumerate() {
+        for row in rows {
+            plan.push(column, encode(row)?.len())?;
+        }
     }
-
-    let p_lens: Vec<usize> = packs
-        .iter()
-        .map(|x| Ok(encode(x)?.len()))
-        .collect::<Result<_>>()?;
-    let r_lens: Vec<usize> = redacted
-        .iter()
-        .map(|x| Ok(encode(x)?.len()))
-        .collect::<Result<_>>()?;
-    let t_lens: Vec<usize> = retired_refs
-        .iter()
-        .map(|x| Ok(encode(x)?.len()))
-        .collect::<Result<_>>()?;
-
-    let mut pi = 0usize;
-    let mut ri = 0usize;
-    let mut ti = 0usize;
-    let mut pages = Vec::new();
-
-    while pi < packs.len() || ri < redacted.len() || ti < retired_refs.len() {
-        let page_idx = pages.len();
-        if page_idx >= MAX_BUNDLE_META_PAGES {
-            return Err(CoreError::protocol(
-                "ERR_BUNDLE_META_CAPACITY_EXCEEDED",
-                "BundleMetaPage schedule exceeds 65,536 pages",
-            ));
-        }
-        // Page CBOR overhead: outer 5-item array header (1) + uint(1) (1) + page_idx uint header.
-        let fixed_hdr = 2 + cbor_uint_hdr_len(page_idx);
-        let mut p_cnt = 0usize;
-        let mut p_bytes = 0usize;
-        let mut r_cnt = 0usize;
-        let mut r_bytes = 0usize;
-        let mut t_cnt = 0usize;
-        let mut t_bytes = 0usize;
-
-        let total_size = |pc: usize, pb: usize, rc: usize, rb: usize, tc: usize, tb: usize| {
-            fixed_hdr
-                + cbor_uint_hdr_len(pc)
-                + pb
-                + cbor_uint_hdr_len(rc)
-                + rb
-                + cbor_uint_hdr_len(tc)
-                + tb
-        };
-
-        while pi + p_cnt < packs.len() && p_cnt < MAX_BUNDLE_META_PAGE_ROWS {
-            let next_sz = total_size(
-                p_cnt + 1,
-                p_bytes + p_lens[pi + p_cnt],
-                r_cnt,
-                r_bytes,
-                t_cnt,
-                t_bytes,
-            );
-            if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
-                break;
-            }
-            p_bytes += p_lens[pi + p_cnt];
-            p_cnt += 1;
-        }
-        while ri + r_cnt < redacted.len() && r_cnt < MAX_BUNDLE_META_PAGE_ROWS {
-            let next_sz = total_size(
-                p_cnt,
-                p_bytes,
-                r_cnt + 1,
-                r_bytes + r_lens[ri + r_cnt],
-                t_cnt,
-                t_bytes,
-            );
-            if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
-                break;
-            }
-            r_bytes += r_lens[ri + r_cnt];
-            r_cnt += 1;
-        }
-        while ti + t_cnt < retired_refs.len() && t_cnt < MAX_BUNDLE_META_PAGE_ROWS {
-            let next_sz = total_size(
-                p_cnt,
-                p_bytes,
-                r_cnt,
-                r_bytes,
-                t_cnt + 1,
-                t_bytes + t_lens[ti + t_cnt],
-            );
-            if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
-                break;
-            }
-            t_bytes += t_lens[ti + t_cnt];
-            t_cnt += 1;
-        }
-
-        if p_cnt == 0 && r_cnt == 0 && t_cnt == 0 {
-            return Err(CoreError::protocol(
-                "ERR_BUNDLE_META_CAPACITY_EXCEEDED",
-                "single BundleMetaPage row exceeds 16 MiB page cap",
-            ));
-        }
-
-        let page_cbor = encode(&CborValue::Array(vec![
+    let mut pages = Vec::with_capacity(plan.pages.len());
+    let (mut pi, mut ri, mut ti) = (0, 0, 0);
+    for (index, page) in plan.pages.into_iter().enumerate() {
+        let [p, r, t] = page.rows;
+        let bytes = encode(&CborValue::Array(vec![
             CborValue::Uint(1),
-            CborValue::Uint(page_idx as u64),
-            CborValue::Array(packs[pi..pi + p_cnt].to_vec()),
-            CborValue::Array(redacted[ri..ri + r_cnt].to_vec()),
-            CborValue::Array(retired_refs[ti..ti + t_cnt].to_vec()),
+            CborValue::Uint(index as u64),
+            CborValue::Array(packs[pi..pi + p].to_vec()),
+            CborValue::Array(redacted[ri..ri + r].to_vec()),
+            CborValue::Array(retired_refs[ti..ti + t].to_vec()),
         ]))?;
-        if page_cbor.len() > MAX_BUNDLE_META_PAGE_BYTES {
-            return Err(CoreError::protocol(
-                "ERR_BUNDLE_META_CAPACITY_EXCEEDED",
-                "encoded BundleMetaPage exceeded 16 MiB cap",
+        if bytes.len() != page.bytes || bytes.len() > MAX_BUNDLE_META_PAGE_BYTES {
+            return Err(capacity_error(
+                "encoded BundleMetaPage size disagrees with plan",
             ));
         }
-        let dig = domain_digest(hash_alg, domains::BUNDLE_PAGE, &page_cbor);
-        pages.push((page_cbor, dig));
-        pi += p_cnt;
-        ri += r_cnt;
-        ti += t_cnt;
+        let digest = domain_digest(hash_alg, domains::BUNDLE_PAGE, &bytes);
+        pages.push((bytes, digest));
+        pi += p;
+        ri += r;
+        ti += t;
     }
-
     Ok(pages)
 }
 
-/// Verify that streamed `BundleMetaPage` row counts `(packs, redacted, retired)` match the
-/// canonical greedy column-order partition (`InventoryPlan.measured`) using only per-row encoded
-/// byte lengths—avoiding buffering raw CBOR pages or re-encoding the full inventory in RAM.
+/// Compare the observed pages to the same greedy plan used by the exporter.
 pub fn verify_bundle_meta_page_schedule(
     observed_page_counts: &[(usize, usize, usize)],
     p_lens: &[usize],
     r_lens: &[usize],
     t_lens: &[usize],
 ) -> Result<()> {
-    if p_lens.is_empty() && r_lens.is_empty() && t_lens.is_empty() {
-        if observed_page_counts != [(0, 0, 0)] {
-            return Err(CoreError::InvalidBundle(
-                "empty inventory must be encoded as a single empty BundleMetaPage".into(),
-            ));
+    let mut plan = MetaPlan::default();
+    for (column, lengths) in [p_lens, r_lens, t_lens].into_iter().enumerate() {
+        for &width in lengths {
+            plan.push(column, width)?;
         }
-        return Ok(());
     }
-
-    let mut pi = 0usize;
-    let mut ri = 0usize;
-    let mut ti = 0usize;
-    let mut page_idx = 0usize;
-
-    while pi < p_lens.len() || ri < r_lens.len() || ti < t_lens.len() {
-        if page_idx >= MAX_BUNDLE_META_PAGES {
-            return Err(CoreError::protocol(
-                "ERR_BUNDLE_META_CAPACITY_EXCEEDED",
-                "BundleMetaPage schedule exceeds 65,536 pages",
-            ));
-        }
-        let fixed_hdr = 2 + cbor_uint_hdr_len(page_idx);
-        let mut p_cnt = 0usize;
-        let mut p_bytes = 0usize;
-        let mut r_cnt = 0usize;
-        let mut r_bytes = 0usize;
-        let mut t_cnt = 0usize;
-        let mut t_bytes = 0usize;
-
-        let total_size = |pc: usize, pb: usize, rc: usize, rb: usize, tc: usize, tb: usize| {
-            fixed_hdr
-                + cbor_uint_hdr_len(pc)
-                + pb
-                + cbor_uint_hdr_len(rc)
-                + rb
-                + cbor_uint_hdr_len(tc)
-                + tb
-        };
-
-        while pi + p_cnt < p_lens.len() && p_cnt < MAX_BUNDLE_META_PAGE_ROWS {
-            let next_sz = total_size(
-                p_cnt + 1,
-                p_bytes + p_lens[pi + p_cnt],
-                r_cnt,
-                r_bytes,
-                t_cnt,
-                t_bytes,
-            );
-            if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
-                break;
-            }
-            p_bytes += p_lens[pi + p_cnt];
-            p_cnt += 1;
-        }
-        while ri + r_cnt < r_lens.len() && r_cnt < MAX_BUNDLE_META_PAGE_ROWS {
-            let next_sz = total_size(
-                p_cnt,
-                p_bytes,
-                r_cnt + 1,
-                r_bytes + r_lens[ri + r_cnt],
-                t_cnt,
-                t_bytes,
-            );
-            if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
-                break;
-            }
-            r_bytes += r_lens[ri + r_cnt];
-            r_cnt += 1;
-        }
-        while ti + t_cnt < t_lens.len() && t_cnt < MAX_BUNDLE_META_PAGE_ROWS {
-            let next_sz = total_size(
-                p_cnt,
-                p_bytes,
-                r_cnt,
-                r_bytes,
-                t_cnt + 1,
-                t_bytes + t_lens[ti + t_cnt],
-            );
-            if next_sz > MAX_BUNDLE_META_PAGE_BYTES {
-                break;
-            }
-            t_bytes += t_lens[ti + t_cnt];
-            t_cnt += 1;
-        }
-
-        if p_cnt == 0 && r_cnt == 0 && t_cnt == 0 {
-            return Err(CoreError::protocol(
-                "ERR_BUNDLE_META_CAPACITY_EXCEEDED",
-                "single BundleMetaPage row exceeds 16 MiB page cap",
-            ));
-        }
-
-        let Some(&obs) = observed_page_counts.get(page_idx) else {
-            return Err(CoreError::InvalidBundle(
-                "BundleMetaPage count shorter than canonical greedy partition".into(),
-            ));
-        };
-        if obs != (p_cnt, r_cnt, t_cnt) {
-            return Err(CoreError::InvalidBundle(
-                "BundleMetaPage layout violates canonical greedy column-order partition".into(),
-            ));
-        }
-        pi += p_cnt;
-        ri += r_cnt;
-        ti += t_cnt;
-        page_idx += 1;
-    }
-
-    if observed_page_counts.len() != page_idx {
+    if !plan
+        .pages
+        .iter()
+        .map(|p| p.rows)
+        .eq(observed_page_counts.iter().map(|&(p, r, t)| [p, r, t]))
+    {
         return Err(CoreError::InvalidBundle(
-            "BundleMetaPage count exceeds canonical greedy partition".into(),
+            "BundleMetaPage layout violates canonical greedy column-order partition".into(),
         ));
     }
     Ok(())
@@ -1171,4 +1115,54 @@ fn read_u64_be_from<R: Read>(reader: &mut R) -> Result<u64> {
     let mut b = [0u8; 8];
     read_exact_bundle(reader, &mut b)?;
     Ok(u64::from_be_bytes(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greedy_schedule_includes_header_growth_and_fills_later_columns() {
+        verify_bundle_meta_page_schedule(&[(0, 0, 0)], &[], &[], &[]).unwrap();
+        assert!(verify_bundle_meta_page_schedule(&[], &[], &[], &[]).is_err());
+        let mut lengths = vec![1; 24];
+        // The 24th row adds one byte to the packs array header.
+        lengths[0] = MAX_BUNDLE_META_PAGE_BYTES - 6 - 24;
+        verify_bundle_meta_page_schedule(&[(24, 0, 0)], &lengths, &[], &[]).unwrap();
+        lengths[0] += 1;
+        verify_bundle_meta_page_schedule(&[(23, 0, 0), (1, 0, 0)], &lengths, &[], &[]).unwrap();
+        assert!(verify_bundle_meta_page_schedule(&[(24, 0, 0)], &lengths, &[], &[]).is_err());
+        let packs = [MAX_BUNDLE_META_PAGE_BYTES - 10, 5];
+        verify_bundle_meta_page_schedule(&[(1, 1, 1), (1, 1, 0)], &packs, &[3, 2], &[1]).unwrap();
+        assert!(verify_bundle_meta_page_schedule(&[(1, 0, 0)], &[usize::MAX], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn filtered_inventory_can_exhaust_pages_while_full_inventory_still_fits() {
+        // First-page costs from formal/runner/scenario_vectors.py. Dropping
+        // one small foreign pack moves a longer pack onto the first page.
+        let mut plans = InventoryPlans::default();
+        plans.push(Some("other"), 0, 198).unwrap();
+        plans.push(Some("a"), 0, 206).unwrap();
+        for _ in 1..MAX_BUNDLE_META_PAGE_ROWS {
+            plans.push(Some("a"), 0, 209).unwrap();
+        }
+        for _ in 0..2 * MAX_BUNDLE_META_PAGE_ROWS {
+            plans.push(Some("a"), 1, 47).unwrap();
+        }
+        assert_eq!(plans.full.pages[0].rows, [65_536, 65_536, 0]);
+        assert_eq!(plans.filtered["a"].pages[0].rows, [65_536, 65_535, 0]);
+        assert_eq!(plans.full.pages.len(), 2);
+        assert_eq!(plans.filtered["a"].pages.len(), 3);
+
+        // Synthetic single-page costs preserve that one-page difference up
+        // to the real limit without allocating any payloads.
+        let cost = MAX_BUNDLE_META_PAGE_BYTES - 8;
+        for _ in 2..MAX_BUNDLE_META_PAGES - 1 {
+            plans.push(Some("a"), 1, cost).unwrap();
+        }
+        let err = plans.push(Some("a"), 1, cost).unwrap_err();
+        assert_eq!(err.code(), Some("ERR_BUNDLE_META_CAPACITY_EXCEEDED"));
+        assert_eq!(plans.full.pages.len(), MAX_BUNDLE_META_PAGES);
+    }
 }

@@ -2,7 +2,7 @@
 
 **An open-source, agent-native source control and delivery system in Rust—built for high-concurrency coding-agent swarms and designed to remain offline-verifiable for decades.**
 
-> **Status:** Early active development. The **Ring 0 Permanent Core** specification is formally verified (`21/21` Ring 0 specification groups closed with zero conflicts). All six zero-dependency Rust Ring 0 workspace crates (`wvn-core`, `wvn-cas`, `wvn-kernel`, `wvn-verify`, `wvn-sim`, `wvn-cli`)—including the standalone offline `wvn` verifier CLI (`wvn verify-store` and `wvn verify-bundle`) implementing full two-pass `PS-CORE-05` verification—are built and verified against the signed 16-frame reference history and Lean 4 oracle. Server and daemon binaries (`wvnd`, `wvn-host`, `wvn-runner`) are not yet built.
+> **Status** — Stage 2 is in progress. The [formal record](formal/RESULTS.txt) lists all 21 Ring 0 specification groups as closed and all 21 Ring 0 implementation groups as open. The Rust workspace includes the offline `wvn verify-store` and `wvn verify-bundle` commands. The server and daemon binaries (`wvnd`, `wvn-host`, `wvn-runner`) are still planned.
 
 ---
 
@@ -35,7 +35,11 @@ To let the core stay small and permanent for 20–30 years while execution and d
    - Mechanized formal verification suite in [formal/](formal/README.md): **375 Lean 4 modules** (3,100+ audited declarations and a compiled native `wvn-spec-oracle`), **8 TLA+/TLC bounded state-machine models** checked under dual independent traversals, SQLite regression checks, and signed-history interoperability tests—iterated through multi-round adversarial review until all `21/21` Ring 0 specification obligation groups reached `Closed` with `0` conflicts.
 2. **Stage 2 — `#![forbid(unsafe_code)]`, Zero-Dependency Sans-IO Rust Core (In Progress):**
    - All Ring 0 Rust crates (`wvn-core`, `wvn-cas`, `wvn-kernel`, `wvn-verify`, `wvn-sim`, `wvn-cli`) are written in safe Rust 2024 (MSRV 1.85) with **zero external crate dependencies**, isolating I/O, PQC libraries, and compression behind Sans-IO traits.
-   - `wvn-kernel` implements the complete atomic two-pass `apply_frame` journal replay across all 22 entry tags (`0..=21`) with O(frame-size) rollback; `wvn-verify` and `wvn-cli` deliver the bounded-memory offline `wvn` verifier (`verify-store` and `verify-bundle`); and `wvn-sim` differentially verifies primitives, state machines, and full histories against the frozen byte vectors, the Python/OpenSSL 2050 verifier, and the compiled Lean 4 `wvn-spec-oracle` before moving on to `wvnd`, `wvn-host`, `wvn-runner`, and Ring 1 modules.
+   - `wvn-kernel` replays all 22 journal entry tags across two passes. Entries consult the pre-frame revision index and may use their own pack additions. An archived pack index can prove membership only for reads strictly before retirement.
+   - Store and full-bundle replay check the 16 MiB frame limit and inventory capacity across all repository filters. Filtered replay checks the disclosed view. The storage epoch advances once per frame with a visible catalog change.
+   - `wvn-verify` streams pack data and spools bundle frames to disk. Replay applies file changes one greedy page at a time, with a 256 MiB budget for encoded key/value pairs. ProseGuard retains chunk offsets and one payload chunk per file during comparison. It can reread chunks to compare long code blocks byte for byte.
+   - Revision snapshots share unchanged file metadata. Editing one path in a tree of *n* files retains O(log *n*) additional index nodes. Replay still keeps journal metadata, pack indexes and changed paths in memory, and checks the full tree on publication.
+   - `wvn-sim` compares selected Rust operations with Python and the compiled Lean oracle, including file-change paging, inventory layout and ProseGuard. The signed 16-frame interoperability case compares full store and bundle state. With `WVN_SPEC_ORACLE` set, it also compares each catalog epoch transition with Lean operation 285.
 
 ---
 
@@ -56,7 +60,7 @@ crates/
   wvn-core/                      # Canonical CBOR, BLAKE3/SHA-384/512, PQC traits, Unicode 17, 3-way merge & ProseGuard
   wvn-cas/                       # 1 MiB FastCDC 2020, WVNPACK1/.widx (kinds 1..16), WVNBNDL1 streaming framing
   wvn-kernel/                    # Sans-IO two-pass apply_frame (tags 0..21), ReadLease, footprints, policy, receipts, MergeTrain
-  wvn-verify/                    # Bounded-memory offline store & WVNBNDL1 bundle verifier, HistoricalPackStore, SystemZstdCodec
+  wvn-verify/                    # Streaming offline store & WVNBNDL1 bundle verifier, HistoricalPackStore, SystemZstdCodec
   wvn-sim/                       # OpenSSL PQC test adapter, Lean oracle client, conformance & adversarial test suites
   wvn-cli/                       # Standalone offline `wvn` verifier CLI (`wvn verify-store`, `wvn verify-bundle`)
 ```
@@ -76,8 +80,8 @@ WVN_REQUIRE_PQC=1 cargo test --offline --workspace
 WVN_REQUIRE_PQC=1 cargo test --release -p wvn-sim --test replay_e2e rust_replays_reference_16_frame_store_and_4_bundles -- --ignored --nocapture
 
 # Verify a local Pack store or WVNBNDL1 PortableBundle offline with the Rust CLI
-cargo run --release -p wvn-cli -- verify-store --store <dir> --genesis-anchor <hex>
-cargo run --release -p wvn-cli -- verify-bundle --bundle <file.wvn> --genesis-anchor <hex>
+cargo run --release -p wvn-cli -- verify-store <dir> --trust-genesis <hex>
+cargo run --release -p wvn-cli -- verify-bundle <file.wvn> --trust-genesis <hex>
 
 # Check the formal verification record and obligation register status (Python 3.11+)
 python3 formal/check.py --status
@@ -86,7 +90,7 @@ python3 formal/check.py --status
 python3 docs/vectors/verify_ring0_vectors.py
 ```
 
-See [formal/README.md](formal/README.md) for building the compiled Lean 4 `wvn-spec-oracle` and running live differential checks (`crates/wvn-sim/tests/native_oracle.rs`).
+See [formal/README.md](formal/README.md) for building the compiled Lean 4 `wvn-spec-oracle` and running live differential checks (`crates/wvn-sim/tests/native_oracle.rs`). The inventory fixtures use the `blake3` package in the active `python3` interpreter.
 
 ---
 

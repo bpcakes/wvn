@@ -2,7 +2,7 @@
 //!
 //! Keeps `wvn-kernel` strictly Sans-IO while providing:
 //! - RFC 8878 single-frame `SystemZstdCodec` (raw & dictionary zstd decompression via system `zstd`).
-//! - Bounded-memory `HistoricalPackStore` implementing `wvn_kernel::MemberStore` via lazy seek-based
+//! - Indexed `HistoricalPackStore` implementing `wvn_kernel::MemberStore` via lazy seek-based
 //!   pack reads, `RawDict0` caching, and `RetiredWidx` (`kind = 16`) historical cut resolution.
 //! - Complete two-pass `verify_store_directory` and `verify_portable_bundle_reader`.
 

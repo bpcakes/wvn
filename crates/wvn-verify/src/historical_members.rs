@@ -1,4 +1,4 @@
-//! Bounded-memory historical pack index and lazy on-demand verified member reader implementing
+//! In-memory historical pack index and lazy on-demand verified member reader implementing
 //! `wvn_kernel::MemberStore` (`PS-CORE-05`, `PS-WIRE-PACK-01..02`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,7 +39,7 @@ struct RetiredStamp {
 pub struct HistoricalPackStore<'a> {
     codec: Option<&'a dyn ZstdCodec>,
     packs: BTreeMap<String, IndexedPack>,
-    /// O(1) inverted index `(repo_id, member_id, kind) -> Vec<physical_key>` across BOTH active
+    /// Inverted index `(repo_id, member_id, kind) -> Vec<physical_key>` across both active
     /// packs and retired stamps so cut-scoped lookups avoid scanning all active packs.
     member_index: BTreeMap<(String, Vec<u8>, MemberKind), Vec<String>>,
     /// `(repo_id, member_id, kind) -> physical_key` of a surviving pack holding that member.
@@ -67,7 +67,7 @@ impl fmt::Debug for HistoricalPackStore<'_> {
 impl<'a> HistoricalPackStore<'a> {
     /// Verify every active pack (footer, BLAKE3-256, `.widx`, `RawDict0`, and EVERY member frame +
     /// content ID), verify and decode every `RetiredWidx` (`kind = 16`) payload backing `retired_refs`,
-    /// and construct a bounded-memory lazy [`HistoricalPackStore`].
+    /// and construct a lazy [`HistoricalPackStore`].
     #[allow(clippy::too_many_arguments)]
     pub fn build_and_verify(
         active_metas: &[CatalogedPackMeta],
@@ -302,6 +302,27 @@ impl<'a> HistoricalPackStore<'a> {
             .get(repo_id)
             .is_some_and(|s| s.contains(digest.bytes()))
     }
+
+    // PS-CORE-05 requires both a visible original pack and a surviving index
+    // or an archive stamped strictly later than this read. A sibling rewrite
+    // cannot supply that proof at its own ordinal, even in the pre-frame cut.
+    fn has_cut_witness(
+        &self,
+        key: &(String, Vec<u8>, MemberKind),
+        ordinal: u64,
+        visible: &PackCut<'_>,
+    ) -> bool {
+        self.member_index.get(key).is_some_and(|packs| {
+            packs.iter().any(|pk| {
+                visible.contains(pk)
+                    && (self.packs.get(pk).is_some_and(|p| p.repo_id == key.0)
+                        || self
+                            .retired_stamps
+                            .get(pk)
+                            .is_some_and(|s| s.repo_id == key.0 && s.retire_ordinal > ordinal))
+            })
+        })
+    }
 }
 
 impl MemberStore for HistoricalPackStore<'_> {
@@ -315,40 +336,19 @@ impl MemberStore for HistoricalPackStore<'_> {
         allow_future_redaction: bool,
         allow_already_redacted: bool,
     ) -> Result<Option<Vec<u8>>> {
-        // 1. O(1) lookup via inverted `member_index`, checking ONLY packs that actually hold
-        //    `(repo_id, member_id, kind)` against `visible_packs` at `ordinal`.
-        let mut in_original_cut = false;
         let idx_key = (repo_id.to_owned(), member_id.to_vec(), kind);
-        if let Some(pkeys) = self.member_index.get(&idx_key) {
-            for pk in pkeys {
-                if !visible_packs.contains(pk) {
-                    continue;
-                }
-                if let Some(ipack) = self.packs.get(pk) {
-                    if ipack.repo_id == repo_id {
-                        return Ok(Some(self.read_from_pack(pk, member_id, kind)?));
-                    }
-                }
-                if let Some(stamp) = self.retired_stamps.get(pk) {
-                    if stamp.repo_id == repo_id && stamp.retire_ordinal > ordinal {
-                        in_original_cut = true;
-                    }
-                }
-            }
-        }
-        if !in_original_cut {
+        if !self.has_cut_witness(&idx_key, ordinal, visible_packs) {
             return Err(CoreError::InvalidPack(format!(
                 "missing .widx closure in isolated cut for kind={kind:?} at ordinal {ordinal}"
             )));
         }
 
-        // 2. Member was in a pack later retired by `ConsolidatePacks` or `RedactContent`.
-        //    If it survived in a replacement/consolidated pack, serve its verified bytes.
+        // Once provenance is proven, any verified surviving copy supplies the bytes.
         if let Some(surv_pk) = self.surviving_locator.get(&idx_key) {
             return Ok(Some(self.read_from_pack(surv_pk, member_id, kind)?));
         }
 
-        // 3. Otherwise it may be absent ONLY if it is a redactable DataPack kind erased by
+        // Otherwise it may be absent ONLY if it is a redactable DataPack kind erased by
         //    `RedactContent` strictly after `ordinal` (or `allow_already_redacted`).
         if let Some(&r_ord) = self
             .redacted_at
@@ -380,24 +380,7 @@ impl MemberStore for HistoricalPackStore<'_> {
         visible_packs: &PackCut<'_>,
     ) -> bool {
         let idx_key = (repo_id.to_owned(), member_id.to_vec(), kind);
-        if let Some(pkeys) = self.member_index.get(&idx_key) {
-            for pk in pkeys {
-                if !visible_packs.contains(pk) {
-                    continue;
-                }
-                if let Some(ipack) = self.packs.get(pk) {
-                    if ipack.repo_id == repo_id {
-                        return true;
-                    }
-                }
-                if let Some(stamp) = self.retired_stamps.get(pk) {
-                    if stamp.repo_id == repo_id && stamp.retire_ordinal > ordinal {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        self.has_cut_witness(&idx_key, ordinal, visible_packs)
     }
 
     fn redacted_at_ordinal(&self, repo_id: &str, member_id: &[u8]) -> Option<u64> {

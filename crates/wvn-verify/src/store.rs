@@ -22,6 +22,25 @@ pub struct StoreVerificationReport {
     pub state: JournalReplayState,
 }
 
+// RedactContent is a singleton with at least one target. Its ordinal identifies
+// every retired key in that operation, including packs with no target bytes.
+fn check_purge(
+    physical_key: &str,
+    retired_at: &BTreeMap<String, u64>,
+    redaction_frames: &BTreeSet<u64>,
+) -> Result<()> {
+    if retired_at
+        .get(physical_key)
+        .is_some_and(|ord| redaction_frames.contains(ord))
+    {
+        return Err(CoreError::protocol(
+            "ERR_UNPURGED_REDACTED_PACK",
+            format!("pack {physical_key:?} retired by RedactContent is still on disk"),
+        ));
+    }
+    Ok(())
+}
+
 /// Offline 2050 verification of a raw on-disk `PackStore` directory (`journal/0..N.cbor` + `packs/`).
 ///
 /// Executes BOTH mandatory verification passes (`PS-CORE-05`):
@@ -149,23 +168,18 @@ pub fn verify_store_directory(
         .map(|m| m.physical_key.as_str())
         .collect();
 
+    let mut redaction_frames = BTreeSet::new();
     let mut redacted_at: BTreeMap<(String, Vec<u8>), u64> = BTreeMap::new();
     for r in &pass1.redacted_log {
+        redaction_frames.insert(r.redacted_at_ordinal.get());
         redacted_at
             .entry((r.repo_id.as_str().to_owned(), r.digest.bytes().to_vec()))
             .or_insert(r.redacted_at_ordinal.get());
     }
 
-    // Build and fully verify EVERY active pack + member content ID + RetiredWidx payload.
-    let pack_store = HistoricalPackStore::build_and_verify(
-        &active_metas,
-        &disk_packs,
-        &pass1.retired_refs,
-        &pass1.retired_at_ordinal,
-        redacted_at,
-        pass1.live_redacted_by_repo.clone(),
-        codec,
-    )?;
+    for key in disk_packs.keys() {
+        check_purge(key, &pass1.retired_at_ordinal, &redaction_frames)?;
+    }
 
     // Audit any unreferenced/draining packs on disk: valid structure and ZERO redacted digests.
     let mut verified_unreferenced_packs = 0usize;
@@ -189,6 +203,20 @@ pub fn verify_store_directory(
         verified_unreferenced_packs += 1;
     }
 
+    drop((active_keys, redaction_frames));
+    // Build and fully verify EVERY active pack + member content ID + RetiredWidx payload.
+    let pack_store = HistoricalPackStore::build_and_verify(
+        &active_metas,
+        &disk_packs,
+        &pass1.retired_refs,
+        &pass1.retired_at_ordinal,
+        redacted_at,
+        std::mem::take(&mut pass1.live_redacted_by_repo),
+        codec,
+    )?;
+
+    drop((pass1, disk_packs, active_metas));
+
     // Pass 2: complete historical content-aware semantic replay against verified HistoricalPackStore.
     let mut pass2 = JournalReplayState::new(Some(genesis_anchor.clone()));
     for &ord in &ordinals {
@@ -198,6 +226,11 @@ pub fn verify_store_directory(
         pass2.apply_on_disk_frame_with_store(&raw, verifier, Some(&pack_store))?;
     }
 
+    if pass2.tip_frame_digest() != Some(&tip) {
+        return Err(CoreError::InvalidFrame(
+            "store journal changed between verification passes".into(),
+        ));
+    }
     Ok(StoreVerificationReport {
         journal_len: pass2.journal_len(),
         tip_frame_digest: tip,
@@ -206,4 +239,25 @@ pub fn verify_store_directory(
         verified_retired_widx: pack_store.verified_retired_count(),
         state: pass2,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_checks_every_retirement_in_a_redaction_frame() {
+        let retired = BTreeMap::from([
+            ("target.wdpack".to_owned(), 7),
+            ("companion.wtpack".to_owned(), 7),
+            ("draining.wdpack".to_owned(), 8),
+        ]);
+        let frames = BTreeSet::from([7]);
+        for key in ["target.wdpack", "companion.wtpack"] {
+            let error = check_purge(key, &retired, &frames).unwrap_err();
+            assert!(error.to_string().contains("ERR_UNPURGED_REDACTED_PACK"));
+        }
+        check_purge("draining.wdpack", &retired, &frames).unwrap();
+        check_purge("staging.wtpack", &retired, &frames).unwrap();
+    }
 }

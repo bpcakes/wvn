@@ -12,7 +12,7 @@ use wvn_core::ids::{validate_scoped_id, validate_segment_id, validate_slash_id};
 use wvn_core::unicode17::validate_repo_path;
 
 use crate::content::{
-    FlatEntry, MemberStore, PackCut, resolve_flat_file_bytes, resolve_member_checked,
+    FlatEntry, FlatFiles, MemberStore, PackCut, resolve_flat_file_bytes, resolve_member_checked,
     validate_check_spec_obj,
 };
 use crate::toml10::{TomlValue, parse_policy_toml};
@@ -356,7 +356,7 @@ pub fn effective_policy_from_tree(
     live_redacted: Option<&BTreeSet<Vec<u8>>>,
     repo_id: &str,
     repo_alg: HashAlg,
-    flat_files: &BTreeMap<String, FlatEntry>,
+    flat_files: &FlatFiles,
     ordinal: u64,
     visible_packs: &PackCut<'_>,
     allow_future_redaction: bool,

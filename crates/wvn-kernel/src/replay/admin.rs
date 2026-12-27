@@ -14,11 +14,76 @@ use crate::auth::{
     OperationKind, SelfRotationSubject, VerifiedCallerAuth, compute_logged_request_hash,
     operation_permission, verify_signed_admin_cmd, verify_token_chain,
 };
-use crate::content::{MemberStore, PackCut};
+use crate::content::MemberStore;
 
 use super::redaction::verify_pack_rewrite_closure;
 use super::undo::{UndoLog, UndoOp};
-use super::{FramePackOverlay, JournalReplayState};
+use super::{
+    FramePackOverlay, JournalReplayState, ModuleEventKey, ReplayCheckpoint, ReplayRequest,
+};
+
+pub(super) enum ModuleAuth<'a> {
+    ConsolidatePacks,
+    Delegated {
+        repo: &'a str,
+        chain: &'a [CborValue],
+        rules: &'a [CborValue],
+        signature: &'a CborValue,
+    },
+}
+
+/// PS-WIRE-LOG-06 uses the namespace to select the wire variant. Both the
+/// footprint and the fold must agree on who owns the idempotency key.
+pub(super) fn module_auth<'a>(
+    scope_repo: Option<&'a str>,
+    body: &'a [CborValue],
+) -> Result<ModuleAuth<'a>> {
+    let [ns, version, _, payload, added, retired, _, auth] = body else {
+        return Err(CoreError::InvalidFrame(
+            "ModuleEvent expects 8 fields".into(),
+        ));
+    };
+    if ns.as_text()? == "sys.packs" {
+        if version.as_u64()? != 1 || !payload.as_bytes()?.is_empty() || !auth.is_null() {
+            return Err(CoreError::InvalidFrame(
+                "sys.packs requires schema_ver == 1, empty payload and null auth".into(),
+            ));
+        }
+        if scope_repo.is_none()
+            && (!added.as_array()?.is_empty() || !retired.as_array()?.is_empty())
+        {
+            return Err(CoreError::InvalidFrame(
+                "global ModuleEvent cannot attach or retire packs".into(),
+            ));
+        }
+        return Ok(ModuleAuth::ConsolidatePacks);
+    }
+
+    let repo = scope_repo.ok_or_else(|| {
+        CoreError::InvalidFrame("authenticated ModuleEvent requires scope_repo".into())
+    })?;
+    if !retired.as_array()?.is_empty() {
+        return Err(CoreError::InvalidFrame(
+            "only sys.packs ModuleEvent may retire packs".into(),
+        ));
+    }
+    let CborValue::Array(fields) = auth else {
+        return Err(CoreError::InvalidSignature(
+            "non-sys.packs ModuleEvent requires authenticated token signature".into(),
+        ));
+    };
+    let [chain, rules, signature] = fields.as_slice() else {
+        return Err(CoreError::InvalidSignature(
+            "ModuleEvent auth expects [token_chain, opened_rules, sig]".into(),
+        ));
+    };
+    Ok(ModuleAuth::Delegated {
+        repo,
+        chain: chain.as_array()?,
+        rules: rules.as_array()?,
+        signature,
+    })
+}
 
 impl JournalReplayState {
     pub(super) fn record_idem(
@@ -28,21 +93,25 @@ impl JournalReplayState {
         actor: &str,
         idem_key: &str,
         req_hash: Digest,
-    ) -> Result<()> {
+    ) -> Result<&mut ReplayRequest> {
         let key = (
             scope_repo.map(str::to_owned),
             actor.to_owned(),
             idem_key.to_owned(),
         );
-        if self.idem_table.contains_key(&key) {
+        let std::collections::btree_map::Entry::Vacant(slot) = self.idem_table.entry(key.clone())
+        else {
             return Err(CoreError::protocol(
                 "ERR_DUPLICATE_IDEM_KEY",
                 format!("duplicate idempotency key {key:?}"),
             ));
-        }
-        undo.push(UndoOp::Idem(key.clone(), None));
-        self.idem_table.insert(key, req_hash);
-        Ok(())
+        };
+        undo.push(UndoOp::Idem(key));
+        Ok(slot.insert(ReplayRequest {
+            req_hash,
+            position: undo.position,
+            issued_sequence: None,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -75,7 +144,11 @@ impl JournalReplayState {
                 "LoggedRequestPreimage req_hash mismatch on tag {tag}"
             )));
         }
-        self.record_idem(undo, scope_repo, actor, idem_key, rhash.clone())?;
+        let record = self.record_idem(undo, scope_repo, actor, idem_key, rhash.clone())?;
+        // compute_logged_request_hash validated the variant and tuple widths.
+        if tag == 19 && body[0].as_u64()? == 0 {
+            record.issued_sequence = Some(body[1].as_array()?[1].as_u64()?);
+        }
         Ok(rhash)
     }
 
@@ -963,7 +1036,7 @@ impl JournalReplayState {
         h_ep: u64,
         h_clock: u64,
         verifier: &dyn PqcVerifier,
-    ) -> Result<()> {
+    ) -> Result<(u64, ReplayCheckpoint)> {
         if scope_repo.is_some() {
             return Err(CoreError::InvalidFrame(
                 "PublishCheckpoint must have scope_repo == null".into(),
@@ -982,8 +1055,8 @@ impl JournalReplayState {
             ));
         }
         let tip_dig = Digest::from_cbor(&body[1])?;
-        let _comp_dig = Digest::from_cbor(&body[2])?;
-        let _uncomp_dig = Digest::from_cbor(&body[3])?;
+        let compressed_digest = Digest::from_cbor(&body[2])?;
+        let uncompressed_digest = Digest::from_cbor(&body[3])?;
         let cat_ms = body[4].as_u64()?;
         if cat_ms > h_clock {
             return Err(CoreError::InvalidFrame(
@@ -1037,7 +1110,16 @@ impl JournalReplayState {
                 ));
             }
         }
-        Ok(())
+        Ok((
+            cov_len,
+            ReplayCheckpoint {
+                position: undo.position,
+                tip_frame_digest: tip_dig,
+                compressed_digest,
+                uncompressed_digest,
+                created_at_ms: cat_ms,
+            },
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1054,13 +1136,9 @@ impl JournalReplayState {
         frame_packs: &mut FramePackOverlay,
         verifier: &dyn PqcVerifier,
         members: Option<&dyn MemberStore>,
-    ) -> Result<()> {
+    ) -> Result<ModuleEventKey> {
         let body = body_val.as_array()?;
-        if body.len() != 8 {
-            return Err(CoreError::InvalidFrame(
-                "ModuleEvent expects 8 fields".into(),
-            ));
-        }
+        let auth = module_auth(scope_repo, body)?;
         let m_ns = body[0].as_text()?;
         validate_segment_id(m_ns)?;
         let m_ver = body[1].as_u64()?;
@@ -1093,32 +1171,24 @@ impl JournalReplayState {
                 "ModuleEvent idem_key length out of bounds".into(),
             ));
         }
-        if scope_repo.is_none()
-            && (!m_added.is_empty() || !m_retired.is_empty() || !body[7].is_null())
+        if let ModuleAuth::Delegated {
+            repo,
+            chain,
+            rules,
+            signature,
+        } = auth
         {
-            return Err(CoreError::InvalidFrame(
-                "global ModuleEvent cannot attach/retire packs or carry repo token auth".into(),
-            ));
-        }
-        if !body[7].is_null() {
-            let repo = scope_repo.expect("checked above");
             let repo_alg = *self
                 .repo_hash_algs
                 .get(repo)
                 .ok_or_else(|| CoreError::InvalidFrame(format!("unknown repo {repo:?}")))?;
             let repo_seed = self.repo_seeds[repo];
-            let m_auth = body[7].as_array()?;
-            if m_auth.len() != 3 {
-                return Err(CoreError::InvalidSignature(
-                    "ModuleEvent auth expects [token_chain, opened_rules, sig]".into(),
-                ));
-            }
-            let sig = Signature::from_cbor(&m_auth[2])?;
+            let sig = Signature::from_cbor(signature)?;
             let (req_verb, req_roles) = operation_permission(OperationKind::ModuleEvent);
             let verified = verify_token_chain(
                 &self.identity,
-                m_auth[0].as_array()?,
-                m_auth[1].as_array()?,
+                chain,
+                rules,
                 repo,
                 &repo_seed,
                 repo_alg,
@@ -1155,12 +1225,7 @@ impl JournalReplayState {
                 let prev = self.identity.seen_presented_tokens.insert(tid, bytes);
                 undo.push(UndoOp::PresentedToken(tid, prev));
             }
-        } else if m_ns == "sys.packs" {
-            if m_ver != 1 || !m_pay.is_empty() {
-                return Err(CoreError::InvalidFrame(
-                    "sys.packs ConsolidatePacks requires schema_ver == 1 and empty payload".into(),
-                ));
-            }
+        } else {
             let pre = cbor_encode(&CborValue::Array(vec![
                 CborValue::Uint(1),
                 scope_repo.map_or(CborValue::Null, |r| CborValue::Text(r.to_owned())),
@@ -1170,10 +1235,6 @@ impl JournalReplayState {
             ]))?;
             let req_h = domain_digest(HashAlg::Blake3_256, domains::REQ, &pre);
             self.record_idem(undo, scope_repo, h_node, m_idem, req_h)?;
-        } else {
-            return Err(CoreError::InvalidSignature(
-                "non-sys.packs ModuleEvent requires authenticated token signature".into(),
-            ));
         }
 
         if let Some(repo) = scope_repo {
@@ -1182,11 +1243,6 @@ impl JournalReplayState {
             }
             let in_scope = filter_repo.is_none_or(|f| f == repo);
             let (parsed_rrefs, all_retired_members) = if !m_retired.is_empty() {
-                if m_ns != "sys.packs" {
-                    return Err(CoreError::InvalidFrame(
-                        "only sys.packs ModuleEvent may retire packs".into(),
-                    ));
-                }
                 self.validate_retired_pack_refs(
                     repo,
                     m_retired,
@@ -1198,8 +1254,9 @@ impl JournalReplayState {
                 (Vec::new(), BTreeSet::new())
             };
 
+            let mut own_added = Vec::with_capacity(m_added.len());
             for pm in m_added {
-                self.register_added_pack(
+                let meta = self.register_added_pack(
                     undo,
                     repo,
                     pm,
@@ -1209,6 +1266,7 @@ impl JournalReplayState {
                     frame_packs,
                     members,
                 )?;
+                own_added.push(meta.physical_key);
             }
 
             if !parsed_rrefs.is_empty() {
@@ -1224,11 +1282,6 @@ impl JournalReplayState {
                         rr.physical_key.clone(),
                         prev,
                     ));
-                    frame_packs
-                        .retired_by_repo
-                        .entry(repo.to_owned())
-                        .or_default()
-                        .insert(rr.physical_key.clone());
                     let prev_ord = self.retired_at_ordinal.insert(rr.physical_key.clone(), ord);
                     undo.push(UndoOp::RetiredAtOrdinal(rr.physical_key.clone(), prev_ord));
                     self.retired_refs.push(rr.clone());
@@ -1236,7 +1289,10 @@ impl JournalReplayState {
 
                 if in_scope {
                     if let Some(store) = members {
-                        let cur_active = PackCut::from_active_map(self.active_packs.get(repo));
+                        // This entry's retirements have left the active map but are
+                        // not yet in the overlay. Restore only sibling retirements
+                        // and hide sibling additions for the isolated closure check.
+                        let isolated = self.pre_frame_pack_cut(repo, frame_packs, &own_added);
                         let empty_red = BTreeSet::new();
                         let excluded = self.live_redacted_by_repo.get(repo).unwrap_or(&empty_red);
                         verify_pack_rewrite_closure(
@@ -1246,13 +1302,25 @@ impl JournalReplayState {
                             &parsed_rrefs,
                             &all_retired_members,
                             excluded,
-                            &cur_active,
+                            &isolated,
                             "ConsolidatePacks",
                         )?;
+                        if frame_packs.retired_by_repo.contains_key(repo) {
+                            frame_packs.multiple_rewrites.insert(repo.to_owned());
+                        }
                     }
                 }
+                frame_packs
+                    .retired_by_repo
+                    .entry(repo.to_owned())
+                    .or_default()
+                    .extend(parsed_rrefs.into_iter().map(|rr| rr.physical_key));
             }
         }
-        Ok(())
+        Ok((
+            scope_repo.map(str::to_owned),
+            m_ns.to_owned(),
+            m_key.to_owned(),
+        ))
     }
 }
